@@ -5,16 +5,19 @@ mod consts;
 
 use std::{io, time::Duration};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use tokio::sync::mpsc;
 
-use crate::event::{AgentEvent, AgentRole, AgentState, App, ReviewJson, WorkflowStatus};
+use crate::event::{AgentCommand, AgentEvent, AgentRole, AgentState, App, ReviewJson, WorkflowStatus};
 use crate::consts::{REVIEW_INSTRUCTIONS, CODER_REVIEW_INSTRUCTIONS, MAX_REVIEW_COUNT};
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    // Create the channel connecting agent.rs and main.rs.
-    let (tx, mut rx) = mpsc::channel::<(AgentRole ,AgentEvent)>(100);
+    // Channel for agents to send messages to app
+    let (tx, mut rx) = mpsc::channel::<(AgentRole, AgentEvent)>(100);
+
+    // active channel to send events to agents
+    let mut active_agent_tx: Option<mpsc::Sender<AgentCommand>> = None;
 
     // Create initial application state.
     let mut app = App::new();
@@ -32,6 +35,11 @@ async fn main() -> io::Result<()> {
 
                     if matches!(&agent_event, AgentEvent::Failed(_)) {
                         app.workflow_status = WorkflowStatus::NeedsManualAttention;
+                    }
+
+                    if matches!(&agent_event, AgentEvent::Cancelled) {
+                        app.workflow_status = WorkflowStatus::Idle;
+                        active_agent_tx = None;
                     }
 
                     app.coder.handle_event(agent_event);
@@ -59,8 +67,11 @@ async fn main() -> io::Result<()> {
                         app.reviewer.state = AgentState::Running;
                         app.latest_review = None;
 
+                        let (reviewer_tx, reviewer_rx) = mpsc::channel::<AgentCommand>(10);
+                        active_agent_tx = Some(reviewer_tx.clone());
+
                         tokio::spawn(async move {
-                            agent::run_agent(agent_tx, AgentRole::Reviewer, review_prompt.to_string(), thread_id).await;
+                            agent::run_agent(agent_tx, reviewer_rx, AgentRole::Reviewer, review_prompt.to_string(), thread_id).await;
                         });
                     }
                 }
@@ -104,8 +115,11 @@ async fn main() -> io::Result<()> {
                             app.latest_review = None;
                             app.workflow_status = WorkflowStatus::Revising;
 
+                            let (coder_tx, coder_rx) = mpsc::channel::<AgentCommand>(10);
+                            active_agent_tx = Some(coder_tx.clone());
+
                             tokio::spawn(async move {
-                                agent::run_agent(agent_tx, AgentRole::Coder, prompt.to_string(), Some(thread_id)).await;
+                                agent::run_agent(agent_tx, coder_rx, AgentRole::Coder, prompt.to_string(), Some(thread_id)).await;
                             });
                         } else if verdict == "CHANGES_REQUESTED"
                             && !findings.is_empty()
@@ -145,6 +159,20 @@ async fn main() -> io::Result<()> {
                                     break Ok(());
                                 }
 
+                                // `ctrl+C` Cancel currently running agent
+                                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+
+                                    if !matches!(app.coder.state, AgentState::Running) && !matches!(app.reviewer.state, AgentState::Running) {
+                                        break Ok(());
+                                    }
+
+                                    // Cancel agent
+                                    let Some(curr_agent_tx) = active_agent_tx.clone() else {
+                                        continue;
+                                    };
+                                    let _ = curr_agent_tx.send(AgentCommand::Cancel).await;
+                                }
+
                                 KeyCode::Char(c) => {
                                     app.input.push(c);
                                 }
@@ -173,8 +201,11 @@ async fn main() -> io::Result<()> {
                                     app.baseline_git_commit = record_git_command_output(vec!["rev-parse".to_string(), "--verify".to_string(), "HEAD".to_string()]); // get the baseline git commit hash
                                     app.workflow_status = WorkflowStatus::Running;
 
+                                    let (coder_tx, coder_rx) = mpsc::channel::<AgentCommand>(10);
+                                    active_agent_tx = Some(coder_tx.clone());
+
                                     tokio::spawn(async move {
-                                        agent::run_agent(agent_tx, AgentRole::Coder, prompt, thread_id).await;
+                                        agent::run_agent(agent_tx, coder_rx, AgentRole::Coder, prompt, thread_id).await;
                                     });
                                 }
 
@@ -190,8 +221,11 @@ async fn main() -> io::Result<()> {
 
                                     app.reviewer.state = AgentState::Running;
 
+                                    let (reviewer_tx, reviewer_rx) = mpsc::channel::<AgentCommand>(10);
+                                    active_agent_tx = Some(reviewer_tx.clone());
+
                                     tokio::spawn(async move {
-                                        agent::run_agent(agent_tx, AgentRole::Reviewer, prompt.to_string(), thread_id).await;
+                                        agent::run_agent(agent_tx, reviewer_rx, AgentRole::Reviewer, prompt.to_string(), thread_id).await;
                                     });
                                 }
 
@@ -214,8 +248,11 @@ async fn main() -> io::Result<()> {
                                     app.coder.state = AgentState::Running;
                                     app.workflow_status = WorkflowStatus::Revising;
 
+                                    let (coder_tx, coder_rx) = mpsc::channel::<AgentCommand>(10);
+                                    active_agent_tx = Some(coder_tx.clone());
+
                                     tokio::spawn(async move {
-                                        agent::run_agent(agent_tx, AgentRole::Coder, prompt, Some(thread_id)).await;
+                                        agent::run_agent(agent_tx, coder_rx, AgentRole::Coder, prompt, Some(thread_id)).await;
                                     });
                                 }
 
