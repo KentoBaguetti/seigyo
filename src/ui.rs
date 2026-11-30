@@ -147,7 +147,7 @@ fn workflow_footer(app: &App, width: u16) -> Paragraph<'static> {
     Paragraph::new(line).block(
         Block::bordered()
             .title(" Workflow ")
-            .title_bottom(Line::from(" Esc to quit ").right_aligned()),
+            .title_bottom(Line::from(" Esc or Ctrl+C to quit ").right_aligned()),
     )
 }
 
@@ -225,7 +225,7 @@ fn agent_panel(title: &'static str, session: &AgentSession, height: u16) -> Para
         AgentState::Running => ("Running", Color::Yellow),
         AgentState::Completed => ("Completed", Color::Green),
         AgentState::Failed => ("Failed", Color::Red),
-        AgentState::_Cancelled => ("Cancelled", Color::LightMagenta),
+        AgentState::Cancelled => ("Cancelled", Color::LightMagenta),
     };
 
     let spacing = if height >= 5 { "\n\n" } else { "\n" };

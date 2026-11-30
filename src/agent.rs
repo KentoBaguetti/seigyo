@@ -2,15 +2,14 @@ use std::process::Stdio;
 
 use serde_json::{Value};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
-    sync::mpsc::Sender,
+    io::{AsyncBufReadExt, BufReader}, process::Command, sync::{mpsc::Sender, mpsc::Receiver},
 };
 
-use crate::{event::AgentEvent, event::AgentRole};
+use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand};
 
 pub async fn run_agent(
         tx: Sender<(AgentRole, AgentEvent)>,
+        mut rx: Receiver<AgentCommand>,
         role: AgentRole,
         prompt: String,
         thread_id: Option<String>
@@ -90,7 +89,17 @@ pub async fn run_agent(
 
     // Main loop to read codex output
     loop {
-        match lines.next_line().await {
+        let next_line = tokio::select! {
+            Some(AgentCommand::Cancel) = rx.recv() => {
+                let _ = child.kill().await;
+                stderr_task.abort();
+                let _ = tx.send((role, AgentEvent::Cancelled)).await;
+                return;
+            }
+            line = lines.next_line() => line,
+        };
+
+        match next_line {
             Ok(Some(line)) => {
                 let Ok(json) = serde_json::from_str::<Value>(&line) else {
                     continue;

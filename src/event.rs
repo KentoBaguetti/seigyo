@@ -8,7 +8,8 @@ pub enum AgentEvent {
     Completed,
     Failed(String),
     ThreadStarted(String),
-    ReviewReady(String)
+    ReviewReady(String),
+    Cancelled
 }
 
 /// Current state of the agent
@@ -18,7 +19,7 @@ pub enum AgentState {
     Running,
     Completed,
     Failed,
-    _Cancelled // unused for now
+    Cancelled
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,6 +76,11 @@ impl AgentSession {
                 self.thread_id = Some(id);
             }
 
+            AgentEvent::Cancelled => {
+                self.state = AgentState::Cancelled;
+                self.logs.push("Agent has been cancelled by user".to_string());
+            }
+
             AgentEvent::ReviewReady(_) => {}
         }
         // keep track of the latest 100 logs
@@ -117,6 +123,11 @@ pub enum WorkflowStatus {
     Passed,
     ChangesStillRequested,
     NeedsManualAttention
+}
+
+#[derive(Debug, Clone)]
+pub enum AgentCommand {
+    Cancel
 }
 
 // ========================= JSON structs =========================
