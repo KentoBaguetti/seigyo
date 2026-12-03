@@ -9,6 +9,7 @@ use ratatui::{
 use crate::{
     consts::MAX_REVIEW_COUNT,
     event::{AgentSession, AgentState, App, WorkflowStatus},
+    usage::TokenUsage,
 };
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -228,6 +229,15 @@ fn agent_panel(title: &'static str, session: &AgentSession, height: u16) -> Para
         AgentState::Cancelled => ("Cancelled", Color::LightMagenta),
     };
 
+    let mut block = Block::bordered().title(title);
+    if let Some(usage) = usage_summary(session) {
+        block = block.title_bottom(
+            Line::from(usage)
+                .right_aligned()
+                .style(Style::default().fg(Color::DarkGray)),
+        );
+    }
+
     let spacing = if height >= 5 { "\n\n" } else { "\n" };
     Paragraph::new(format!(
         "Status: {status}{spacing}Current activity: {}",
@@ -235,5 +245,81 @@ fn agent_panel(title: &'static str, session: &AgentSession, height: u16) -> Para
     ))
     .style(Style::default().fg(color))
     .wrap(Wrap { trim: true })
-    .block(Block::bordered().title(title))
+    .block(block)
+}
+
+fn usage_summary(session: &AgentSession) -> Option<String> {
+    let tokens = session.tokens;
+    let tokens = (tokens != TokenUsage::default()).then(|| {
+        format!(
+            "{} in ({} cached) · {} out",
+            compact(tokens.input),
+            compact(tokens.cached_input),
+            compact(tokens.output)
+        )
+    });
+    let process = session.process.map(|process| {
+        let mib = process.rss_kib / 1024;
+        let memory = if mib >= 1024 {
+            format!("{:.1} GB", process.rss_kib as f64 / (1024.0 * 1024.0))
+        } else {
+            format!("{mib} MB")
+        };
+        format!("CPU {:.0}% · {memory}", process.cpu_percent)
+    });
+
+    let parts: Vec<String> = tokens.into_iter().chain(process).collect();
+    (!parts.is_empty()).then(|| format!(" {} ", parts.join(" │ ")))
+}
+
+fn compact(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{buffer::Buffer, widgets::Widget};
+
+    use super::*;
+    use crate::{event::AgentEvent, usage::ProcessUsage};
+
+    fn bottom_border(session: &AgentSession) -> String {
+        let area = Rect::new(0, 0, 80, 6);
+        let mut buffer = Buffer::empty(area);
+        agent_panel(" Coding Agent ", session, area.height).render(area, &mut buffer);
+        (0..area.width)
+            .map(|x| buffer[(x, area.bottom() - 1)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn bottom_border_shows_tokens_and_live_process() {
+        let mut session = AgentSession::new();
+        session.handle_event(AgentEvent::TokensUsed(TokenUsage { input: 12_340, cached_input: 11_900, output: 1_234 }));
+        session.handle_event(AgentEvent::ProcessSampled(ProcessUsage { cpu_percent: 34.4, rss_kib: 120 * 1024 }));
+        assert!(bottom_border(&session).ends_with("─ 12.3k in (11.9k cached) · 1.2k out │ CPU 34% · 120 MB ┘"));
+
+        session.handle_event(AgentEvent::Completed);
+        assert!(bottom_border(&session).ends_with("─ 12.3k in (11.9k cached) · 1.2k out ┘"));
+    }
+
+    #[test]
+    fn bottom_border_shows_process_alone_and_large_values() {
+        let mut session = AgentSession::new();
+        session.handle_event(AgentEvent::ProcessSampled(ProcessUsage { cpu_percent: 150.0, rss_kib: 1536 * 1024 }));
+        assert!(bottom_border(&session).ends_with("─ CPU 150% · 1.5 GB ┘"));
+
+        session.handle_event(AgentEvent::TokensUsed(TokenUsage { input: 2_500_000, cached_input: 999, output: 0 }));
+        assert!(bottom_border(&session).ends_with("─ 2.5M in (999 cached) · 0 out │ CPU 150% · 1.5 GB ┘"));
+    }
+
+    #[test]
+    fn bottom_border_is_plain_without_usage() {
+        let session = AgentSession::new();
+        assert_eq!(bottom_border(&session), format!("└{}┘", "─".repeat(78)));
+    }
 }
