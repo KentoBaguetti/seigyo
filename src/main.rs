@@ -2,6 +2,7 @@ mod agent;
 mod event;
 mod ui;
 mod consts;
+mod usage;
 
 use std::{io, time::Duration};
 
