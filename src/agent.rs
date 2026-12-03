@@ -3,7 +3,7 @@ use std::{process::Stdio, time::{Duration, Instant}};
 use serde_json::{Value};
 use tokio::{
     io::{AsyncBufReadExt, BufReader}, process::Command, sync::{mpsc::Sender, mpsc::Receiver},
-    time::{interval, MissedTickBehavior},
+    task::JoinHandle, time::{interval, MissedTickBehavior},
 };
 
 use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand, usage::{new_tokens, parse_turn_usage, snapshot, CpuSampler, TokenUsage}};
@@ -63,7 +63,7 @@ pub async fn run_agent(
         }
     };
 
-    let pid = child.id();
+    let sampler = child.id().map(|pid| tokio::spawn(sample_loop(tx.clone(), role, pid)));
     let _ = tx.send((role, AgentEvent::Started)).await;
 
     let stdout = child.stdout.take().unwrap();
@@ -89,9 +89,6 @@ pub async fn run_agent(
     let mut lines = BufReader::new(stdout).lines();
     let mut latest_agent_message: Option<String> = None;
     let mut run_reported = TokenUsage::default();
-    let mut sampler = CpuSampler::default();
-    let mut sample_interval = interval(Duration::from_secs(1));
-    sample_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     // Main loop to read codex output
     loop {
@@ -99,17 +96,9 @@ pub async fn run_agent(
             Some(AgentCommand::Cancel) = rx.recv() => {
                 let _ = child.kill().await;
                 stderr_task.abort();
+                stop(sampler).await;
                 let _ = tx.send((role, AgentEvent::Cancelled)).await;
                 return;
-            }
-            _ = sample_interval.tick() => {
-                if let Some(pid) = pid
-                    && let Some(rows) = snapshot().await
-                    && let Some(usage) = sampler.sample(&rows, pid, Instant::now())
-                {
-                    let _ = tx.send((role, AgentEvent::ProcessSampled(usage))).await;
-                }
-                continue;
             }
             line = lines.next_line() => line,
         };
@@ -150,6 +139,7 @@ pub async fn run_agent(
             Ok(None) => break,
 
             Err(err) => {
+                stop(sampler).await;
                 let _ = tx
                     .send((role, AgentEvent::Failed(err.to_string())))
                     .await;
@@ -160,6 +150,7 @@ pub async fn run_agent(
 
     let result = child.wait().await;
     let _ = stderr_task.await;
+    stop(sampler).await;
 
     match result {
         Ok(status) if status.success() => {
@@ -181,6 +172,28 @@ pub async fn run_agent(
                 .send((role, AgentEvent::Failed(err.to_string())))
                 .await;
         }
+    }
+}
+
+async fn sample_loop(tx: Sender<(AgentRole, AgentEvent)>, role: AgentRole, pid: u32) {
+    let mut sampler = CpuSampler::default();
+    let mut ticks = interval(Duration::from_secs(1));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        if let Some(rows) = snapshot().await
+            && let Some(usage) = sampler.sample(&rows, pid, Instant::now())
+            && tx.send((role, AgentEvent::ProcessSampled(usage))).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+async fn stop(task: Option<JoinHandle<()>>) {
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
     }
 }
 
