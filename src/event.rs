@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use crate::usage::{ProcessUsage, TokenUsage};
+
 /// Event
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
@@ -9,7 +11,9 @@ pub enum AgentEvent {
     Failed(String),
     ThreadStarted(String),
     ReviewReady(String),
-    Cancelled
+    Cancelled,
+    TokensUsed(TokenUsage),
+    ProcessSampled(ProcessUsage)
 }
 
 /// Current state of the agent
@@ -33,7 +37,9 @@ pub struct AgentSession {
     pub state: AgentState,
     pub thread_id: Option<String>,
     pub activity: String,
-    pub logs: Vec<String>
+    pub logs: Vec<String>,
+    pub tokens: TokenUsage,
+    pub process: Option<ProcessUsage>
 }
 
 impl AgentSession {
@@ -42,7 +48,9 @@ impl AgentSession {
             state: AgentState::Idle,
             thread_id: None,
             activity: "Waiting for agent...".to_string(),
-            logs: Vec::new()
+            logs: Vec::new(),
+            tokens: TokenUsage::default(),
+            process: None
         }
     }
 
@@ -61,12 +69,14 @@ impl AgentSession {
 
             AgentEvent::Completed => {
                 self.state = AgentState::Completed;
+                self.process = None;
                 self.activity = "Agent completed".to_string();
                 self.logs.push("Agent completed".to_string());
             }
 
             AgentEvent::Failed(err) => {
                 self.state = AgentState::Failed;
+                self.process = None;
                 self.activity = err.clone();
                 self.logs.push(format!("ERROR: {err}"));
             }
@@ -78,10 +88,19 @@ impl AgentSession {
 
             AgentEvent::Cancelled => {
                 self.state = AgentState::Cancelled;
+                self.process = None;
                 self.logs.push("Agent has been cancelled by user".to_string());
             }
 
             AgentEvent::ReviewReady(_) => {}
+
+            AgentEvent::TokensUsed(usage) => {
+                self.tokens += usage;
+            }
+
+            AgentEvent::ProcessSampled(usage) => {
+                self.process = Some(usage);
+            }
         }
         // keep track of the latest 100 logs
         if self.logs.len() > 100 {
@@ -136,3 +155,4 @@ pub struct ReviewJson {
     pub verdict: String,
     pub findings: String
 }
+
