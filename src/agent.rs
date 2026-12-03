@@ -1,11 +1,12 @@
-use std::process::Stdio;
+use std::{process::Stdio, time::Duration};
 
 use serde_json::{Value};
 use tokio::{
     io::{AsyncBufReadExt, BufReader}, process::Command, sync::{mpsc::Sender, mpsc::Receiver},
+    time::{interval, MissedTickBehavior},
 };
 
-use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand};
+use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand, usage::{parse_turn_usage, sample_tree}};
 
 pub async fn run_agent(
         tx: Sender<(AgentRole, AgentEvent)>,
@@ -62,6 +63,7 @@ pub async fn run_agent(
         }
     };
 
+    let pid = child.id();
     let _ = tx.send((role, AgentEvent::Started)).await;
 
     let stdout = child.stdout.take().unwrap();
@@ -86,6 +88,8 @@ pub async fn run_agent(
 
     let mut lines = BufReader::new(stdout).lines();
     let mut latest_agent_message: Option<String> = None;
+    let mut sample_interval = interval(Duration::from_secs(1));
+    sample_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     // Main loop to read codex output
     loop {
@@ -95,6 +99,12 @@ pub async fn run_agent(
                 stderr_task.abort();
                 let _ = tx.send((role, AgentEvent::Cancelled)).await;
                 return;
+            }
+            _ = sample_interval.tick() => {
+                if let Some(pid) = pid && let Some(usage) = sample_tree(pid).await {
+                    let _ = tx.send((role, AgentEvent::ProcessSampled(usage))).await;
+                }
+                continue;
             }
             line = lines.next_line() => line,
         };
@@ -111,6 +121,10 @@ pub async fn run_agent(
                             .send((role, AgentEvent::ThreadStarted(thread_id.to_string())))
                             .await;
                     }
+                }
+
+                if json["type"] == "turn.completed" && let Some(usage) = parse_turn_usage(&json) {
+                    let _ = tx.send((role, AgentEvent::TokensUsed(usage))).await;
                 }
 
                 if json["type"] == "item.completed"
