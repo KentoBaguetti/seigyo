@@ -47,13 +47,17 @@ pub async fn run_agent(
         }
     }
 
-    let mut child = match Command::new("codex")
+    let mut command = Command::new("codex");
+    command
         .args(&args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
             let _ = tx
