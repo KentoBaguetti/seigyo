@@ -156,3 +156,26 @@ pub struct ReviewJson {
     pub findings: String
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_accumulates_tokens_and_drops_process_when_done() {
+        let mut session = AgentSession::new();
+        session.handle_event(AgentEvent::Started);
+        session.handle_event(AgentEvent::TokensUsed(TokenUsage { input: 1000, cached_input: 600, output: 200 }));
+        session.handle_event(AgentEvent::ProcessSampled(ProcessUsage { cpu_percent: 12.5, rss_kib: 4096 }));
+        session.handle_event(AgentEvent::TokensUsed(TokenUsage { input: 500, cached_input: 100, output: 50 }));
+
+        assert_eq!(session.tokens, TokenUsage { input: 1500, cached_input: 700, output: 250 });
+        assert_eq!(session.process, Some(ProcessUsage { cpu_percent: 12.5, rss_kib: 4096 }));
+        assert_eq!(session.activity, "Codex started");
+        assert_eq!(session.logs, vec!["Agent started".to_string()]);
+
+        session.handle_event(AgentEvent::Completed);
+
+        assert_eq!(session.process, None);
+        assert_eq!(session.tokens, TokenUsage { input: 1500, cached_input: 700, output: 250 });
+    }
+}
