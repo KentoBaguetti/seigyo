@@ -81,11 +81,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let coder_box = coder_area.inner(inset);
     let reviewer_box = reviewer_area.inner(inset);
     frame.render_widget(
-        agent_panel(" Coding Agent ", &app.coder, coder_box.height),
+        agent_panel(" Coding Agent ", &app.coder, coder_box),
         coder_box,
     );
     frame.render_widget(
-        agent_panel(" Reviewer Agent ", &app.reviewer, reviewer_box.height),
+        agent_panel(" Reviewer Agent ", &app.reviewer, reviewer_box),
         reviewer_box,
     );
     draw_agent_arrows(frame, coder_box, handoff, reviewer_box, inset.horizontal);
@@ -220,7 +220,7 @@ fn draw_agent_arrows(frame: &mut Frame, coder: Rect, handoff: Rect, reviewer: Re
     }
 }
 
-fn agent_panel(title: &'static str, session: &AgentSession, height: u16) -> Paragraph<'static> {
+fn agent_panel(title: &'static str, session: &AgentSession, area: Rect) -> Paragraph<'static> {
     let (status, color) = match session.state {
         AgentState::Idle => ("Idle", Color::Gray),
         AgentState::Running => ("Running", Color::Yellow),
@@ -230,7 +230,7 @@ fn agent_panel(title: &'static str, session: &AgentSession, height: u16) -> Para
     };
 
     let mut block = Block::bordered().title(title);
-    if let Some(usage) = usage_summary(session) {
+    if let Some(usage) = usage_summary(session, area.width.saturating_sub(2)) {
         block = block.title_bottom(
             Line::from(usage)
                 .right_aligned()
@@ -238,7 +238,7 @@ fn agent_panel(title: &'static str, session: &AgentSession, height: u16) -> Para
         );
     }
 
-    let spacing = if height >= 5 { "\n\n" } else { "\n" };
+    let spacing = if area.height >= 5 { "\n\n" } else { "\n" };
     Paragraph::new(format!(
         "Status: {status}{spacing}Current activity: {}",
         session.activity
@@ -248,16 +248,7 @@ fn agent_panel(title: &'static str, session: &AgentSession, height: u16) -> Para
     .block(block)
 }
 
-fn usage_summary(session: &AgentSession) -> Option<String> {
-    let tokens = session.tokens;
-    let tokens = (tokens != TokenUsage::default()).then(|| {
-        format!(
-            "{} in ({} cached) · {} out",
-            compact(tokens.input),
-            compact(tokens.cached_input),
-            compact(tokens.output)
-        )
-    });
+fn usage_summary(session: &AgentSession, max_width: u16) -> Option<String> {
     let process = session.process.map(|process| {
         let mib = process.rss_kib / 1024;
         let memory = if mib >= 1024 {
@@ -267,9 +258,29 @@ fn usage_summary(session: &AgentSession) -> Option<String> {
         };
         format!("CPU {:.0}% · {memory}", process.cpu_percent)
     });
+    let tokens = Some(session.tokens).filter(|tokens| *tokens != TokenUsage::default());
+    let full_tokens = tokens.map(|tokens| {
+        format!(
+            "{} in ({} cached) · {} out",
+            compact(tokens.input),
+            compact(tokens.cached_input),
+            compact(tokens.output)
+        )
+    });
+    let short_tokens =
+        tokens.map(|tokens| format!("{} in · {} out", compact(tokens.input), compact(tokens.output)));
 
-    let parts: Vec<String> = tokens.into_iter().chain(process).collect();
-    (!parts.is_empty()).then(|| format!(" {} ", parts.join(" │ ")))
+    [
+        [&process, &full_tokens],
+        [&process, &short_tokens],
+        [&process, &None],
+        [&None, &short_tokens],
+    ]
+    .into_iter()
+    .map(|parts| parts.into_iter().flatten().cloned().collect::<Vec<_>>())
+    .filter(|parts| !parts.is_empty())
+    .map(|parts| format!(" {} ", parts.join(" │ ")))
+    .find(|summary| summary.chars().count() <= usize::from(max_width))
 }
 
 fn compact(n: u64) -> String {
@@ -291,9 +302,13 @@ mod tests {
     use crate::{event::AgentEvent, usage::ProcessUsage};
 
     fn bottom_border(session: &AgentSession) -> String {
-        let area = Rect::new(0, 0, 80, 6);
+        bottom_border_at(session, 80)
+    }
+
+    fn bottom_border_at(session: &AgentSession, width: u16) -> String {
+        let area = Rect::new(0, 0, width, 6);
         let mut buffer = Buffer::empty(area);
-        agent_panel(" Coding Agent ", session, area.height).render(area, &mut buffer);
+        agent_panel(" Coding Agent ", session, area).render(area, &mut buffer);
         (0..area.width)
             .map(|x| buffer[(x, area.bottom() - 1)].symbol())
             .collect()
@@ -304,7 +319,7 @@ mod tests {
         let mut session = AgentSession::new();
         session.handle_event(AgentEvent::TokensUsed(TokenUsage { input: 12_340, cached_input: 11_900, output: 1_234 }));
         session.handle_event(AgentEvent::ProcessSampled(ProcessUsage { cpu_percent: 34.4, rss_kib: 120 * 1024 }));
-        assert!(bottom_border(&session).ends_with("─ 12.3k in (11.9k cached) · 1.2k out │ CPU 34% · 120 MB ┘"));
+        assert!(bottom_border(&session).ends_with("─ CPU 34% · 120 MB │ 12.3k in (11.9k cached) · 1.2k out ┘"));
 
         session.handle_event(AgentEvent::Completed);
         assert!(bottom_border(&session).ends_with("─ 12.3k in (11.9k cached) · 1.2k out ┘"));
@@ -317,7 +332,20 @@ mod tests {
         assert!(bottom_border(&session).ends_with("─ CPU 150% · 1.5 GB ┘"));
 
         session.handle_event(AgentEvent::TokensUsed(TokenUsage { input: 2_500_000, cached_input: 999, output: 0 }));
-        assert!(bottom_border(&session).ends_with("─ 2.5M in (999 cached) · 0 out │ CPU 150% · 1.5 GB ┘"));
+        assert!(bottom_border(&session).ends_with("─ CPU 150% · 1.5 GB │ 2.5M in (999 cached) · 0 out ┘"));
+    }
+
+    #[test]
+    fn narrow_panels_drop_token_detail_before_process_usage() {
+        let mut session = AgentSession::new();
+        session.handle_event(AgentEvent::TokensUsed(TokenUsage { input: 12_340, cached_input: 11_900, output: 1_234 }));
+        session.handle_event(AgentEvent::ProcessSampled(ProcessUsage { cpu_percent: 34.4, rss_kib: 120 * 1024 }));
+        assert_eq!(bottom_border_at(&session, 50), format!("└{} CPU 34% · 120 MB │ 12.3k in · 1.2k out ┘", "─".repeat(8)));
+        assert_eq!(bottom_border_at(&session, 30), format!("└{} CPU 34% · 120 MB ┘", "─".repeat(10)));
+        assert_eq!(bottom_border_at(&session, 12), format!("└{}┘", "─".repeat(10)));
+
+        session.handle_event(AgentEvent::Completed);
+        assert_eq!(bottom_border_at(&session, 30), format!("└{} 12.3k in · 1.2k out ┘", "─".repeat(7)));
     }
 
     #[test]
