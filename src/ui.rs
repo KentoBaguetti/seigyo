@@ -273,10 +273,13 @@ fn usage_summary(session: &AgentSession) -> Option<String> {
 }
 
 fn compact(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
-        _ => format!("{:.1}M", n as f64 / 1e6),
+    let thousands = (n as f64 / 100.0).round() / 10.0;
+    if n < 1_000 {
+        n.to_string()
+    } else if thousands < 1_000.0 {
+        format!("{thousands:.1}k")
+    } else {
+        format!("{:.1}M", n as f64 / 1e6)
     }
 }
 
@@ -315,6 +318,13 @@ mod tests {
 
         session.handle_event(AgentEvent::TokensUsed(TokenUsage { input: 2_500_000, cached_input: 999, output: 0 }));
         assert!(bottom_border(&session).ends_with("─ 2.5M in (999 cached) · 0 out │ CPU 150% · 1.5 GB ┘"));
+    }
+
+    #[test]
+    fn token_counts_that_round_to_a_thousand_k_show_as_millions() {
+        let mut session = AgentSession::new();
+        session.handle_event(AgentEvent::TokensUsed(TokenUsage { input: 999_950, cached_input: 999_949, output: 999_999 }));
+        assert!(bottom_border(&session).ends_with("─ 1.0M in (999.9k cached) · 1.0M out ┘"));
     }
 
     #[test]
