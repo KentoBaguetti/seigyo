@@ -18,6 +18,23 @@ impl AddAssign for TokenUsage {
     }
 }
 
+impl TokenUsage {
+    fn saturating_sub(self, other: Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(other.input),
+            cached_input: self.cached_input.saturating_sub(other.cached_input),
+            output: self.output.saturating_sub(other.output),
+        }
+    }
+}
+
+/// Codex reports usage cumulative per process, starting from zero in each new process, resumes included.
+pub fn new_tokens(run_reported: &mut TokenUsage, reported: TokenUsage) -> TokenUsage {
+    let delta = reported.saturating_sub(*run_reported);
+    *run_reported = reported;
+    delta
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProcessUsage {
     pub cpu_percent: f32,
@@ -130,6 +147,19 @@ mod tests {
         assert_eq!(
             tree_usage(output, 100),
             Some(ProcessUsage { cpu_percent: 11.0, rss_kib: 24000 })
+        );
+    }
+
+    #[test]
+    fn new_tokens_counts_only_growth_since_last_report() {
+        let mut run_reported = TokenUsage::default();
+        let first = TokenUsage { input: 10_000, cached_input: 6_000, output: 1_000 };
+        let second = TokenUsage { input: 15_000, cached_input: 9_000, output: 1_500 };
+
+        assert_eq!(new_tokens(&mut run_reported, first), first);
+        assert_eq!(
+            new_tokens(&mut run_reported, second),
+            TokenUsage { input: 5_000, cached_input: 3_000, output: 500 }
         );
     }
 

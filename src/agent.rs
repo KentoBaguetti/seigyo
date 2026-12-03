@@ -6,7 +6,7 @@ use tokio::{
     time::{interval, MissedTickBehavior},
 };
 
-use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand, usage::{parse_turn_usage, sample_tree}};
+use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand, usage::{new_tokens, parse_turn_usage, sample_tree, TokenUsage}};
 
 pub async fn run_agent(
         tx: Sender<(AgentRole, AgentEvent)>,
@@ -88,6 +88,7 @@ pub async fn run_agent(
 
     let mut lines = BufReader::new(stdout).lines();
     let mut latest_agent_message: Option<String> = None;
+    let mut run_reported = TokenUsage::default();
     let mut sample_interval = interval(Duration::from_secs(1));
     sample_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -123,8 +124,9 @@ pub async fn run_agent(
                     }
                 }
 
-                if json["type"] == "turn.completed" && let Some(usage) = parse_turn_usage(&json) {
-                    let _ = tx.send((role, AgentEvent::TokensUsed(usage))).await;
+                if json["type"] == "turn.completed" && let Some(reported) = parse_turn_usage(&json) {
+                    let used = new_tokens(&mut run_reported, reported);
+                    let _ = tx.send((role, AgentEvent::TokensUsed(used))).await;
                 }
 
                 if json["type"] == "item.completed"
