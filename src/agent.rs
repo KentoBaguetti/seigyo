@@ -1,4 +1,4 @@
-use std::{process::Stdio, time::Duration};
+use std::{process::Stdio, time::{Duration, Instant}};
 
 use serde_json::{Value};
 use tokio::{
@@ -6,7 +6,7 @@ use tokio::{
     time::{interval, MissedTickBehavior},
 };
 
-use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand, usage::{new_tokens, parse_turn_usage, sample_tree, TokenUsage}};
+use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand, usage::{new_tokens, parse_turn_usage, snapshot, CpuSampler, TokenUsage}};
 
 pub async fn run_agent(
         tx: Sender<(AgentRole, AgentEvent)>,
@@ -89,6 +89,7 @@ pub async fn run_agent(
     let mut lines = BufReader::new(stdout).lines();
     let mut latest_agent_message: Option<String> = None;
     let mut run_reported = TokenUsage::default();
+    let mut sampler = CpuSampler::default();
     let mut sample_interval = interval(Duration::from_secs(1));
     sample_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -102,7 +103,10 @@ pub async fn run_agent(
                 return;
             }
             _ = sample_interval.tick() => {
-                if let Some(pid) = pid && let Some(usage) = sample_tree(pid).await {
+                if let Some(pid) = pid
+                    && let Some(rows) = snapshot().await
+                    && let Some(usage) = sampler.sample(&rows, pid, Instant::now())
+                {
                     let _ = tx.send((role, AgentEvent::ProcessSampled(usage))).await;
                 }
                 continue;
