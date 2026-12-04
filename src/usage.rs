@@ -272,4 +272,5 @@ pub async fn snapshot() -> Option<Vec<ProcRow>> {
 }
 
 #[cfg(test)]
+#[path = "tests/usage_tests.rs"]
 mod tests;
