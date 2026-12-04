@@ -2,6 +2,7 @@ mod agent;
 mod event;
 mod ui;
 mod consts;
+mod usage;
 
 use std::{io, time::Duration};
 
@@ -10,6 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::event::{AgentCommand, AgentEvent, AgentRole, AgentState, App, ReviewJson, WorkflowStatus};
 use crate::consts::{REVIEW_INSTRUCTIONS, CODER_REVIEW_INSTRUCTIONS, MAX_REVIEW_COUNT};
+use crate::usage::TokenUsage;
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -197,6 +199,8 @@ async fn main() -> io::Result<()> {
                                     app.previous_input = Some(prompt.clone());
                                     app.coder.state = AgentState::Running;
                                     app.revision_count = 0;
+                                    app.coder.tokens = TokenUsage::default();
+                                    app.reviewer.tokens = TokenUsage::default();
                                     app.latest_review = None;
                                     app.baseline_git_commit = record_git_command_output(vec!["rev-parse".to_string(), "--verify".to_string(), "HEAD".to_string()]); // get the baseline git commit hash
                                     app.workflow_status = WorkflowStatus::Running;

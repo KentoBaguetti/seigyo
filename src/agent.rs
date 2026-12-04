@@ -1,11 +1,12 @@
-use std::process::Stdio;
+use std::{process::Stdio, time::{Duration, Instant}};
 
 use serde_json::{Value};
 use tokio::{
     io::{AsyncBufReadExt, BufReader}, process::Command, sync::{mpsc::Sender, mpsc::Receiver},
+    task::JoinHandle, time::{interval, MissedTickBehavior},
 };
 
-use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand};
+use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand, usage::{new_tokens, parse_turn_usage, snapshot, CpuSampler, TokenUsage}};
 
 pub async fn run_agent(
         tx: Sender<(AgentRole, AgentEvent)>,
@@ -46,13 +47,17 @@ pub async fn run_agent(
         }
     }
 
-    let mut child = match Command::new("codex")
+    let mut command = Command::new("codex");
+    command
         .args(&args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
             let _ = tx
@@ -62,6 +67,7 @@ pub async fn run_agent(
         }
     };
 
+    let sampler = child.id().map(|pid| tokio::spawn(sample_loop(tx.clone(), role, pid)));
     let _ = tx.send((role, AgentEvent::Started)).await;
 
     let stdout = child.stdout.take().unwrap();
@@ -86,6 +92,7 @@ pub async fn run_agent(
 
     let mut lines = BufReader::new(stdout).lines();
     let mut latest_agent_message: Option<String> = None;
+    let mut run_reported = TokenUsage::default();
 
     // Main loop to read codex output
     loop {
@@ -93,6 +100,7 @@ pub async fn run_agent(
             Some(AgentCommand::Cancel) = rx.recv() => {
                 let _ = child.kill().await;
                 stderr_task.abort();
+                stop(sampler).await;
                 let _ = tx.send((role, AgentEvent::Cancelled)).await;
                 return;
             }
@@ -113,6 +121,11 @@ pub async fn run_agent(
                     }
                 }
 
+                if json["type"] == "turn.completed" && let Some(reported) = parse_turn_usage(&json) {
+                    let used = new_tokens(&mut run_reported, reported);
+                    let _ = tx.send((role, AgentEvent::TokensUsed(used))).await;
+                }
+
                 if json["type"] == "item.completed"
                     && json["item"]["type"] == "agent_message"
                     && let Some(text) = json["item"]["text"].as_str()
@@ -130,6 +143,7 @@ pub async fn run_agent(
             Ok(None) => break,
 
             Err(err) => {
+                stop(sampler).await;
                 let _ = tx
                     .send((role, AgentEvent::Failed(err.to_string())))
                     .await;
@@ -140,6 +154,7 @@ pub async fn run_agent(
 
     let result = child.wait().await;
     let _ = stderr_task.await;
+    stop(sampler).await;
 
     match result {
         Ok(status) if status.success() => {
@@ -161,6 +176,39 @@ pub async fn run_agent(
                 .send((role, AgentEvent::Failed(err.to_string())))
                 .await;
         }
+    }
+}
+
+/// Samples the agent's process tree once a second and sends each reading to the app.
+/// Runs until the receiver is dropped or the task is aborted.
+///
+/// Parameters:
+///   - tx: Sender<(AgentRole, AgentEvent)>, the channel to the app
+///   - role: AgentRole, which agent the readings belong to
+///   - pid: u32, the pid of the Codex process
+async fn sample_loop(tx: Sender<(AgentRole, AgentEvent)>, role: AgentRole, pid: u32) {
+    let mut sampler = CpuSampler::default();
+    let mut ticks = interval(Duration::from_secs(1));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        if let Some(rows) = snapshot().await
+            && let Some(usage) = sampler.sample(&rows, pid, Instant::now())
+            && tx.send((role, AgentEvent::ProcessSampled(usage))).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Aborts a background task, if there is one, and waits for it to finish.
+///
+/// Parameters:
+///   - task: Option<JoinHandle<()>>, the task to stop
+async fn stop(task: Option<JoinHandle<()>>) {
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
     }
 }
 

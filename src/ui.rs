@@ -9,6 +9,7 @@ use ratatui::{
 use crate::{
     consts::MAX_REVIEW_COUNT,
     event::{AgentSession, AgentState, App, WorkflowStatus},
+    usage::TokenUsage,
 };
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -80,11 +81,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let coder_box = coder_area.inner(inset);
     let reviewer_box = reviewer_area.inner(inset);
     frame.render_widget(
-        agent_panel(" Coding Agent ", &app.coder, coder_box.height),
+        agent_panel(" Coding Agent ", &app.coder, coder_box),
         coder_box,
     );
     frame.render_widget(
-        agent_panel(" Reviewer Agent ", &app.reviewer, reviewer_box.height),
+        agent_panel(" Reviewer Agent ", &app.reviewer, reviewer_box),
         reviewer_box,
     );
     draw_agent_arrows(frame, coder_box, handoff, reviewer_box, inset.horizontal);
@@ -219,7 +220,17 @@ fn draw_agent_arrows(frame: &mut Frame, coder: Rect, handoff: Rect, reviewer: Re
     }
 }
 
-fn agent_panel(title: &'static str, session: &AgentSession, height: u16) -> Paragraph<'static> {
+/// Builds the bordered panel showing an agent's status and activity, with resource usage
+/// in the bottom border when there is any.
+///
+/// Parameters:
+///   - title: &'static str, the panel title
+///   - session: &AgentSession, the agent to show
+///   - area: Rect, where the panel will be drawn; its size decides spacing and how much usage fits
+///
+/// Returns:
+///   - Paragraph<'static>: the panel widget
+fn agent_panel(title: &'static str, session: &AgentSession, area: Rect) -> Paragraph<'static> {
     let (status, color) = match session.state {
         AgentState::Idle => ("Idle", Color::Gray),
         AgentState::Running => ("Running", Color::Yellow),
@@ -228,12 +239,87 @@ fn agent_panel(title: &'static str, session: &AgentSession, height: u16) -> Para
         AgentState::Cancelled => ("Cancelled", Color::LightMagenta),
     };
 
-    let spacing = if height >= 5 { "\n\n" } else { "\n" };
+    let mut block = Block::bordered().title(title);
+    if let Some(usage) = usage_summary(session, area.width.saturating_sub(2)) {
+        block = block.title_bottom(
+            Line::from(usage)
+                .right_aligned()
+                .style(Style::default().fg(Color::DarkGray)),
+        );
+    }
+
+    let spacing = if area.height >= 5 { "\n\n" } else { "\n" };
     Paragraph::new(format!(
         "Status: {status}{spacing}Current activity: {}",
         session.activity
     ))
     .style(Style::default().fg(color))
     .wrap(Wrap { trim: true })
-    .block(Block::bordered().title(title))
+    .block(block)
 }
+
+/// Formats the agent's CPU, memory, and token usage to fit in a given width. Token detail is
+/// dropped before process usage as the width shrinks.
+///
+/// Parameters:
+///   - session: &AgentSession, the agent to summarize
+///   - max_width: u16, the most characters the summary may take
+///
+/// Returns:
+///   - Option<String>: the widest summary that fits, or None when there is no usage or nothing fits
+fn usage_summary(session: &AgentSession, max_width: u16) -> Option<String> {
+    let process = session.process.map(|process| {
+        let mib = process.rss_kib / 1024;
+        let memory = if mib >= 1024 {
+            format!("{:.1} GB", process.rss_kib as f64 / (1024.0 * 1024.0))
+        } else {
+            format!("{mib} MB")
+        };
+        format!("CPU {:.0}% · {memory}", process.cpu_percent)
+    });
+    let tokens = Some(session.tokens).filter(|tokens| *tokens != TokenUsage::default());
+    let full_tokens = tokens.map(|tokens| {
+        format!(
+            "{} in ({} cached) · {} out",
+            compact(tokens.input),
+            compact(tokens.cached_input),
+            compact(tokens.output)
+        )
+    });
+    let short_tokens =
+        tokens.map(|tokens| format!("{} in · {} out", compact(tokens.input), compact(tokens.output)));
+
+    [
+        [&process, &full_tokens],
+        [&process, &short_tokens],
+        [&process, &None],
+        [&None, &short_tokens],
+    ]
+    .into_iter()
+    .map(|parts| parts.into_iter().flatten().cloned().collect::<Vec<_>>())
+    .filter(|parts| !parts.is_empty())
+    .map(|parts| format!(" {} ", parts.join(" │ ")))
+    .find(|summary| summary.chars().count() <= usize::from(max_width))
+}
+
+/// Abbreviates a count with a k or M suffix, rounding before choosing the unit so values like
+/// 999,950 show as 1.0M rather than 1000.0k.
+///
+/// Parameters:
+///   - n: u64, the count to format
+///
+/// Returns:
+///   - String: the count as written, or abbreviated to one decimal place
+fn compact(n: u64) -> String {
+    let thousands = (n as f64 / 100.0).round() / 10.0;
+    if n < 1_000 {
+        n.to_string()
+    } else if thousands < 1_000.0 {
+        format!("{thousands:.1}k")
+    } else {
+        format!("{:.1}M", n as f64 / 1e6)
+    }
+}
+
+#[cfg(test)]
+mod tests;
