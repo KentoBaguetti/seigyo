@@ -179,6 +179,13 @@ pub async fn run_agent(
     }
 }
 
+/// Samples the agent's process tree once a second and sends each reading to the app.
+/// Runs until the receiver is dropped or the task is aborted.
+///
+/// Parameters:
+///   - tx: Sender<(AgentRole, AgentEvent)>, the channel to the app
+///   - role: AgentRole, which agent the readings belong to
+///   - pid: u32, the pid of the Codex process
 async fn sample_loop(tx: Sender<(AgentRole, AgentEvent)>, role: AgentRole, pid: u32) {
     let mut sampler = CpuSampler::default();
     let mut ticks = interval(Duration::from_secs(1));
@@ -194,6 +201,10 @@ async fn sample_loop(tx: Sender<(AgentRole, AgentEvent)>, role: AgentRole, pid: 
     }
 }
 
+/// Aborts a background task, if there is one, and waits for it to finish.
+///
+/// Parameters:
+///   - task: Option<JoinHandle<()>>, the task to stop
 async fn stop(task: Option<JoinHandle<()>>) {
     if let Some(task) = task {
         task.abort();

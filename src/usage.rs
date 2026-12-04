@@ -22,6 +22,13 @@ impl AddAssign for TokenUsage {
 }
 
 impl TokenUsage {
+    /// Subtracts another usage field by field, clamping each field at zero.
+    ///
+    /// Parameters:
+    ///   - other: TokenUsage, the usage to subtract
+    ///
+    /// Returns:
+    ///   - TokenUsage: the per-field difference, never below zero
     fn saturating_sub(self, other: Self) -> Self {
         Self {
             input: self.input.saturating_sub(other.input),
@@ -31,7 +38,15 @@ impl TokenUsage {
     }
 }
 
+/// Converts a cumulative token report into the tokens used since the previous report.
 /// Codex reports usage cumulative per process, starting from zero in each new process, resumes included.
+///
+/// Parameters:
+///   - run_reported: &mut TokenUsage, the last cumulative report for this process; updated to `reported`
+///   - reported: TokenUsage, the latest cumulative report
+///
+/// Returns:
+///   - TokenUsage: the tokens used since the previous report
 pub fn new_tokens(run_reported: &mut TokenUsage, reported: TokenUsage) -> TokenUsage {
     let delta = reported.saturating_sub(*run_reported);
     *run_reported = reported;
@@ -44,6 +59,13 @@ pub struct ProcessUsage {
     pub rss_kib: u64,
 }
 
+/// Reads the token usage from a Codex `turn.completed` event. Missing fields count as zero.
+///
+/// Parameters:
+///   - json: &Value, the parsed JSON event
+///
+/// Returns:
+///   - Option<TokenUsage>: the usage, or None when the event has no `usage` object
 pub fn parse_turn_usage(json: &Value) -> Option<TokenUsage> {
     let usage = json.get("usage")?.as_object()?;
     let field = |name| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
@@ -70,6 +92,20 @@ pub struct CpuSampler {
 }
 
 impl CpuSampler {
+    /// Measures CPU and memory for a process and its descendants since the previous sample.
+    ///
+    /// CPU is the growth in CPU time of the processes alive at both samples, so the figure is a
+    /// lower bound: a process that starts and exits between two samples is never seen, and a
+    /// process that exits loses the CPU time it used after the previous sample.
+    ///
+    /// Parameters:
+    ///   - rows: &[ProcRow], a snapshot of every process on the system
+    ///   - root: u32, the pid at the top of the tree to measure
+    ///   - now: Instant, when the snapshot was taken
+    ///
+    /// Returns:
+    ///   - Option<ProcessUsage>: CPU percent over the window and current resident memory, or None
+    ///     on the first sample or when `root` is not running
     pub fn sample(&mut self, rows: &[ProcRow], root: u32, now: Instant) -> Option<ProcessUsage> {
         let members = tree_members(rows, root)?;
         let rss_kib = members.iter().map(|row| row.rss_kib).sum();
@@ -86,6 +122,15 @@ impl CpuSampler {
     }
 }
 
+/// Finds the root process, its descendants, and any process in the root's process group,
+/// which catches children that daemonized and were reparented away from the tree.
+///
+/// Parameters:
+///   - rows: &[ProcRow], a snapshot of every process on the system
+///   - root: u32, the pid at the top of the tree
+///
+/// Returns:
+///   - Option<Vec<&ProcRow>>: the matching rows, or None when `root` is not in `rows`
 fn tree_members(rows: &[ProcRow], root: u32) -> Option<Vec<&ProcRow>> {
     if !rows.iter().any(|row| row.pid == root) {
         return None;
@@ -109,6 +154,13 @@ fn tree_members(rows: &[ProcRow], root: u32) -> Option<Vec<&ProcRow>> {
     )
 }
 
+/// Parses one line of `ps -o pid=,ppid=,pgid=,time=,rss=` output.
+///
+/// Parameters:
+///   - line: &str, one line of `ps` output
+///
+/// Returns:
+///   - Option<ProcRow>: the parsed row, or None for headers, blank lines, or malformed lines
 #[cfg(any(not(target_os = "linux"), test))]
 fn parse_ps_row(line: &str) -> Option<ProcRow> {
     let mut fields = line.split_whitespace();
@@ -122,6 +174,13 @@ fn parse_ps_row(line: &str) -> Option<ProcRow> {
     fields.next().is_none().then_some(row)
 }
 
+/// Parses a `ps` CPU time in the form `[[dd-]hh:]mm:ss[.ff]`.
+///
+/// Parameters:
+///   - field: &str, the TIME column from `ps`
+///
+/// Returns:
+///   - Option<Duration>: the CPU time, or None when the field is malformed
 #[cfg(any(not(target_os = "linux"), test))]
 fn parse_cpu_time(field: &str) -> Option<Duration> {
     let (days, clock) = match field.split_once('-') {
@@ -141,6 +200,10 @@ fn parse_cpu_time(field: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds + (days * 86_400) as f64).ok()
 }
 
+/// Lists every process on the system by running `ps`.
+///
+/// Returns:
+///   - Option<Vec<ProcRow>>: one row per process, or None when `ps` could not be run
 #[cfg(not(target_os = "linux"))]
 pub async fn snapshot() -> Option<Vec<ProcRow>> {
     let output = tokio::process::Command::new("ps")
@@ -152,6 +215,15 @@ pub async fn snapshot() -> Option<Vec<ProcRow>> {
     Some(String::from_utf8_lossy(&output.stdout).lines().filter_map(parse_ps_row).collect())
 }
 
+/// Parses the contents of `/proc/<pid>/stat`. Fields are read after the last `)` because the
+/// command name may itself contain spaces and parentheses.
+///
+/// Parameters:
+///   - line: &str, the contents of the stat file
+///   - page_kib: u64, the memory page size in KiB, used to convert the RSS page count
+///
+/// Returns:
+///   - Option<ProcRow>: the parsed row, or None when the line is malformed
 #[cfg(any(target_os = "linux", test))]
 fn parse_stat(line: &str, page_kib: u64) -> Option<ProcRow> {
     let (head, tail) = line.rsplit_once(')')?;
@@ -167,6 +239,10 @@ fn parse_stat(line: &str, page_kib: u64) -> Option<ProcRow> {
     })
 }
 
+/// Lists every process on the system by reading `/proc`.
+///
+/// Returns:
+///   - Option<Vec<ProcRow>>: one row per readable process, or None when `/proc` could not be read
 #[cfg(target_os = "linux")]
 pub async fn snapshot() -> Option<Vec<ProcRow>> {
     use std::sync::OnceLock;

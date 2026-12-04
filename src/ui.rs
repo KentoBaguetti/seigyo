@@ -220,6 +220,16 @@ fn draw_agent_arrows(frame: &mut Frame, coder: Rect, handoff: Rect, reviewer: Re
     }
 }
 
+/// Builds the bordered panel showing an agent's status and activity, with resource usage
+/// in the bottom border when there is any.
+///
+/// Parameters:
+///   - title: &'static str, the panel title
+///   - session: &AgentSession, the agent to show
+///   - area: Rect, where the panel will be drawn; its size decides spacing and how much usage fits
+///
+/// Returns:
+///   - Paragraph<'static>: the panel widget
 fn agent_panel(title: &'static str, session: &AgentSession, area: Rect) -> Paragraph<'static> {
     let (status, color) = match session.state {
         AgentState::Idle => ("Idle", Color::Gray),
@@ -248,6 +258,15 @@ fn agent_panel(title: &'static str, session: &AgentSession, area: Rect) -> Parag
     .block(block)
 }
 
+/// Formats the agent's CPU, memory, and token usage to fit in a given width. Token detail is
+/// dropped before process usage as the width shrinks.
+///
+/// Parameters:
+///   - session: &AgentSession, the agent to summarize
+///   - max_width: u16, the most characters the summary may take
+///
+/// Returns:
+///   - Option<String>: the widest summary that fits, or None when there is no usage or nothing fits
 fn usage_summary(session: &AgentSession, max_width: u16) -> Option<String> {
     let process = session.process.map(|process| {
         let mib = process.rss_kib / 1024;
@@ -283,6 +302,14 @@ fn usage_summary(session: &AgentSession, max_width: u16) -> Option<String> {
     .find(|summary| summary.chars().count() <= usize::from(max_width))
 }
 
+/// Abbreviates a count with a k or M suffix, rounding before choosing the unit so values like
+/// 999,950 show as 1.0M rather than 1000.0k.
+///
+/// Parameters:
+///   - n: u64, the count to format
+///
+/// Returns:
+///   - String: the count as written, or abbreviated to one decimal place
 fn compact(n: u64) -> String {
     let thousands = (n as f64 / 100.0).round() / 10.0;
     if n < 1_000 {
