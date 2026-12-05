@@ -157,4 +157,5 @@ pub struct ReviewJson {
 }
 
 #[cfg(test)]
+#[path = "tests/event_tests.rs"]
 mod tests;
