@@ -322,4 +322,5 @@ fn compact(n: u64) -> String {
 }
 
 #[cfg(test)]
+#[path = "tests/ui_tests.rs"]
 mod tests;
