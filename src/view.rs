@@ -3,6 +3,7 @@ use crate::{
     event::AgentRole,
     input::Edit,
     keybindings,
+    session::AgentState,
     workspace::Workspace,
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -74,12 +75,11 @@ impl View {
     pub fn role(&self, app: &App) -> AgentRole {
         match self.focus {
             Focus::Log(role) => role,
-            Focus::Prompt if app.coder.state == crate::session::AgentState::Running => {
-                AgentRole::Coder
-            }
+            Focus::Prompt if app.reviewer.is_running() => AgentRole::Reviewer,
+            Focus::Prompt if app.coder.is_running() => AgentRole::Coder,
             Focus::Prompt
-                if app.reviewer.state != crate::session::AgentState::Idle
-                    && app.coder.state != crate::session::AgentState::Failed =>
+                if app.reviewer.state != AgentState::Idle
+                    && app.coder.state != AgentState::Failed =>
             {
                 AgentRole::Reviewer
             }

@@ -270,3 +270,19 @@ fn resize_warning_blocks_hidden_input_and_launches_until_redrawn() {
     assert_eq!(app.update(action), Some(crate::app::Effect::CancelAgent));
     assert_eq!(app.input.text(), "saved draft");
 }
+
+#[test]
+fn narrow_dashboard_follows_running_reviewer_unless_a_log_is_selected() {
+    let mut app = App::new();
+    let mut view = View::default();
+    submit(&mut app, "Implement export".into(), Some("abc".into()));
+    send(&mut app, Coder, Failed("Build failed".into()));
+    app.update(Action::ManualReview);
+    send(&mut app, Reviewer, Activity("Checking diff now".into()));
+    let active = screen(&app, &mut view, 60, 19);
+    assert!(active.contains("Reviewer log") && !active.contains("Coder log"));
+    view.key(key(Tab), &app);
+    send(&mut app, Reviewer, Activity("Still checking".into()));
+    let selected = screen(&app, &mut view, 60, 19);
+    assert!(selected.contains("Coder log") && !selected.contains("Reviewer log"));
+}
