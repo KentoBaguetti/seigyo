@@ -127,12 +127,12 @@ pub async fn run_agent(
                     continue;
                 };
 
-                if json["type"] == "thread.started" {
-                    if let Some(thread_id) = json["thread_id"].as_str() {
-                        let _ = tx
-                            .send((role, AgentEvent::ThreadStarted(thread_id.to_string())))
-                            .await;
-                    }
+                if json["type"] == "thread.started"
+                    && let Some(thread_id) = json["thread_id"].as_str()
+                {
+                    let _ = tx
+                        .send((role, AgentEvent::ThreadStarted(thread_id.to_string())))
+                        .await;
                 }
 
                 if json["type"] == "turn.completed"

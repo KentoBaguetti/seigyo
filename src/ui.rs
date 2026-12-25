@@ -1,262 +1,575 @@
-use ratatui::{
-    Frame,
-    layout::{Constraint, Direction, Layout, Margin, Rect},
-    style::{Color, Style},
-    text::{Line, Span},
-    widgets::{Block, Paragraph, Wrap},
-};
-
 use crate::{
     consts::MAX_REVIEW_COUNT,
-    event::{AgentSession, AgentState, App, WorkflowStatus},
+    event::{
+        AgentRole::{self, *},
+        AgentSession, AgentState, App, WorkflowStatus,
+    },
     usage::TokenUsage,
+    view::{Focus, Mode, Scroll, View},
 };
+use ratatui::{
+    Frame,
+    layout::{Constraint::*, Layout, Margin, Rect},
+    style::{Color, Stylize},
+    text::{Line, Span},
+    widgets::{Block, Paragraph},
+};
+use unicode_segmentation::UnicodeSegmentation;
 
-pub fn draw(frame: &mut Frame, app: &App) {
-    const FULL_TOP_SPACING: u16 = 3;
-    const FULL_AGENT_HEIGHT: u16 = 6;
-    const ARROW_HEIGHT: u16 = 2;
-    const FOOTER_HEIGHT: u16 = 3;
-    const MIN_LOG_HEIGHT: u16 = 5;
-    const MAX_LOG_HEIGHT: u16 = 30;
-    const BORDER_ROWS: u16 = 2;
-    const MIN_PROMPT_HEIGHT: u16 = BORDER_ROWS + 1;
+const ACCENT: Color = Color::Cyan;
+const MUTED: Color = Color::DarkGray;
+const WARN: Color = Color::Yellow;
 
-    let area = frame.area();
-    let full_layout_min_height = FULL_TOP_SPACING
-        + 2 * FULL_AGENT_HEIGHT
-        + ARROW_HEIGHT
-        + FOOTER_HEIGHT
-        + MIN_LOG_HEIGHT
-        + MIN_PROMPT_HEIGHT;
-    let (top_spacing, agent_height) = if area.height < full_layout_min_height {
-        (1, 4)
-    } else {
-        (FULL_TOP_SPACING, FULL_AGENT_HEIGHT)
-    };
-    let prompt_width = area.width.saturating_sub(2).max(1);
-    let (mut prompt_lines, mut cursor_column) = wrap_line(&app.input, prompt_width);
-    // The cursor moves to the next row when the final row is full.
-    if cursor_column == prompt_width {
-        prompt_lines.push(String::new());
-        cursor_column = 0;
+fn status(app: &App) -> (&'static str, Color) {
+    use WorkflowStatus::*;
+    match app.workflow_status {
+        Idle => ("Ready", ACCENT),
+        Running | Revising if app.reviewer.state == AgentState::Running => ("Reviewing", ACCENT),
+        Running => ("Coding", ACCENT),
+        Revising => ("Revising", ACCENT),
+        Passed => ("✓ Passed", Color::Green),
+        Cancelled => ("Cancelled", Color::LightMagenta),
+        ChangesStillRequested => ("! Changes still requested", WARN),
+        NeedsManualAttention => ("! Needs attention", Color::LightRed),
     }
-    let available = area
-        .height
-        .saturating_sub(top_spacing + 2 * agent_height + ARROW_HEIGHT + FOOTER_HEIGHT);
-    let max_prompt_height = available
-        .saturating_sub(MIN_LOG_HEIGHT)
-        .max(MIN_PROMPT_HEIGHT);
-    let prompt_height =
-        (prompt_lines.len() + usize::from(BORDER_ROWS)).min(usize::from(max_prompt_height)) as u16;
-    let log_height = available.saturating_sub(prompt_height).min(MAX_LOG_HEIGHT);
-
-    let [
-        _top_spacing,
-        coder_area,
-        handoff,
-        reviewer_area,
-        log_area,
-        prompt_section,
-        footer_area,
-    ] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(top_spacing),
-            Constraint::Length(agent_height),
-            Constraint::Length(ARROW_HEIGHT),
-            Constraint::Length(agent_height),
-            Constraint::Length(log_height),
-            Constraint::Length(prompt_height),
-            Constraint::Length(FOOTER_HEIGHT),
-        ])
-        .areas(area);
-
-    let inset = Margin {
-        horizontal: (coder_area.width / 10)
-            .clamp(5, 16)
-            .min(coder_area.width / 4),
-        vertical: 0,
-    };
-    let coder_box = coder_area.inner(inset);
-    let reviewer_box = reviewer_area.inner(inset);
-    frame.render_widget(
-        agent_panel(" Coding Agent ", &app.coder, coder_box),
-        coder_box,
-    );
-    frame.render_widget(
-        agent_panel(" Reviewer Agent ", &app.reviewer, reviewer_box),
-        reviewer_box,
-    );
-    draw_agent_arrows(frame, coder_box, handoff, reviewer_box, inset.horizontal);
-
-    let [coder_log, reviewer_log] =
-        Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
-            .areas(log_area.inner(inset));
-    frame.render_widget(
-        log_panel(" Coding Agent Log ", &app.coder.logs, coder_log),
-        coder_log,
-    );
-    frame.render_widget(
-        log_panel(" Reviewer Agent Log ", &app.reviewer.logs, reviewer_log),
-        reviewer_log,
-    );
-
-    // Text prompt for user
-    let prompt_block = Block::bordered().title(" Prompt ");
-    let prompt_area = prompt_block.inner(prompt_section);
-    frame.render_widget(prompt_block, prompt_section);
-
-    if !prompt_area.is_empty() {
-        let first_visible = prompt_lines
-            .len()
-            .saturating_sub(usize::from(prompt_area.height));
-        let cursor_row = (prompt_lines.len() - first_visible - 1) as u16;
-        let visible_lines: Vec<_> = prompt_lines
-            .into_iter()
-            .skip(first_visible)
-            .map(Line::raw)
-            .collect();
-        frame.render_widget(Paragraph::new(visible_lines), prompt_area);
-        frame.set_cursor_position((prompt_area.x + cursor_column, prompt_area.y + cursor_row));
-    }
-
-    frame.render_widget(workflow_footer(app, footer_area.width), footer_area);
 }
 
-fn workflow_footer(app: &App, width: u16) -> Paragraph<'static> {
-    let (status, color) = match app.workflow_status {
-        WorkflowStatus::Idle => ("Idle", Color::Gray),
-        WorkflowStatus::Cancelled => ("Cancelled", Color::LightMagenta),
-        WorkflowStatus::Running => ("Running", Color::Yellow),
-        WorkflowStatus::Revising => ("Revising", Color::Yellow),
-        WorkflowStatus::Passed => ("Passed", Color::Green),
-        WorkflowStatus::ChangesStillRequested => ("Changes still requested", Color::Yellow),
-        WorkflowStatus::NeedsManualAttention => ("Needs manual attention", Color::Red),
-    };
-
-    let count = format!("{}/{MAX_REVIEW_COUNT}", app.revision_count);
-    let detail = format!(" · {count} automatic revisions used");
-    let line = Line::from(vec![
-        Span::styled(status, Style::default().fg(color)),
-        if status.len() + detail.chars().count() <= usize::from(width.saturating_sub(2)) {
-            Span::raw(detail)
-        } else {
-            Span::raw(format!(" · {count}"))
-        },
-    ]);
-
-    Paragraph::new(line).block(
-        Block::bordered()
-            .title(" Workflow ")
-            .title_bottom(Line::from(" Esc or Ctrl+C to quit ").right_aligned()),
-    )
-}
-
-fn wrap_line(input: &str, width: u16) -> (Vec<String>, u16) {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut column = 0;
-    for grapheme in Span::raw(input).styled_graphemes(Style::default()) {
-        let cells = Span::raw(grapheme.symbol).width() as u16;
-        if column > 0 && cells > width - column {
-            lines.push(std::mem::take(&mut line));
-            column = 0;
+fn state(session: &AgentSession) -> (String, Color) {
+    use AgentState::*;
+    match session.state {
+        Idle => ("○ Idle".into(), Color::Gray),
+        Running => {
+            let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            let i = session.timer.elapsed().as_millis() / 100;
+            (
+                format!("{} Running", frames[i as usize % frames.len()]),
+                ACCENT,
+            )
         }
-        line.push_str(grapheme.symbol);
-        column += cells.min(width);
+        Completed => ("✓ Done".into(), Color::Gray),
+        Failed => ("! Failed".into(), Color::LightRed),
+        Cancelled => ("× Cancelled".into(), Color::LightMagenta),
     }
-
-    lines.push(line);
-    (lines, column)
 }
 
-fn log_panel(title: &'static str, logs: &[String], area: Rect) -> Paragraph<'static> {
-    let block = Block::bordered().title(title);
-    let inner = block.inner(area);
-    if inner.is_empty() {
-        return Paragraph::new("").block(block);
+fn name(role: AgentRole) -> &'static str {
+    match role {
+        Coder => "Coder",
+        Reviewer => "Reviewer",
     }
-
-    // Count screen rows after wrapping, starting at the newest line.
-    let mut visible: Vec<_> = logs
-        .iter()
-        .rev()
-        .flat_map(|entry| entry.lines().rev())
-        .flat_map(|line| wrap_line(line, inner.width).0.into_iter().rev())
-        .take(usize::from(inner.height))
-        .map(Line::raw)
-        .collect();
-    visible.reverse();
-    Paragraph::new(visible).block(block)
 }
 
-fn draw_agent_arrows(frame: &mut Frame, coder: Rect, handoff: Rect, reviewer: Rect, inset: u16) {
-    if coder.is_empty() || reviewer.is_empty() {
+fn clip(text: &str, width: u16) -> String {
+    let line = text.lines().next().unwrap_or("");
+    if Span::raw(line).width() <= width as usize && line.len() == text.len() {
+        return line.into();
+    }
+    let mut remaining = width.saturating_sub(1) as usize;
+    let mut result = String::new();
+    for g in line.graphemes(true) {
+        let w = Span::raw(g).width();
+        if w > remaining {
+            break;
+        }
+        result.push_str(g);
+        remaining -= w;
+    }
+    result.push('…');
+    result
+}
+
+pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
+    let area = frame.area();
+    if area.width < 28 || area.height < 10 {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{}\nResize to 28×10\nEsc back / quit",
+                status(app).0
+            )),
+            area,
+        );
         return;
     }
-
-    let style = Style::default().fg(Color::Cyan);
-    let buffer = frame.buffer_mut();
-    let center_x = coder.x + coder.width / 2;
-    for y in handoff.y..handoff.bottom() {
-        let symbol = if y + 1 == handoff.bottom() {
-            "▼"
-        } else {
-            "┃"
-        };
-        buffer.set_string(center_x, y, symbol, style);
-    }
-
-    if inset >= 4 && coder.height >= 3 && reviewer.height >= 3 {
-        let loop_x = coder.x - inset / 2 - 1;
-        let coder_y = coder.y + coder.height / 2;
-        let reviewer_y = reviewer.y + reviewer.height / 2;
-        let branch = "━".repeat(usize::from(coder.x - loop_x - 2));
-        buffer.set_string(loop_x, coder_y, format!("┏{branch}▶"), style);
-        for y in coder_y + 1..reviewer_y {
-            buffer.set_string(loop_x, y, "┃", style);
+    let [header, body, footer] = Layout::vertical([Length(2), Min(1), Length(2)]).areas(area);
+    draw_header(frame, app, view, header);
+    draw_footer(frame, app, view, footer);
+    match view.mode {
+        Mode::Dashboard => dashboard(frame, app, view, body),
+        Mode::Expanded => {
+            let role = view.role(app);
+            let [agent, logs] = Layout::vertical([Length(3), Min(3)]).areas(body);
+            frame.render_widget(agent_panel(name(role), app.session(role), agent), agent);
+            log_panel(frame, app, view, role, logs);
         }
-        buffer.set_string(loop_x, reviewer_y, format!("┗{branch}━┥"), style);
+        Mode::Tree => tree(frame, app, view, body),
+        Mode::Help | Mode::Details => details(frame, app, view, body),
     }
 }
 
-/// Builds the bordered panel showing an agent's status and activity, with resource usage
-/// in the bottom border when there is any.
-///
-/// Parameters:
-///   - title: &'static str, the panel title
-///   - session: &AgentSession, the agent to show
-///   - area: Rect, where the panel will be drawn; its size decides spacing and how much usage fits
-///
-/// Returns:
-///   - Paragraph<'static>: the panel widget
-fn agent_panel(title: &'static str, session: &AgentSession, area: Rect) -> Paragraph<'static> {
-    let (status, color) = match session.state {
-        AgentState::Idle => ("Idle", Color::Gray),
-        AgentState::Running => ("Running", Color::Yellow),
-        AgentState::Completed => ("Completed", Color::Green),
-        AgentState::Failed => ("Failed", Color::Red),
-        AgentState::Cancelled => ("Cancelled", Color::LightMagenta),
+fn draw_header(frame: &mut Frame, app: &App, view: &View, area: Rect) {
+    let [project, task] = Layout::vertical([Length(1), Length(1)]).areas(area);
+    let summary = format!("{}  ", view.workspace.changes);
+    let width = if area.width >= 68 {
+        Span::raw(&summary).width().min(area.width as usize / 2) as u16
+    } else {
+        0
     };
+    let [left, right] = Layout::horizontal([Min(1), Length(width)]).areas(project);
+    frame.render_widget(
+        Line::from(vec![
+            " SEIGYO ".black().on_cyan().bold(),
+            "  ".into(),
+            clip(&view.workspace.project, left.width.saturating_sub(10)).bold(),
+        ]),
+        left,
+    );
+    frame.render_widget(Line::from(summary).right_aligned(), right);
+    let title =
+        app.previous_input
+            .as_deref()
+            .unwrap_or(if app.workflow_status == WorkflowStatus::Idle {
+                "Describe a task below to start"
+            } else {
+                "Review working tree"
+            });
+    let [label, time] = Layout::horizontal([Min(1), Length(8)]).areas(task);
+    frame.render_widget(
+        Line::from(format!(" {}", clip(title, label.width - 1))),
+        label,
+    );
+    frame.render_widget(
+        Line::from(format!("{} ", app.timer.label()))
+            .right_aligned()
+            .cyan(),
+        time,
+    );
+}
 
-    let mut block = Block::bordered().title(title);
-    if let Some(usage) = usage_summary(session, area.width.saturating_sub(2)) {
-        block = block.title_bottom(
-            Line::from(usage)
-                .right_aligned()
-                .style(Style::default().fg(Color::DarkGray)),
-        );
+fn draw_footer(frame: &mut Frame, app: &App, view: &View, area: Rect) {
+    let [line, keys] = Layout::vertical([Length(1), Length(1)]).areas(area);
+    let (label, color) = status(app);
+    let mut spans = vec![format!(" {label}").fg(color).bold()];
+    let tokens = app.session_tokens;
+    let count = format!("{}/{}", app.revision_count, MAX_REVIEW_COUNT);
+    let revisions = if area.width >= 62 {
+        format!("   Auto revisions {count}")
+    } else {
+        format!("  {count}")
+    };
+    let total = format!(
+        "   {} session tokens",
+        compact(tokens.input + tokens.output)
+    );
+    if spans[0].width() + revisions.len() <= area.width as usize {
+        spans.push(revisions.into());
     }
+    if spans.iter().map(Span::width).sum::<usize>() + total.len() <= area.width as usize {
+        spans.push(total.into());
+    }
+    frame.render_widget(Line::from(spans), line);
 
-    let spacing = if area.height >= 5 { "\n\n" } else { "\n" };
+    let mut actions = vec![];
+    if app.busy() {
+        actions.push("Ctrl+C Cancel");
+    }
+    if view.mode == Mode::Help || view.mode == Mode::Details {
+        actions.extend(["Esc Back", "↑↓ Scroll", "PgUp/Dn Page"]);
+    } else {
+        if app.can_revise() {
+            actions.push("F3 Revise");
+        }
+        if app.notice.is_some() {
+            actions.push("F6 Details");
+        }
+        if view.focus == Focus::Prompt && !app.busy() {
+            actions.push("Enter Run");
+        }
+        if view.focus != Focus::Prompt {
+            actions.push(if view.mode == Mode::Expanded {
+                "Enter Back"
+            } else {
+                "Enter Expand"
+            });
+            actions.push(if view.mode == Mode::Tree {
+                "↑↓ Select"
+            } else {
+                "↑↓ Scroll"
+            });
+        }
+        if !app.busy() {
+            actions.push("F2 Review");
+        }
+        actions.push("Tab Focus");
+        actions.push("F1 Help");
+        if view.focus != Focus::Prompt {
+            actions.push("Esc Back");
+        } else {
+            actions.push("Esc Quit");
+        }
+        actions.push(if view.raw { "F4 Readable" } else { "F4 Raw" });
+        actions.push("F5 Tree");
+    }
+    if area.width < 55 && matches!(view.mode, Mode::Dashboard | Mode::Expanded | Mode::Tree) {
+        actions.retain(|&action| action != "F1 Help");
+        actions.insert(1.min(actions.len()), "F1 Help");
+    }
+    let mut spans = vec![];
+    let mut room = area.width as usize;
+    for action in actions {
+        let cost = Span::raw(action).width() + 2;
+        if cost > room {
+            continue;
+        }
+        let (key, text) = action.split_once(' ').unwrap();
+        spans.extend([format!(" {key}").cyan().bold(), format!(" {text} ").into()]);
+        room -= cost;
+    }
+    frame.render_widget(Line::from(spans), keys);
+}
+
+fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
+    let (lines, row, column) = wrap(&view.editor.text, area.width - 2, view.editor.cursor);
+    // Grow the diagram one row at a time so making the terminal taller
+    // never consumes existing log rows to cross a layout breakpoint.
+    let diagram = if area.width < 56 {
+        area.height.saturating_sub(8).min(2)
+    } else {
+        area.height.saturating_sub(12).clamp(2, 7)
+    };
+    let preview = app
+        .notice
+        .as_deref()
+        .map(|msg| wrap(msg, area.width - 13, usize::MAX).0)
+        .unwrap_or_default();
+    let notice = preview.len().min(if area.height < 12 { 1 } else { 2 }) as u16;
+    let diagram = diagram.min(area.height.saturating_sub(8 + notice));
+    let prompt = if area.height < 10 {
+        1
+    } else {
+        2 + (lines.len().min(4) as u16).min(area.height.saturating_sub(diagram + notice + 5).max(1))
+    };
+    let [agents, logs, info, input] =
+        Layout::vertical([Length(diagram), Min(2), Length(notice), Length(prompt)]).areas(area);
+    if !agents.is_empty() {
+        if diagram < 7 {
+            if diagram == 1 {
+                frame.render_widget(Line::from(" Coder → Reviewer").cyan(), agents);
+            } else {
+                small_agents(frame, app, agents, None);
+            }
+        } else {
+            diagram_panels(frame, app, agents);
+        }
+    }
+    if area.width >= 76 {
+        let [left, right] = Layout::horizontal([Ratio(1, 2), Ratio(1, 2)]).areas(logs);
+        log_panel(frame, app, view, Coder, left);
+        log_panel(frame, app, view, Reviewer, right);
+    } else {
+        log_panel(frame, app, view, view.role(app), logs);
+    }
+    if !preview.is_empty() {
+        let prefix = if app.busy() {
+            " Findings "
+        } else {
+            " F6 Details "
+        };
+        let [tag, body] = Layout::horizontal([Length(13), Min(1)]).areas(info);
+        frame.render_widget(Line::from(prefix).black().on_yellow().bold(), tag);
+        let rows = preview
+            .into_iter()
+            .take(body.height.into())
+            .map(Line::raw)
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(rows).yellow(), body);
+    }
+    let focused = view.focus == Focus::Prompt;
+    let inner = if input.height >= 3 {
+        let title = if app.busy() {
+            " Draft · run when idle "
+        } else {
+            " Prompt "
+        };
+        let block =
+            Block::bordered()
+                .title(title)
+                .border_style(if focused { ACCENT } else { MUTED });
+        let inner = block.inner(input);
+        frame.render_widget(block, input);
+        inner
+    } else {
+        input.inner(Margin {
+            horizontal: 1,
+            vertical: 0,
+        })
+    };
+    let top = (row + 1).saturating_sub(inner.height as usize);
+    let visible = lines
+        .into_iter()
+        .skip(top)
+        .take(inner.height as usize)
+        .map(Line::raw)
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(visible), inner);
+    if focused && !inner.is_empty() {
+        frame.set_cursor_position((inner.x + column, inner.y + (row - top) as u16));
+    }
+}
+
+// Use terminal cells for wrapping and UTF-8 byte offsets for editing.
+fn wrap(text: &str, width: u16, cursor: usize) -> (Vec<String>, usize, u16) {
+    let width = width.max(1);
+    let mut lines = vec![String::new()];
+    let mut col = 0;
+    let mut position = (0, 0);
+    for (i, g) in text.grapheme_indices(true) {
+        let cells = (Span::raw(g).width() as u16).min(width);
+        if g != "\n" && cells > width - col {
+            lines.push(String::new());
+            col = 0;
+        }
+        if i == cursor {
+            position = (lines.len() - 1, col);
+        }
+        if g == "\n" {
+            lines.push(String::new());
+            col = 0;
+        } else {
+            lines.last_mut().unwrap().push_str(g);
+            col += cells;
+        }
+    }
+    if cursor == text.len() {
+        if col == width {
+            lines.push(String::new());
+            col = 0;
+        }
+        position = (lines.len() - 1, col);
+    }
+    (lines, position.0, position.1)
+}
+
+fn diagram_panels(frame: &mut Frame, app: &App, area: Rect) {
+    let inner = area.inner(Margin {
+        horizontal: 5,
+        vertical: 0,
+    });
+    let [coder, handoff, reviewer] =
+        Layout::vertical([Length(3), Length(1), Length(3)]).areas(inner);
+    frame.render_widget(agent_panel("Coder", &app.coder, coder), coder);
+    frame.render_widget(agent_panel("Reviewer", &app.reviewer, reviewer), reviewer);
+    let down = if app.reviewer.state == AgentState::Running {
+        ACCENT
+    } else {
+        MUTED
+    };
+    let back = if app.workflow_status == WorkflowStatus::Revising
+        && app.coder.state == AgentState::Running
+    {
+        WARN
+    } else {
+        MUTED
+    };
+    frame.render_widget(Line::from("▼").centered().fg(down), handoff);
+    let buf = frame.buffer_mut();
+    let x = area.x + 1;
+    buf.set_string(x, coder.y + 1, "┏━━▶", back);
+    for y in coder.y + 2..=reviewer.y {
+        buf.set_string(x, y, "┃", back);
+    }
+    buf.set_string(x, reviewer.y + 1, "┗━━━", back);
+}
+
+fn agent_panel(title: &str, session: &AgentSession, area: Rect) -> Paragraph<'static> {
+    let (label, color) = state(session);
+    let active = session.state == AgentState::Running;
+    let mut block = Block::bordered()
+        .border_style(if active { ACCENT } else { MUTED })
+        .title(Line::from(vec![
+            format!(" {}  ", title.trim())
+                .fg(if active { ACCENT } else { Color::Reset })
+                .bold(),
+            label.fg(color),
+            format!("  {} ", session.timer.label()).fg(Color::Gray),
+        ]));
+    if let Some(usage) = usage_summary(session, area.width.saturating_sub(2)) {
+        block = block.title_bottom(Line::from(usage).right_aligned().fg(Color::Gray));
+    }
     Paragraph::new(format!(
-        "Status: {status}{spacing}Current activity: {}",
-        session.activity
+        " {}",
+        clip(&session.activity, area.width.saturating_sub(4))
     ))
-    .style(Style::default().fg(color))
-    .wrap(Wrap { trim: true })
     .block(block)
+}
+
+fn small_agents(frame: &mut Frame, app: &App, area: Rect, selected: Option<AgentRole>) {
+    for (i, role) in [Coder, Reviewer].into_iter().enumerate() {
+        let session = app.session(role);
+        let (label, color) = state(session);
+        let branch = if role == Coder { "├" } else { "└" };
+        let marker = if selected == Some(role) { "▶" } else { " " };
+        let step = area.height / 2;
+        let y = area.y + i as u16 * step;
+        let detail = if step == 1 && area.width > 35 {
+            format!("  {}", session.activity)
+        } else {
+            String::new()
+        };
+        let line = Line::from(vec![
+            format!("{marker}{branch} {:8} ", name(role)).bold(),
+            label.fg(color),
+            format!("  {}{detail}", session.timer.label()).into(),
+        ]);
+        frame.render_widget(line, Rect::new(area.x, y, area.width, 1));
+        if step >= 2 {
+            frame.render_widget(
+                Line::from(format!("   {}", clip(&session.activity, area.width - 3))),
+                Rect::new(area.x, y + 1, area.width, 1),
+            );
+        }
+        if step >= 3
+            && let Some(usage) = usage_summary(session, area.width - 3)
+        {
+            frame.render_widget(
+                Line::from(format!("  {usage}")).gray(),
+                Rect::new(area.x, y + 2, area.width, 1),
+            );
+        }
+    }
+}
+
+fn tree(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
+    let role = view.role(app);
+    let [list, log] = if area.width >= 78 {
+        Layout::horizontal([Length(32), Min(1)]).areas(area)
+    } else {
+        Layout::vertical([Length(3), Min(3)]).areas(area)
+    };
+    let [title, agents] = Layout::vertical([Length(1), Length(2)]).areas(list);
+    frame.render_widget(
+        Line::from(format!(" ▼ {}", status(app).0)).cyan().bold(),
+        title,
+    );
+    small_agents(frame, app, agents, Some(role));
+    log_panel(frame, app, view, role, log);
+}
+
+fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, area: Rect) {
+    let session = app.session(role);
+    let focused = view.focus == Focus::Log(role);
+    let (label, entries) = if view.raw {
+        ("raw", &session.raw)
+    } else {
+        ("log", &session.logs)
+    };
+    let raw = view.raw;
+    let log = view.log(role);
+    let paused = if log.scroll.top.is_some() {
+        " · paused"
+    } else {
+        ""
+    };
+    let title = format!(" {} {label}{paused} ", name(role));
+    let block = Block::bordered()
+        .title(title.fg(if focused { ACCENT } else { Color::Reset }))
+        .border_style(if focused { ACCENT } else { MUTED });
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if entries.is_empty() {
+        let hint = if role == Coder {
+            "Waiting for a request"
+        } else {
+            "Waiting for review"
+        };
+        frame.render_widget(Line::from(hint).dark_gray(), inner);
+        return;
+    }
+    // Idle frames and spinner ticks reuse the wrapped log, including raw JSON.
+    if log.width != inner.width || log.raw != raw || &log.entries != entries {
+        log.width = inner.width;
+        log.raw = raw;
+        log.entries.clone_from(entries);
+        log.rows.clear();
+        for entry in entries {
+            let color = if entry.contains("  ! ") || entry.starts_with("ERROR:") {
+                WARN
+            } else if entry.contains("  → ") || entry.contains("  ↩ ") {
+                ACCENT
+            } else {
+                Color::Reset
+            };
+            let lines = wrap(entry, inner.width, usize::MAX).0;
+            log.rows
+                .extend(lines.into_iter().map(|line| Line::from(line).fg(color)));
+        }
+    }
+    draw_rows(frame, &log.rows, inner, &mut log.scroll);
+}
+
+fn draw_rows(frame: &mut Frame, rows: &[Line<'static>], area: Rect, scroll: &mut Scroll) {
+    let height = area.height as usize;
+    scroll.page = height.saturating_sub(1).max(1);
+    scroll.max = rows.len().saturating_sub(height);
+    let start = scroll.top.unwrap_or(scroll.max).min(scroll.max);
+    let end = (start + height).min(rows.len());
+    frame.render_widget(Paragraph::new(rows[start..end].to_vec()), area);
+}
+
+const HELP: &str = "Prompt
+  Enter       Run when idle
+  ← →         Move cursor · Home / End jump
+  ↑ ↓         Recall requests or restore draft
+  Backspace / Delete   Remove character
+
+Workflow
+  Ctrl+C      Cancel active agent, quit when idle
+  F2          Review latest diff when idle
+  F3          Send pending findings back to coder
+  F6          Task, findings and workspace totals
+
+Navigation
+  Tab / Shift+Tab   Cycle focus
+  Enter       Expand or restore focused log
+  ↑ ↓         Scroll focused log or select in tree
+  PgUp / PgDn Scroll a page
+  Home / End  Oldest / follow latest
+  F4          Toggle raw Codex output
+  F5          Toggle task tree
+  Esc         Back, then quit from prompt
+  F1          Help · ? outside the prompt";
+
+fn details(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
+    let (title, text) = if view.mode == Mode::Help {
+        (" Keyboard shortcuts ", HELP.to_owned())
+    } else {
+        let tokens = app.session_tokens;
+        (
+            " Task details ",
+            format!(
+                "{}\n{}\n\nRequest\n{}\n\nWorkspace · {}\n{}\n\nSession tokens\n{} input ({} cached) · {} output\n{} total",
+                status(app).0,
+                app.notice.as_deref().unwrap_or("No pending findings"),
+                app.previous_input
+                    .as_deref()
+                    .unwrap_or("No coding request yet"),
+                view.workspace.project,
+                view.workspace.changes,
+                tokens.input,
+                tokens.cached_input,
+                tokens.output,
+                tokens.input + tokens.output
+            ),
+        )
+    };
+    let block = Block::bordered().title(title).border_style(ACCENT);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let rows = wrap(&text, inner.width, usize::MAX)
+        .0
+        .into_iter()
+        .map(Line::raw)
+        .collect::<Vec<_>>();
+    draw_rows(frame, &rows, inner, &mut view.details);
 }
 
 /// Formats the agent's CPU, memory, and token usage to fit in a given width. Token detail is
@@ -287,8 +600,13 @@ fn usage_summary(session: &AgentSession, max_width: u16) -> Option<String> {
             compact(tokens.output)
         )
     });
-    let short_tokens =
-        tokens.map(|tokens| format!("{} in · {} out", compact(tokens.input), compact(tokens.output)));
+    let short_tokens = tokens.map(|tokens| {
+        format!(
+            "{} in · {} out",
+            compact(tokens.input),
+            compact(tokens.output)
+        )
+    });
 
     [
         [&process, &full_tokens],
@@ -325,3 +643,7 @@ fn compact(n: u64) -> String {
 #[cfg(test)]
 #[path = "tests/ui_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/dashboard_tests.rs"]
+mod dashboard_tests;

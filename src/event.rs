@@ -110,7 +110,7 @@ impl AgentSession {
             AgentEvent::Raw(mut line) => {
                 if line.len() > 16384 {
                     line.truncate(line.floor_char_boundary(16384));
-                    line.push_str("…");
+                    line.push('…');
                 }
                 self.raw.push(line);
                 if self.raw.len() > 100 {
@@ -128,14 +128,14 @@ impl AgentSession {
                 if self.activity == "Codex started" {
                     self.activity = "Finished without a summary".into();
                 }
-                self.logs.push("Agent completed".to_string());
+                self.log("Agent completed");
             }
 
             AgentEvent::Failed(err) => {
                 self.state = AgentState::Failed;
                 self.process = None;
                 self.activity = err.clone();
-                self.logs.push(format!("ERROR: {err}"));
+                self.log(&format!("! {err}"));
             }
 
             AgentEvent::ThreadStarted(id) => {
@@ -147,8 +147,7 @@ impl AgentSession {
                 self.state = AgentState::Cancelled;
                 self.activity = "Stopped by user".into();
                 self.process = None;
-                self.logs
-                    .push("Agent has been cancelled by user".to_string());
+                self.log("Cancelled by user");
             }
 
             AgentEvent::ReviewReady(_) => {}
@@ -174,7 +173,6 @@ impl AgentSession {
 pub struct App {
     pub coder: AgentSession,
     pub reviewer: AgentSession,
-    pub input: String,
     pub previous_input: Option<String>,
     pub latest_review: Option<ReviewJson>,
     pub notice: Option<String>,
@@ -190,7 +188,6 @@ impl App {
         Self {
             coder: AgentSession::new(),
             reviewer: AgentSession::new(),
-            input: "".to_string(),
             previous_input: None,
             latest_review: None,
             notice: None,

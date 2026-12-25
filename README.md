@@ -1,2 +1,28 @@
 # Seigyo - Agent Orchestrator Terminal UI
 Terminal UI for users to control and view multiple agents at once across multiple levels with visual indicators of the status of each agent.
+
+## Terminal controls
+
+Run `cargo run --locked` from a Git checkout with Codex configured. Enter sends a coding request to a workspace-write agent. A read-only reviewer checks the result and can return findings to the coder for one automatic revision. The header keeps the request visible while you draft the next one.
+
+| Key | Action |
+| --- | --- |
+| F1 | Show shortcuts. Outside the prompt, `?` also opens help. |
+| Enter | Submit a prompt when idle or expand the focused log. |
+| ← / →, Home / End, Backspace / Delete | Edit the draft. Bracketed paste supports multiple lines. |
+| ↑ / ↓ | Recall prompts, scroll a focused log or select an agent in the tree. |
+| Tab / Shift+Tab | Move focus between the prompt and logs. |
+| PgUp / PgDn, Home / End | Page through a log or jump to the start or live tail. |
+| F2 | Review the current diff when idle. Actionable findings can trigger the remaining automatic revision. |
+| F3 | Send pending findings to a resumable coder for a manual revision. |
+| F4 | Toggle readable activity and raw Codex stdout. Raw events can include sensitive workspace data. |
+| F5 | Switch between the handoff diagram and the two-agent task tree. |
+| F6 | Read the full request, findings, Git summary and token totals. |
+| Ctrl+C | Cancel the active agent or quit when idle. |
+| Esc | Return to the dashboard, return focus to the prompt or quit from the prompt. |
+
+The dashboard shows both logs from 76 columns up. Narrow terminals show the selected log. Use Tab to switch agents. The minimum size is 28×10.
+
+Git counts refresh about every four seconds. Tracked line totals compare the working tree with HEAD and include pre-existing edits. New untracked files count separately. Session tokens include input and output across requests. Cached input is already part of input. Agent totals reset for each new request. Timers count active time.
+
+Prompt history and each agent's readable and raw logs stay in memory, with up to 100 entries each. Raw lines are clipped at 16 KiB.

@@ -63,8 +63,7 @@ impl App {
                 "Review the latest git diff. Do not edit files.\n{}",
                 REVIEW_INSTRUCTIONS
                     .split_once("## Response format")
-                    .expect("review format")
-                    .1
+                    .map_or(REVIEW_INSTRUCTIONS, |(_, format)| format)
             ),
         )
     }
@@ -152,6 +151,7 @@ impl App {
 
     fn after_review(&mut self) -> Option<Launch> {
         let Some(ReviewJson { verdict, findings }) = &self.latest_review else {
+            self.reviewer.activity = "No valid verdict".into();
             self.attention(
                 "No valid review verdict. Inspect the reviewer log or press F2 to retry.",
             );
@@ -165,7 +165,7 @@ impl App {
             }
             "CHANGES_REQUESTED" if !findings.trim().is_empty() => {
                 self.reviewer.activity = "Changes requested".into();
-                self.notice = Some(findings.clone());
+                self.notice = Some(findings.trim().to_owned());
                 if self.revision_count >= MAX_REVIEW_COUNT {
                     self.workflow_status = WorkflowStatus::ChangesStillRequested;
                 } else if self.coder.state == AgentState::Completed && self.can_revise() {

@@ -1,0 +1,192 @@
+use crate::{
+    editor::Editor,
+    event::{AgentRole, App},
+    workspace::Workspace,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::text::Line;
+
+#[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Focus {
+    #[default]
+    Prompt,
+    Log(AgentRole),
+}
+
+#[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Mode {
+    #[default]
+    Dashboard,
+    Expanded,
+    Tree,
+    Details,
+    Help,
+}
+
+#[derive(Default)]
+pub struct Scroll {
+    pub top: Option<usize>,
+    pub max: usize,
+    pub page: usize,
+}
+
+impl Scroll {
+    pub fn key(&mut self, key: KeyCode) {
+        use KeyCode::*;
+        let current = self.top.unwrap_or(self.max).min(self.max);
+        let next = match key {
+            Up => current.saturating_sub(1),
+            Down => current + 1,
+            PageUp => current.saturating_sub(self.page),
+            PageDown => current + self.page,
+            Home => 0,
+            End => self.max,
+            _ => return,
+        };
+        self.top = (next < self.max).then_some(next);
+    }
+}
+
+#[derive(Default)]
+pub struct LogView {
+    pub scroll: Scroll,
+    pub width: u16,
+    pub raw: bool,
+    pub entries: Vec<String>,
+    pub rows: Vec<Line<'static>>,
+}
+
+#[derive(Default)]
+pub struct View {
+    pub editor: Editor,
+    pub focus: Focus,
+    pub mode: Mode,
+    pub raw: bool,
+    pub coder: LogView,
+    pub reviewer: LogView,
+    pub details: Scroll,
+    pub workspace: Workspace,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    Quit,
+    Cancel,
+    Submit(String),
+    Review,
+    Revise,
+}
+
+impl View {
+    pub fn role(&self, app: &App) -> AgentRole {
+        match self.focus {
+            Focus::Log(role) => role,
+            Focus::Prompt if app.coder.state == crate::event::AgentState::Running => {
+                AgentRole::Coder
+            }
+            Focus::Prompt
+                if app.reviewer.state != crate::event::AgentState::Idle
+                    && app.coder.state != crate::event::AgentState::Failed =>
+            {
+                AgentRole::Reviewer
+            }
+            _ => AgentRole::Coder,
+        }
+    }
+
+    pub fn log(&mut self, role: AgentRole) -> &mut LogView {
+        match role {
+            AgentRole::Coder => &mut self.coder,
+            AgentRole::Reviewer => &mut self.reviewer,
+        }
+    }
+
+    pub fn key(&mut self, key: KeyEvent, app: &App) -> Option<Action> {
+        use AgentRole::*;
+        use Focus::*;
+        use KeyCode::*;
+        use Mode::*;
+        let code = key.code;
+        if key.modifiers.contains(KeyModifiers::CONTROL) && code == Char('c') {
+            return Some(if app.busy() {
+                Action::Cancel
+            } else {
+                Action::Quit
+            });
+        }
+        if code == Esc {
+            if self.mode != Dashboard {
+                self.mode = Dashboard;
+            } else if self.focus != Prompt {
+                self.focus = Prompt;
+            } else {
+                return Some(Action::Quit);
+            }
+            return None;
+        }
+        if code == F(1) || (code == Char('?') && (self.focus != Prompt || self.mode != Dashboard)) {
+            self.mode = if self.mode == Help { Dashboard } else { Help };
+            self.details.top = Some(0);
+            return None;
+        }
+        if self.mode == Help {
+            self.details.key(code);
+            return None;
+        }
+        let role = self.role(app);
+        match code {
+            F(2) if !app.busy() => return Some(Action::Review),
+            F(3) if app.can_revise() => return Some(Action::Revise),
+            F(6) => {
+                self.mode = if self.mode == Details {
+                    Dashboard
+                } else {
+                    Details
+                };
+                self.details.top = Some(0);
+            }
+            _ if self.mode == Details => self.details.key(code),
+            F(4) => {
+                self.raw = !self.raw;
+                self.coder.scroll.top = None;
+                self.reviewer.scroll.top = None;
+            }
+            F(5) => {
+                self.mode = if self.mode == Tree { Dashboard } else { Tree };
+                self.focus = Log(role);
+            }
+            Tab | BackTab if self.mode == Dashboard => {
+                self.focus = match (self.focus, code == BackTab) {
+                    (Prompt, false) | (Log(Reviewer), true) => Log(Coder),
+                    (Log(Coder), false) | (Prompt, true) => Log(Reviewer),
+                    _ => Prompt,
+                };
+            }
+            Tab | BackTab | Up | Down if self.mode == Tree || matches!(code, Tab | BackTab) => {
+                self.focus = Log(if role == Coder { Reviewer } else { Coder });
+            }
+            Enter if self.focus != Prompt => {
+                self.mode = if self.mode == Expanded {
+                    Dashboard
+                } else {
+                    Expanded
+                };
+            }
+            _ if self.focus != Prompt => self.log(role).scroll.key(code),
+            Enter if !app.busy() => {
+                let prompt = self.editor.submit()?;
+                self.coder.scroll.top = None;
+                self.reviewer.scroll.top = None;
+                return Some(Action::Submit(prompt));
+            }
+            _ if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.editor.edit(code)
+            }
+            _ => {}
+        }
+        None
+    }
+}
