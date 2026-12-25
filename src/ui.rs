@@ -35,7 +35,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         (FULL_TOP_SPACING, FULL_AGENT_HEIGHT)
     };
     let prompt_width = area.width.saturating_sub(2).max(1);
-    let (mut prompt_lines, mut cursor_column) = wrap_line(&app.input, prompt_width);
+    let (mut prompt_lines, mut cursor_column) = wrap_line(app.input.text(), prompt_width);
     // The cursor moves to the next row when the final row is full.
     if cursor_column == prompt_width {
         prompt_lines.push(String::new());

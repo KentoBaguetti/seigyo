@@ -1,20 +1,33 @@
 mod agent;
-mod event;
-mod ui;
+mod app;
 mod consts;
+mod event;
+mod input;
+mod keybindings;
+mod ui;
 mod usage;
 
 use std::{io, time::Duration};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crate::app::Action;
+use crossterm::event::Event;
 use tokio::sync::mpsc;
 
-use crate::event::{AgentCommand, AgentEvent, AgentRole, AgentState, App, ReviewJson, WorkflowStatus};
-use crate::consts::{REVIEW_INSTRUCTIONS, CODER_REVIEW_INSTRUCTIONS, MAX_REVIEW_COUNT};
+use crate::consts::{CODER_REVIEW_INSTRUCTIONS, MAX_REVIEW_COUNT, REVIEW_INSTRUCTIONS};
+use crate::event::{
+    AgentCommand, AgentEvent, AgentRole, AgentState, App, ReviewJson, WorkflowStatus,
+};
 use crate::usage::TokenUsage;
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    let result = run(&mut terminal).await;
+    ratatui::restore();
+    result
+}
+
+async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     // Channel for agents to send messages to app
     let (tx, mut rx) = mpsc::channel::<(AgentRole, AgentEvent)>(100);
 
@@ -24,11 +37,8 @@ async fn main() -> io::Result<()> {
     // Create initial application state.
     let mut app = App::new();
 
-    // Initialize terminal interface.
-    let mut terminal = ratatui::init();
-
     // Main application loop.
-    let result = loop {
+    loop {
         // Process all currently available agent events.
         while let Ok((agent_role, agent_event)) = rx.try_recv() {
             match agent_role {
@@ -55,16 +65,20 @@ async fn main() -> io::Result<()> {
                             continue;
                         };
                         let Some(baseline_git_commit) = app.baseline_git_commit.as_deref() else {
-                            app.reviewer.handle_event(AgentEvent::Activity("Automatic review skipped: No Git starting commit.".to_string()));
+                            app.reviewer.handle_event(AgentEvent::Activity(
+                                "Automatic review skipped: No Git starting commit.".to_string(),
+                            ));
                             app.workflow_status = WorkflowStatus::NeedsManualAttention;
                             continue;
                         };
 
-                        review_prompt = format!("
+                        review_prompt = format!(
+                            "
                             {REVIEW_INSTRUCTIONS}\n\n
                             Original coding request: {previous_input}\n\n
                             Baseline git commit hash: {baseline_git_commit}
-                            ");
+                            "
+                        );
 
                         app.reviewer.state = AgentState::Running;
                         app.latest_review = None;
@@ -73,7 +87,14 @@ async fn main() -> io::Result<()> {
                         active_agent_tx = Some(reviewer_tx.clone());
 
                         tokio::spawn(async move {
-                            agent::run_agent(agent_tx, reviewer_rx, AgentRole::Reviewer, review_prompt.to_string(), thread_id).await;
+                            agent::run_agent(
+                                agent_tx,
+                                reviewer_rx,
+                                AgentRole::Reviewer,
+                                review_prompt.to_string(),
+                                thread_id,
+                            )
+                            .await;
                         });
                     }
                 }
@@ -103,14 +124,12 @@ async fn main() -> io::Result<()> {
                             && matches!(app.coder.state, AgentState::Completed)
                             && app.revision_count < MAX_REVIEW_COUNT
                             && !findings.is_empty()
-                            {
+                        {
                             let agent_tx = tx.clone();
                             let Some(thread_id) = app.coder.thread_id.clone() else {
                                 continue;
                             };
-                            let prompt = format!(
-                               "{CODER_REVIEW_INSTRUCTIONS}{findings}"
-                            );
+                            let prompt = format!("{CODER_REVIEW_INSTRUCTIONS}{findings}");
 
                             app.coder.state = AgentState::Running;
                             app.revision_count += 1;
@@ -121,7 +140,14 @@ async fn main() -> io::Result<()> {
                             active_agent_tx = Some(coder_tx.clone());
 
                             tokio::spawn(async move {
-                                agent::run_agent(agent_tx, coder_rx, AgentRole::Coder, prompt.to_string(), Some(thread_id)).await;
+                                agent::run_agent(
+                                    agent_tx,
+                                    coder_rx,
+                                    AgentRole::Coder,
+                                    prompt.to_string(),
+                                    Some(thread_id),
+                                )
+                                .await;
                             });
                         } else if verdict == "CHANGES_REQUESTED"
                             && !findings.is_empty()
@@ -139,7 +165,7 @@ async fn main() -> io::Result<()> {
                     event => {
                         app.reviewer.handle_event(event);
                     }
-                }
+                },
             }
         }
 
@@ -151,135 +177,133 @@ async fn main() -> io::Result<()> {
         }
 
         // Handle keyboard input without waiting indefinitely.
-        match crossterm::event::poll(Duration::from_millis(100)) {
-            Ok(true) => {
-                match crossterm::event::read() {
-                    Ok(Event::Key(key))
-                        if key.kind == KeyEventKind::Press => {
-                            match key.code {
-                                KeyCode::Esc => {
-                                    break Ok(());
-                                }
+        if crossterm::event::poll(Duration::from_millis(100))?
+            && let Event::Key(key) = crossterm::event::read()?
+            && let Some(action) = keybindings::action(key)
+        {
+            match action {
+                Action::Quit => break Ok(()),
+                Action::CancelOrQuit => {
+                    if !matches!(app.coder.state, AgentState::Running)
+                        && !matches!(app.reviewer.state, AgentState::Running)
+                    {
+                        break Ok(());
+                    }
 
-                                // `ctrl+C` Cancel currently running agent
-                                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    // Cancel agent
+                    let Some(curr_agent_tx) = active_agent_tx.clone() else {
+                        continue;
+                    };
+                    let _ = curr_agent_tx.send(AgentCommand::Cancel).await;
+                }
 
-                                    if !matches!(app.coder.state, AgentState::Running) && !matches!(app.reviewer.state, AgentState::Running) {
-                                        break Ok(());
-                                    }
+                Action::Edit(edit) => app.input.update(edit),
+                Action::PromptSubmitted => {
+                    if matches!(app.coder.state, AgentState::Running)
+                        || matches!(app.reviewer.state, AgentState::Running)
+                    {
+                        continue;
+                    }
 
-                                    // Cancel agent
-                                    let Some(curr_agent_tx) = active_agent_tx.clone() else {
-                                        continue;
-                                    };
-                                    let _ = curr_agent_tx.send(AgentCommand::Cancel).await;
-                                }
+                    if app.input.text().trim().is_empty() {
+                        continue;
+                    }
 
-                                KeyCode::Char(c) => {
-                                    app.input.push(c);
-                                }
+                    let prompt = app.input.take();
+                    let thread_id = app.coder.thread_id.clone();
+                    let agent_tx = tx.clone();
 
-                                KeyCode::Backspace => {
-                                    app.input.pop();
-                                }
+                    app.previous_input = Some(prompt.clone());
+                    app.coder.state = AgentState::Running;
+                    app.revision_count = 0;
+                    app.coder.tokens = TokenUsage::default();
+                    app.reviewer.tokens = TokenUsage::default();
+                    app.latest_review = None;
+                    app.baseline_git_commit = record_git_command_output(vec![
+                        "rev-parse".to_string(),
+                        "--verify".to_string(),
+                        "HEAD".to_string(),
+                    ]); // get the baseline git commit hash
+                    app.workflow_status = WorkflowStatus::Running;
 
-                                KeyCode::Enter => {
-                                    if matches!(app.coder.state, AgentState::Running) || matches!(app.reviewer.state, AgentState::Running) {
-                                        continue;
-                                    }
+                    let (coder_tx, coder_rx) = mpsc::channel::<AgentCommand>(10);
+                    active_agent_tx = Some(coder_tx.clone());
 
-                                    if app.input.trim().is_empty() {
-                                        continue;
-                                    }
+                    tokio::spawn(async move {
+                        agent::run_agent(agent_tx, coder_rx, AgentRole::Coder, prompt, thread_id)
+                            .await;
+                    });
+                }
 
-                                    let prompt = std::mem::take(&mut app.input);
-                                    let thread_id = app.coder.thread_id.clone();
-                                    let agent_tx = tx.clone();
+                // Temporary branch. Manually let the user start a review
+                Action::ManualReview => {
+                    if matches!(app.reviewer.state, AgentState::Running)
+                        || matches!(app.coder.state, AgentState::Running)
+                    {
+                        continue;
+                    }
 
-                                    app.previous_input = Some(prompt.clone());
-                                    app.coder.state = AgentState::Running;
-                                    app.revision_count = 0;
-                                    app.coder.tokens = TokenUsage::default();
-                                    app.reviewer.tokens = TokenUsage::default();
-                                    app.latest_review = None;
-                                    app.baseline_git_commit = record_git_command_output(vec!["rev-parse".to_string(), "--verify".to_string(), "HEAD".to_string()]); // get the baseline git commit hash
-                                    app.workflow_status = WorkflowStatus::Running;
+                    let prompt = "Review the latest git diff";
+                    let thread_id = app.reviewer.thread_id.clone();
+                    let agent_tx = tx.clone();
 
-                                    let (coder_tx, coder_rx) = mpsc::channel::<AgentCommand>(10);
-                                    active_agent_tx = Some(coder_tx.clone());
+                    app.reviewer.state = AgentState::Running;
 
-                                    tokio::spawn(async move {
-                                        agent::run_agent(agent_tx, coder_rx, AgentRole::Coder, prompt, thread_id).await;
-                                    });
-                                }
+                    let (reviewer_tx, reviewer_rx) = mpsc::channel::<AgentCommand>(10);
+                    active_agent_tx = Some(reviewer_tx.clone());
 
-                                // Temporary branch. Manually let the user start a review
-                                KeyCode::F(2) => {
-                                    if matches!(app.reviewer.state, AgentState::Running) || matches!(app.coder.state, AgentState::Running) {
-                                        continue;
-                                    }
+                    tokio::spawn(async move {
+                        agent::run_agent(
+                            agent_tx,
+                            reviewer_rx,
+                            AgentRole::Reviewer,
+                            prompt.to_string(),
+                            thread_id,
+                        )
+                        .await;
+                    });
+                }
 
-                                    let prompt = "Review the latest git diff";
-                                    let thread_id = app.reviewer.thread_id.clone();
-                                    let agent_tx = tx.clone();
+                // temporary branch to send the reviewed message to the coder
+                Action::ManualRevision => {
+                    if matches!(app.coder.state, AgentState::Running)
+                        || matches!(app.reviewer.state, AgentState::Running)
+                    {
+                        continue;
+                    }
 
-                                    app.reviewer.state = AgentState::Running;
+                    let Some(thread_id) = app.coder.thread_id.clone() else {
+                        continue;
+                    };
+                    let agent_tx = tx.clone();
 
-                                    let (reviewer_tx, reviewer_rx) = mpsc::channel::<AgentCommand>(10);
-                                    active_agent_tx = Some(reviewer_tx.clone());
+                    let Some(review_message) = app.latest_review.take() else {
+                        continue;
+                    };
 
-                                    tokio::spawn(async move {
-                                        agent::run_agent(agent_tx, reviewer_rx, AgentRole::Reviewer, prompt.to_string(), thread_id).await;
-                                    });
-                                }
+                    let prompt = format!(
+                        "Address the applicable findings from this review:\n\n{review_message}"
+                    );
+                    app.coder.state = AgentState::Running;
+                    app.workflow_status = WorkflowStatus::Revising;
 
-                                // temporary branch to send the reviewed message to the coder
-                                KeyCode::F(3) => {
-                                    if matches!(app.coder.state, AgentState::Running) || matches!(app.reviewer.state, AgentState::Running) {
-                                        continue;
-                                    }
+                    let (coder_tx, coder_rx) = mpsc::channel::<AgentCommand>(10);
+                    active_agent_tx = Some(coder_tx.clone());
 
-                                    let Some(thread_id) = app.coder.thread_id.clone() else {
-                                        continue;
-                                    };
-                                    let agent_tx = tx.clone();
-
-                                    let Some(review_message) = app.latest_review.take() else {
-                                        continue;
-                                    };
-
-                                    let prompt = format!("Address the applicable findings from this review:\n\n{review_message}");
-                                    app.coder.state = AgentState::Running;
-                                    app.workflow_status = WorkflowStatus::Revising;
-
-                                    let (coder_tx, coder_rx) = mpsc::channel::<AgentCommand>(10);
-                                    active_agent_tx = Some(coder_tx.clone());
-
-                                    tokio::spawn(async move {
-                                        agent::run_agent(agent_tx, coder_rx, AgentRole::Coder, prompt, Some(thread_id)).await;
-                                    });
-                                }
-
-                                _ => {}
-                            }
-                        }
-
-                    Ok(_) => {}
-
-                    Err(error) => break Err(error),
+                    tokio::spawn(async move {
+                        agent::run_agent(
+                            agent_tx,
+                            coder_rx,
+                            AgentRole::Coder,
+                            prompt,
+                            Some(thread_id),
+                        )
+                        .await;
+                    });
                 }
             }
-
-            Ok(false) => {}
-
-            Err(error) => break Err(error),
         }
-    };
-
-    // Restore the normal terminal.
-    ratatui::restore();
-
-    result
+    }
 }
 
 fn parse_review_json(raw_json: &str) -> Option<ReviewJson> {

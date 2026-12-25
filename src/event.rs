@@ -1,3 +1,4 @@
+use crate::input::Input;
 use serde::Deserialize;
 
 use crate::usage::{ProcessUsage, TokenUsage};
@@ -112,7 +113,7 @@ impl AgentSession {
 pub struct App {
     pub coder: AgentSession,
     pub reviewer: AgentSession,
-    pub input: String,
+    pub input: Input,
     pub previous_input: Option<String>,
     pub latest_review: Option<String>,
     pub revision_count: u8,
@@ -125,7 +126,7 @@ impl App {
         Self {
             coder: AgentSession::new(),
             reviewer: AgentSession::new(),
-            input: "".to_string(),
+            input: Input::default(),
             previous_input: None,
             latest_review: None,
             revision_count: 0,
