@@ -8,11 +8,12 @@ mod runtime;
 mod session;
 mod ui;
 mod usage;
+mod workflow;
 
 use std::{io, time::Duration};
 
-use crate::app::{Action, App, ReviewJson, WorkflowStatus};
 use crate::runtime::Runtime;
+use crate::{app::App, workflow::WorkflowStatus};
 use crossterm::event::Event;
 
 use crate::consts::{CODER_REVIEW_INSTRUCTIONS, MAX_REVIEW_COUNT, REVIEW_INSTRUCTIONS};
@@ -40,25 +41,25 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                     let coder_completed = matches!(&agent_event, AgentEvent::Completed);
 
                     if matches!(&agent_event, AgentEvent::Failed(_)) {
-                        app.workflow_status = WorkflowStatus::NeedsManualAttention;
+                        app.workflow.status = WorkflowStatus::NeedsManualAttention;
                     }
 
                     if matches!(&agent_event, AgentEvent::Cancelled) {
-                        app.workflow_status = WorkflowStatus::Idle;
+                        app.workflow.status = WorkflowStatus::Idle;
                     }
 
                     app.coder.handle_event(agent_event);
 
                     if coder_completed && !app.reviewer.is_running() {
                         let review_prompt;
-                        let Some(previous_input) = app.previous_input.as_deref() else {
+                        let Some(previous_input) = app.workflow.request.as_deref() else {
                             continue;
                         };
-                        let Some(baseline_git_commit) = app.baseline_git_commit.as_deref() else {
+                        let Some(baseline_git_commit) = app.workflow.baseline.as_deref() else {
                             app.reviewer.handle_event(AgentEvent::Activity(
                                 "Automatic review skipped: No Git starting commit.".to_string(),
                             ));
-                            app.workflow_status = WorkflowStatus::NeedsManualAttention;
+                            app.workflow.status = WorkflowStatus::NeedsManualAttention;
                             continue;
                         };
 
@@ -70,7 +71,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                             "
                         );
 
-                        app.latest_review = None;
+                        app.workflow.latest_review = None;
 
                         runtime.start(app.prepare(AgentRole::Reviewer, review_prompt));
                     }
@@ -78,14 +79,14 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
 
                 AgentRole::Reviewer => match agent_event {
                     AgentEvent::ReviewReady(review_message) => {
-                        app.latest_review = Some(review_message);
+                        app.workflow.latest_review = Some(review_message);
                     }
 
                     AgentEvent::Completed => {
                         app.reviewer.handle_event(AgentEvent::Completed);
-                        app.workflow_status = WorkflowStatus::NeedsManualAttention;
+                        app.workflow.status = WorkflowStatus::NeedsManualAttention;
 
-                        let Some(latest_review) = &app.latest_review else {
+                        let Some(latest_review) = &app.workflow.latest_review else {
                             continue;
                         };
                         let Some(review_json) = parse_review_json(latest_review.as_str()) else {
@@ -96,10 +97,10 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                         let findings = review_json.findings.trim();
 
                         if verdict == "PASS" {
-                            app.workflow_status = WorkflowStatus::Passed;
+                            app.workflow.status = WorkflowStatus::Passed;
                         } else if verdict == "CHANGES_REQUESTED"
                             && matches!(app.coder.state, AgentState::Completed)
-                            && app.revision_count < MAX_REVIEW_COUNT
+                            && app.workflow.revision_count < MAX_REVIEW_COUNT
                             && !findings.is_empty()
                         {
                             if app.coder.thread_id.is_none() {
@@ -107,22 +108,22 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                             };
                             let prompt = format!("{CODER_REVIEW_INSTRUCTIONS}{findings}");
 
-                            app.revision_count += 1;
-                            app.latest_review = None;
-                            app.workflow_status = WorkflowStatus::Revising;
+                            app.workflow.revision_count += 1;
+                            app.workflow.latest_review = None;
+                            app.workflow.status = WorkflowStatus::Revising;
 
                             runtime.start(app.prepare(AgentRole::Coder, prompt));
                         } else if verdict == "CHANGES_REQUESTED"
                             && !findings.is_empty()
-                            && app.revision_count >= MAX_REVIEW_COUNT
+                            && app.workflow.revision_count >= MAX_REVIEW_COUNT
                         {
-                            app.workflow_status = WorkflowStatus::ChangesStillRequested;
+                            app.workflow.status = WorkflowStatus::ChangesStillRequested;
                         }
                     }
 
                     event @ AgentEvent::Failed(_) => {
                         app.reviewer.handle_event(event);
-                        app.workflow_status = WorkflowStatus::NeedsManualAttention;
+                        app.workflow.status = WorkflowStatus::NeedsManualAttention;
                     }
 
                     event => {
@@ -144,93 +145,30 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             && let Event::Key(key) = crossterm::event::read()?
             && let Some(action) = keybindings::action(key)
         {
-            match action {
-                Action::Quit => break Ok(()),
-                Action::CancelOrQuit => {
-                    if !app.coder.is_running() && !app.reviewer.is_running() {
-                        break Ok(());
-                    }
-
-                    runtime.cancel();
-                }
-
-                Action::Edit(edit) => app.input.update(edit),
-                Action::PromptSubmitted => {
-                    if app.coder.is_running() || app.reviewer.is_running() {
-                        continue;
-                    }
-
-                    if app.input.text().trim().is_empty() {
-                        continue;
-                    }
-
-                    let prompt = app.input.take();
-
-                    app.previous_input = Some(prompt.clone());
-                    app.revision_count = 0;
-                    app.coder.reset_tokens();
-                    app.reviewer.reset_tokens();
-                    app.latest_review = None;
-                    app.baseline_git_commit = record_git_command_output(vec![
-                        "rev-parse".to_string(),
-                        "--verify".to_string(),
-                        "HEAD".to_string(),
-                    ]); // get the baseline git commit hash
-                    app.workflow_status = WorkflowStatus::Running;
-
-                    runtime.start(app.prepare(AgentRole::Coder, prompt));
-                }
-
-                // Temporary branch. Manually let the user start a review
-                Action::ManualReview => {
-                    if app.reviewer.is_running() || app.coder.is_running() {
-                        continue;
-                    }
-
-                    let prompt = "Review the latest git diff";
-
-                    runtime.start(app.prepare(AgentRole::Reviewer, prompt.into()));
-                }
-
-                // temporary branch to send the reviewed message to the coder
-                Action::ManualRevision => {
-                    if app.coder.is_running() || app.reviewer.is_running() {
-                        continue;
-                    }
-
-                    if app.coder.thread_id.is_none() {
-                        continue;
-                    };
-
-                    let Some(review_message) = app.latest_review.take() else {
-                        continue;
-                    };
-
-                    let prompt = format!(
-                        "Address the applicable findings from this review:\n\n{review_message}"
-                    );
-                    app.workflow_status = WorkflowStatus::Revising;
-
-                    runtime.start(app.prepare(AgentRole::Coder, prompt));
-                }
+            dispatch(&mut app, &mut runtime, action);
+            if app.should_quit {
+                return Ok(());
             }
         }
     }
 }
 
-fn parse_review_json(raw_json: &str) -> Option<ReviewJson> {
-    return serde_json::from_str(raw_json).ok();
+fn dispatch(app: &mut App, runtime: &mut Runtime, mut action: app::Action) {
+    // Finish the baseline lookup before reading another key.
+    while let Some(effect) = app.update(action) {
+        let Some(next) = runtime.execute(effect) else {
+            break;
+        };
+        action = next;
+    }
 }
 
-fn record_git_command_output(git_args: Vec<String>) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(git_args)
-        .output()
-        .ok()?;
+#[derive(serde::Deserialize)]
+struct ReviewJson {
+    verdict: String,
+    findings: String,
+}
 
-    if !output.status.success() {
-        return None;
-    }
-
-    return Some(String::from_utf8_lossy(&output.stdout).trim().to_string());
+fn parse_review_json(raw_json: &str) -> Option<ReviewJson> {
+    return serde_json::from_str(raw_json).ok();
 }

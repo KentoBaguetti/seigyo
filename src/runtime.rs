@@ -1,3 +1,4 @@
+use crate::app::{Action, Effect};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
@@ -23,6 +24,15 @@ impl Drop for ActiveAgent {
 }
 
 impl Runtime {
+    pub fn execute(&mut self, effect: Effect) -> Option<Action> {
+        match effect {
+            Effect::CaptureBaseline => return Some(Action::BaselineCaptured(git_head())),
+            Effect::StartAgent(request) => self.start(request),
+            Effect::CancelAgent => self.cancel(),
+        }
+        None
+    }
+
     pub fn start(&mut self, request: AgentRequest) {
         debug_assert!(self.active.is_none());
         let (tx, events) = mpsc::channel(100);
@@ -41,7 +51,7 @@ impl Runtime {
         });
     }
 
-    pub fn cancel(&self) {
+    fn cancel(&self) {
         if let Some(active) = &self.active {
             // A full queue already contains a cancellation request.
             let _ = active.commands.try_send(AgentCommand::Cancel);
@@ -58,4 +68,15 @@ impl Runtime {
         }
         Some(event)
     }
+}
+
+fn git_head() -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }

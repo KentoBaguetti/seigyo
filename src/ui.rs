@@ -8,7 +8,8 @@ use ratatui::{
 
 use crate::{
     consts::MAX_REVIEW_COUNT,
-    app::{App, WorkflowStatus},
+    app::App,
+    workflow::WorkflowStatus,
     session::{AgentSession, AgentState},
     usage::TokenUsage,
 };
@@ -126,7 +127,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 }
 
 fn workflow_footer(app: &App, width: u16) -> Paragraph<'static> {
-    let (status, color) = match app.workflow_status {
+    let (status, color) = match app.workflow.status {
         WorkflowStatus::Idle => ("Idle", Color::Gray),
         WorkflowStatus::Running => ("Running", Color::Yellow),
         WorkflowStatus::Revising => ("Revising", Color::Yellow),
@@ -135,7 +136,7 @@ fn workflow_footer(app: &App, width: u16) -> Paragraph<'static> {
         WorkflowStatus::NeedsManualAttention => ("Needs manual attention", Color::Red),
     };
 
-    let count = format!("{}/{MAX_REVIEW_COUNT}", app.revision_count);
+    let count = format!("{}/{MAX_REVIEW_COUNT}", app.workflow.revision_count);
     let detail = format!(" · {count} automatic revisions used");
     let line = Line::from(vec![
         Span::styled(status, Style::default().fg(color)),

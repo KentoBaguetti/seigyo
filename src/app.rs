@@ -1,33 +1,79 @@
-use crate::input::Edit;
 use crate::{
     event::{AgentRequest, AgentRole},
-    session::AgentState,
+    input::{Edit, Input},
+    session::{AgentSession, AgentState},
+    workflow::Workflow,
 };
-use crate::{input::Input, session::AgentSession};
-use serde::Deserialize;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum Action {
     Edit(Edit),
     PromptSubmitted,
+    BaselineCaptured(Option<String>),
     ManualReview,
     ManualRevision,
     CancelOrQuit,
     Quit,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect {
+    CaptureBaseline,
+    StartAgent(AgentRequest),
+    CancelAgent,
+}
+
 pub struct App {
     pub coder: AgentSession,
     pub reviewer: AgentSession,
     pub input: Input,
-    pub previous_input: Option<String>,
-    pub latest_review: Option<String>,
-    pub revision_count: u8,
-    pub baseline_git_commit: Option<String>,
-    pub workflow_status: WorkflowStatus,
+    pub workflow: Workflow,
+    pub should_quit: bool,
 }
 
 impl App {
+    pub fn new() -> Self {
+        Self {
+            coder: AgentSession::new(),
+            reviewer: AgentSession::new(),
+            input: Input::default(),
+            workflow: Workflow::default(),
+            should_quit: false,
+        }
+    }
+
+    pub fn update(&mut self, action: Action) -> Option<Effect> {
+        let busy = self.coder.is_running()
+            || self.reviewer.is_running()
+            || self.workflow.awaiting_baseline;
+        match action {
+            Action::Edit(edit) => self.input.update(edit),
+            Action::CancelOrQuit if busy => return Some(Effect::CancelAgent),
+            Action::CancelOrQuit | Action::Quit => self.should_quit = true,
+            Action::BaselineCaptured(commit) => {
+                let prompt = self.workflow.baseline_captured(commit)?;
+                return Some(Effect::StartAgent(self.prepare(AgentRole::Coder, prompt)));
+            }
+            Action::PromptSubmitted if !busy && self.workflow.submit(&mut self.input) => {
+                self.coder.reset_tokens();
+                self.reviewer.reset_tokens();
+                return Some(Effect::CaptureBaseline);
+            }
+            Action::ManualReview if !busy => {
+                let prompt = "Review the latest git diff".into();
+                return Some(Effect::StartAgent(
+                    self.prepare(AgentRole::Reviewer, prompt),
+                ));
+            }
+            Action::ManualRevision if !busy && self.coder.thread_id.is_some() => {
+                let prompt = self.workflow.manual_revision()?;
+                return Some(Effect::StartAgent(self.prepare(AgentRole::Coder, prompt)));
+            }
+            Action::PromptSubmitted | Action::ManualReview | Action::ManualRevision => {}
+        }
+        None
+    }
+
     pub fn prepare(&mut self, role: AgentRole, prompt: String) -> AgentRequest {
         let session = match role {
             AgentRole::Coder => &mut self.coder,
@@ -40,34 +86,6 @@ impl App {
             thread_id: session.thread_id.clone(),
         }
     }
-
-    pub fn new() -> Self {
-        Self {
-            coder: AgentSession::new(),
-            reviewer: AgentSession::new(),
-            input: Input::default(),
-            previous_input: None,
-            latest_review: None,
-            revision_count: 0,
-            baseline_git_commit: None,
-            workflow_status: WorkflowStatus::Idle,
-        }
-    }
-}
-
-pub enum WorkflowStatus {
-    Idle,
-    Running,
-    Revising,
-    Passed,
-    ChangesStillRequested,
-    NeedsManualAttention,
-}
-
-#[derive(Deserialize, Debug, Clone)]
-pub struct ReviewJson {
-    pub verdict: String,
-    pub findings: String,
 }
 
 #[cfg(test)]
