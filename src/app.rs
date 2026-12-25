@@ -1,5 +1,5 @@
 use crate::{
-    event::{AgentRequest, AgentRole},
+    event::{AgentEvent, AgentRequest, AgentRole},
     input::{Edit, Input},
     session::{AgentSession, AgentState},
     workflow::Workflow,
@@ -8,6 +8,7 @@ use crate::{
 #[derive(Debug)]
 pub enum Action {
     Edit(Edit),
+    Agent(AgentRole, AgentEvent),
     PromptSubmitted,
     BaselineCaptured(Option<String>),
     ManualReview,
@@ -46,39 +47,80 @@ impl App {
         let busy = self.coder.is_running()
             || self.reviewer.is_running()
             || self.workflow.awaiting_baseline;
-        match action {
-            Action::Edit(edit) => self.input.update(edit),
-            Action::CancelOrQuit if busy => return Some(Effect::CancelAgent),
-            Action::CancelOrQuit | Action::Quit => self.should_quit = true,
-            Action::BaselineCaptured(commit) => {
-                let prompt = self.workflow.baseline_captured(commit)?;
-                return Some(Effect::StartAgent(self.prepare(AgentRole::Coder, prompt)));
+        let (role, prompt) = match action {
+            Action::Edit(edit) => {
+                self.input.update(edit);
+                return None;
             }
-            Action::PromptSubmitted if !busy && self.workflow.submit(&mut self.input) => {
+            Action::CancelOrQuit if busy => return Some(Effect::CancelAgent),
+            Action::CancelOrQuit | Action::Quit => {
+                self.should_quit = true;
+                return None;
+            }
+            Action::Agent(role, event) => self.agent_event(role, event)?,
+            Action::BaselineCaptured(commit) => {
+                (AgentRole::Coder, self.workflow.baseline_captured(commit)?)
+            }
+            Action::PromptSubmitted | Action::ManualReview | Action::ManualRevision if busy => {
+                return None;
+            }
+            Action::PromptSubmitted => {
+                if !self.workflow.submit(&mut self.input) {
+                    return None;
+                }
                 self.coder.reset_tokens();
                 self.reviewer.reset_tokens();
                 return Some(Effect::CaptureBaseline);
             }
-            Action::ManualReview if !busy => {
-                let prompt = "Review the latest git diff".into();
-                return Some(Effect::StartAgent(
-                    self.prepare(AgentRole::Reviewer, prompt),
-                ));
-            }
-            Action::ManualRevision if !busy && self.coder.thread_id.is_some() => {
-                let prompt = self.workflow.manual_revision()?;
-                return Some(Effect::StartAgent(self.prepare(AgentRole::Coder, prompt)));
-            }
-            Action::PromptSubmitted | Action::ManualReview | Action::ManualRevision => {}
-        }
-        None
+            Action::ManualReview => (AgentRole::Reviewer, self.workflow.manual_review()),
+            Action::ManualRevision => (
+                AgentRole::Coder,
+                self.workflow.manual_revision(&self.coder)?,
+            ),
+        };
+        Some(Effect::StartAgent(self.prepare(role, prompt)))
     }
 
-    pub fn prepare(&mut self, role: AgentRole, prompt: String) -> AgentRequest {
-        let session = match role {
+    fn agent_event(&mut self, role: AgentRole, event: AgentEvent) -> Option<(AgentRole, String)> {
+        match event {
+            AgentEvent::ReviewReady(message) if role == AgentRole::Reviewer => {
+                self.workflow.save_review(message);
+                return None;
+            }
+            AgentEvent::Failed(_) => self.workflow.failed(),
+            AgentEvent::Cancelled => self.workflow.cancelled(role),
+            _ => {}
+        }
+        let completed = matches!(event, AgentEvent::Completed);
+        self.session(role).handle_event(event);
+        if !completed {
+            return None;
+        }
+        match role {
+            AgentRole::Coder => match self.workflow.automatic_review() {
+                Ok(prompt) => Some((AgentRole::Reviewer, prompt?)),
+                Err(reason) => {
+                    self.reviewer
+                        .handle_event(AgentEvent::Activity(reason.into()));
+                    None
+                }
+            },
+            AgentRole::Reviewer => {
+                let prompt = self.workflow.reviewer_completed(&self.coder)?;
+                Some((AgentRole::Coder, prompt))
+            }
+        }
+    }
+
+    fn session(&mut self, role: AgentRole) -> &mut AgentSession {
+        match role {
             AgentRole::Coder => &mut self.coder,
             AgentRole::Reviewer => &mut self.reviewer,
-        };
+        }
+    }
+
+    fn prepare(&mut self, role: AgentRole, prompt: String) -> AgentRequest {
+        let session = self.session(role);
         session.state = AgentState::Running;
         AgentRequest {
             role,

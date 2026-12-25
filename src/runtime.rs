@@ -33,7 +33,7 @@ impl Runtime {
         None
     }
 
-    pub fn start(&mut self, request: AgentRequest) {
+    fn start(&mut self, request: AgentRequest) {
         debug_assert!(self.active.is_none());
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
@@ -58,15 +58,15 @@ impl Runtime {
         }
     }
 
-    pub fn next_event(&mut self) -> Option<(AgentRole, AgentEvent)> {
-        let event = self.active.as_mut()?.events.try_recv().ok()?;
+    pub fn next_action(&mut self) -> Option<Action> {
+        let (role, event) = self.active.as_mut()?.events.try_recv().ok()?;
         if matches!(
-            event.1,
+            event,
             AgentEvent::Completed | AgentEvent::Cancelled | AgentEvent::Failed(_)
         ) {
             self.active = None;
         }
-        Some(event)
+        Some(Action::Agent(role, event))
     }
 }
 
