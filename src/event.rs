@@ -23,3 +23,10 @@ pub enum AgentRole {
 pub enum AgentCommand {
     Cancel,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AgentRequest {
+    pub role: AgentRole,
+    pub prompt: String,
+    pub thread_id: Option<String>,
+}

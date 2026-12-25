@@ -4,6 +4,7 @@ mod consts;
 mod event;
 mod input;
 mod keybindings;
+mod runtime;
 mod session;
 mod ui;
 mod usage;
@@ -11,11 +12,11 @@ mod usage;
 use std::{io, time::Duration};
 
 use crate::app::{Action, App, ReviewJson, WorkflowStatus};
+use crate::runtime::Runtime;
 use crossterm::event::Event;
-use tokio::sync::mpsc;
 
 use crate::consts::{CODER_REVIEW_INSTRUCTIONS, MAX_REVIEW_COUNT, REVIEW_INSTRUCTIONS};
-use crate::event::{AgentCommand, AgentEvent, AgentRole};
+use crate::event::{AgentEvent, AgentRole};
 use crate::session::AgentState;
 
 #[tokio::main]
@@ -27,19 +28,13 @@ async fn main() -> io::Result<()> {
 }
 
 async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
-    // Channel for agents to send messages to app
-    let (tx, mut rx) = mpsc::channel::<(AgentRole, AgentEvent)>(100);
-
-    // active channel to send events to agents
-    let mut active_agent_tx: Option<mpsc::Sender<AgentCommand>> = None;
-
-    // Create initial application state.
+    let mut runtime = Runtime::default();
     let mut app = App::new();
 
     // Main application loop.
     loop {
         // Process all currently available agent events.
-        while let Ok((agent_role, agent_event)) = rx.try_recv() {
+        while let Some((agent_role, agent_event)) = runtime.next_event() {
             match agent_role {
                 AgentRole::Coder => {
                     let coder_completed = matches!(&agent_event, AgentEvent::Completed);
@@ -50,15 +45,11 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
 
                     if matches!(&agent_event, AgentEvent::Cancelled) {
                         app.workflow_status = WorkflowStatus::Idle;
-                        active_agent_tx = None;
                     }
 
                     app.coder.handle_event(agent_event);
 
                     if coder_completed && !app.reviewer.is_running() {
-                        let thread_id = app.reviewer.thread_id.clone();
-                        let agent_tx = tx.clone();
-
                         let review_prompt;
                         let Some(previous_input) = app.previous_input.as_deref() else {
                             continue;
@@ -79,22 +70,9 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                             "
                         );
 
-                        app.reviewer.state = AgentState::Running;
                         app.latest_review = None;
 
-                        let (reviewer_tx, reviewer_rx) = mpsc::channel::<AgentCommand>(10);
-                        active_agent_tx = Some(reviewer_tx.clone());
-
-                        tokio::spawn(async move {
-                            agent::run_agent(
-                                agent_tx,
-                                reviewer_rx,
-                                AgentRole::Reviewer,
-                                review_prompt.to_string(),
-                                thread_id,
-                            )
-                            .await;
-                        });
+                        runtime.start(app.prepare(AgentRole::Reviewer, review_prompt));
                     }
                 }
 
@@ -124,30 +102,16 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                             && app.revision_count < MAX_REVIEW_COUNT
                             && !findings.is_empty()
                         {
-                            let agent_tx = tx.clone();
-                            let Some(thread_id) = app.coder.thread_id.clone() else {
+                            if app.coder.thread_id.is_none() {
                                 continue;
                             };
                             let prompt = format!("{CODER_REVIEW_INSTRUCTIONS}{findings}");
 
-                            app.coder.state = AgentState::Running;
                             app.revision_count += 1;
                             app.latest_review = None;
                             app.workflow_status = WorkflowStatus::Revising;
 
-                            let (coder_tx, coder_rx) = mpsc::channel::<AgentCommand>(10);
-                            active_agent_tx = Some(coder_tx.clone());
-
-                            tokio::spawn(async move {
-                                agent::run_agent(
-                                    agent_tx,
-                                    coder_rx,
-                                    AgentRole::Coder,
-                                    prompt.to_string(),
-                                    Some(thread_id),
-                                )
-                                .await;
-                            });
+                            runtime.start(app.prepare(AgentRole::Coder, prompt));
                         } else if verdict == "CHANGES_REQUESTED"
                             && !findings.is_empty()
                             && app.revision_count >= MAX_REVIEW_COUNT
@@ -187,11 +151,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                         break Ok(());
                     }
 
-                    // Cancel agent
-                    let Some(curr_agent_tx) = active_agent_tx.clone() else {
-                        continue;
-                    };
-                    let _ = curr_agent_tx.send(AgentCommand::Cancel).await;
+                    runtime.cancel();
                 }
 
                 Action::Edit(edit) => app.input.update(edit),
@@ -205,11 +165,8 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                     }
 
                     let prompt = app.input.take();
-                    let thread_id = app.coder.thread_id.clone();
-                    let agent_tx = tx.clone();
 
                     app.previous_input = Some(prompt.clone());
-                    app.coder.state = AgentState::Running;
                     app.revision_count = 0;
                     app.coder.reset_tokens();
                     app.reviewer.reset_tokens();
@@ -221,13 +178,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                     ]); // get the baseline git commit hash
                     app.workflow_status = WorkflowStatus::Running;
 
-                    let (coder_tx, coder_rx) = mpsc::channel::<AgentCommand>(10);
-                    active_agent_tx = Some(coder_tx.clone());
-
-                    tokio::spawn(async move {
-                        agent::run_agent(agent_tx, coder_rx, AgentRole::Coder, prompt, thread_id)
-                            .await;
-                    });
+                    runtime.start(app.prepare(AgentRole::Coder, prompt));
                 }
 
                 // Temporary branch. Manually let the user start a review
@@ -237,24 +188,8 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                     }
 
                     let prompt = "Review the latest git diff";
-                    let thread_id = app.reviewer.thread_id.clone();
-                    let agent_tx = tx.clone();
 
-                    app.reviewer.state = AgentState::Running;
-
-                    let (reviewer_tx, reviewer_rx) = mpsc::channel::<AgentCommand>(10);
-                    active_agent_tx = Some(reviewer_tx.clone());
-
-                    tokio::spawn(async move {
-                        agent::run_agent(
-                            agent_tx,
-                            reviewer_rx,
-                            AgentRole::Reviewer,
-                            prompt.to_string(),
-                            thread_id,
-                        )
-                        .await;
-                    });
+                    runtime.start(app.prepare(AgentRole::Reviewer, prompt.into()));
                 }
 
                 // temporary branch to send the reviewed message to the coder
@@ -263,10 +198,9 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                         continue;
                     }
 
-                    let Some(thread_id) = app.coder.thread_id.clone() else {
+                    if app.coder.thread_id.is_none() {
                         continue;
                     };
-                    let agent_tx = tx.clone();
 
                     let Some(review_message) = app.latest_review.take() else {
                         continue;
@@ -275,22 +209,9 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                     let prompt = format!(
                         "Address the applicable findings from this review:\n\n{review_message}"
                     );
-                    app.coder.state = AgentState::Running;
                     app.workflow_status = WorkflowStatus::Revising;
 
-                    let (coder_tx, coder_rx) = mpsc::channel::<AgentCommand>(10);
-                    active_agent_tx = Some(coder_tx.clone());
-
-                    tokio::spawn(async move {
-                        agent::run_agent(
-                            agent_tx,
-                            coder_rx,
-                            AgentRole::Coder,
-                            prompt,
-                            Some(thread_id),
-                        )
-                        .await;
-                    });
+                    runtime.start(app.prepare(AgentRole::Coder, prompt));
                 }
             }
         }
