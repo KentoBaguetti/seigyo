@@ -7,12 +7,71 @@ use ratatui::{
 };
 
 use crate::{
+    app::App,
     consts::MAX_REVIEW_COUNT,
-    event::{AgentSession, AgentState, App, WorkflowStatus},
+    session::{AgentSession, AgentState},
     usage::TokenUsage,
+    workflow::{Workflow, WorkflowStatus},
 };
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let prompt_width = area.width.saturating_sub(2).max(1);
+    let (mut prompt_lines, mut cursor_column) = wrap_line(app.input.text(), prompt_width);
+    // The cursor moves to the next row when the final row is full.
+    if cursor_column == prompt_width {
+        prompt_lines.push(String::new());
+        cursor_column = 0;
+    }
+    let Areas {
+        coder_box,
+        reviewer_box,
+        handoff,
+        inset,
+        log_area,
+        prompt_section,
+        footer_area,
+    } = layout(area, prompt_lines.len());
+    frame.render_widget(
+        agent_panel(" Coding Agent ", &app.coder, coder_box),
+        coder_box,
+    );
+    frame.render_widget(
+        agent_panel(" Reviewer Agent ", &app.reviewer, reviewer_box),
+        reviewer_box,
+    );
+    draw_agent_arrows(frame, coder_box, handoff, reviewer_box, inset.horizontal);
+
+    let [coder_log, reviewer_log] =
+        Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .areas(log_area.inner(inset));
+    frame.render_widget(
+        log_panel(" Coding Agent Log ", &app.coder.logs, coder_log),
+        coder_log,
+    );
+    frame.render_widget(
+        log_panel(" Reviewer Agent Log ", &app.reviewer.logs, reviewer_log),
+        reviewer_log,
+    );
+
+    draw_prompt(frame, prompt_section, prompt_lines, cursor_column);
+    frame.render_widget(
+        workflow_footer(&app.workflow, footer_area.width),
+        footer_area,
+    );
+}
+
+struct Areas {
+    coder_box: Rect,
+    reviewer_box: Rect,
+    handoff: Rect,
+    inset: Margin,
+    log_area: Rect,
+    prompt_section: Rect,
+    footer_area: Rect,
+}
+
+fn layout(area: Rect, prompt_rows: usize) -> Areas {
     const FULL_TOP_SPACING: u16 = 3;
     const FULL_AGENT_HEIGHT: u16 = 6;
     const ARROW_HEIGHT: u16 = 2;
@@ -22,7 +81,6 @@ pub fn draw(frame: &mut Frame, app: &App) {
     const BORDER_ROWS: u16 = 2;
     const MIN_PROMPT_HEIGHT: u16 = BORDER_ROWS + 1;
 
-    let area = frame.area();
     let full_layout_min_height = FULL_TOP_SPACING
         + 2 * FULL_AGENT_HEIGHT
         + ARROW_HEIGHT
@@ -34,13 +92,6 @@ pub fn draw(frame: &mut Frame, app: &App) {
     } else {
         (FULL_TOP_SPACING, FULL_AGENT_HEIGHT)
     };
-    let prompt_width = area.width.saturating_sub(2).max(1);
-    let (mut prompt_lines, mut cursor_column) = wrap_line(&app.input, prompt_width);
-    // The cursor moves to the next row when the final row is full.
-    if cursor_column == prompt_width {
-        prompt_lines.push(String::new());
-        cursor_column = 0;
-    }
     let available = area
         .height
         .saturating_sub(top_spacing + 2 * agent_height + ARROW_HEIGHT + FOOTER_HEIGHT);
@@ -48,7 +99,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .saturating_sub(MIN_LOG_HEIGHT)
         .max(MIN_PROMPT_HEIGHT);
     let prompt_height =
-        (prompt_lines.len() + usize::from(BORDER_ROWS)).min(usize::from(max_prompt_height)) as u16;
+        (prompt_rows + usize::from(BORDER_ROWS)).min(usize::from(max_prompt_height)) as u16;
     let log_height = available.saturating_sub(prompt_height).min(MAX_LOG_HEIGHT);
 
     let [
@@ -80,29 +131,23 @@ pub fn draw(frame: &mut Frame, app: &App) {
     };
     let coder_box = coder_area.inner(inset);
     let reviewer_box = reviewer_area.inner(inset);
-    frame.render_widget(
-        agent_panel(" Coding Agent ", &app.coder, coder_box),
+    Areas {
         coder_box,
-    );
-    frame.render_widget(
-        agent_panel(" Reviewer Agent ", &app.reviewer, reviewer_box),
         reviewer_box,
-    );
-    draw_agent_arrows(frame, coder_box, handoff, reviewer_box, inset.horizontal);
+        handoff,
+        inset,
+        log_area,
+        prompt_section,
+        footer_area,
+    }
+}
 
-    let [coder_log, reviewer_log] =
-        Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
-            .areas(log_area.inner(inset));
-    frame.render_widget(
-        log_panel(" Coding Agent Log ", &app.coder.logs, coder_log),
-        coder_log,
-    );
-    frame.render_widget(
-        log_panel(" Reviewer Agent Log ", &app.reviewer.logs, reviewer_log),
-        reviewer_log,
-    );
-
-    // Text prompt for user
+fn draw_prompt(
+    frame: &mut Frame,
+    prompt_section: Rect,
+    prompt_lines: Vec<String>,
+    cursor_column: u16,
+) {
     let prompt_block = Block::bordered().title(" Prompt ");
     let prompt_area = prompt_block.inner(prompt_section);
     frame.render_widget(prompt_block, prompt_section);
@@ -120,12 +165,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         frame.render_widget(Paragraph::new(visible_lines), prompt_area);
         frame.set_cursor_position((prompt_area.x + cursor_column, prompt_area.y + cursor_row));
     }
-
-    frame.render_widget(workflow_footer(app, footer_area.width), footer_area);
 }
 
-fn workflow_footer(app: &App, width: u16) -> Paragraph<'static> {
-    let (status, color) = match app.workflow_status {
+fn workflow_footer(workflow: &Workflow, width: u16) -> Paragraph<'static> {
+    let (status, color) = match workflow.status {
         WorkflowStatus::Idle => ("Idle", Color::Gray),
         WorkflowStatus::Running => ("Running", Color::Yellow),
         WorkflowStatus::Revising => ("Revising", Color::Yellow),
@@ -134,7 +177,7 @@ fn workflow_footer(app: &App, width: u16) -> Paragraph<'static> {
         WorkflowStatus::NeedsManualAttention => ("Needs manual attention", Color::Red),
     };
 
-    let count = format!("{}/{MAX_REVIEW_COUNT}", app.revision_count);
+    let count = format!("{}/{MAX_REVIEW_COUNT}", workflow.revision_count);
     let detail = format!(" · {count} automatic revisions used");
     let line = Line::from(vec![
         Span::styled(status, Style::default().fg(color)),
@@ -286,8 +329,13 @@ fn usage_summary(session: &AgentSession, max_width: u16) -> Option<String> {
             compact(tokens.output)
         )
     });
-    let short_tokens =
-        tokens.map(|tokens| format!("{} in · {} out", compact(tokens.input), compact(tokens.output)));
+    let short_tokens = tokens.map(|tokens| {
+        format!(
+            "{} in · {} out",
+            compact(tokens.input),
+            compact(tokens.output)
+        )
+    });
 
     [
         [&process, &full_tokens],

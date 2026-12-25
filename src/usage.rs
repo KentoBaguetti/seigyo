@@ -1,79 +1,15 @@
 use std::{
     collections::HashMap,
-    ops::AddAssign,
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct TokenUsage {
-    pub input: u64,
-    pub cached_input: u64,
-    pub output: u64,
-}
-
-impl AddAssign for TokenUsage {
-    fn add_assign(&mut self, other: Self) {
-        self.input += other.input;
-        self.cached_input += other.cached_input;
-        self.output += other.output;
-    }
-}
-
-impl TokenUsage {
-    /// Subtracts another usage field by field, clamping each field at zero.
-    ///
-    /// Parameters:
-    ///   - other: TokenUsage, the usage to subtract
-    ///
-    /// Returns:
-    ///   - TokenUsage: the per-field difference, never below zero
-    fn saturating_sub(self, other: Self) -> Self {
-        Self {
-            input: self.input.saturating_sub(other.input),
-            cached_input: self.cached_input.saturating_sub(other.cached_input),
-            output: self.output.saturating_sub(other.output),
-        }
-    }
-}
-
-/// Converts a cumulative token report into the tokens used since the previous report.
-/// Codex reports usage cumulative per process, starting from zero in each new process, resumes included.
-///
-/// Parameters:
-///   - run_reported: &mut TokenUsage, the last cumulative report for this process; updated to `reported`
-///   - reported: TokenUsage, the latest cumulative report
-///
-/// Returns:
-///   - TokenUsage: the tokens used since the previous report
-pub fn new_tokens(run_reported: &mut TokenUsage, reported: TokenUsage) -> TokenUsage {
-    let delta = reported.saturating_sub(*run_reported);
-    *run_reported = reported;
-    delta
-}
+mod tokens;
+pub use tokens::{TokenUsage, new_tokens};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProcessUsage {
     pub cpu_percent: f32,
     pub rss_kib: u64,
-}
-
-/// Reads the token usage from a Codex `turn.completed` event. Missing fields count as zero.
-///
-/// Parameters:
-///   - json: &Value, the parsed JSON event
-///
-/// Returns:
-///   - Option<TokenUsage>: the usage, or None when the event has no `usage` object
-pub fn parse_turn_usage(json: &Value) -> Option<TokenUsage> {
-    let usage = json.get("usage")?.as_object()?;
-    let field = |name| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
-    Some(TokenUsage {
-        input: field("input_tokens"),
-        cached_input: field("cached_input_tokens"),
-        output: field("output_tokens"),
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -115,10 +51,16 @@ impl CpuSampler {
 
         let busy: Duration = members
             .iter()
-            .map(|row| row.cpu_time.saturating_sub(prev.get(&row.pid).copied().unwrap_or_default()))
+            .map(|row| {
+                row.cpu_time
+                    .saturating_sub(prev.get(&row.pid).copied().unwrap_or_default())
+            })
             .sum();
         let elapsed = now.saturating_duration_since(prev_at).as_secs_f32();
-        Some(ProcessUsage { cpu_percent: busy.as_secs_f32() / elapsed * 100.0, rss_kib })
+        Some(ProcessUsage {
+            cpu_percent: busy.as_secs_f32() / elapsed * 100.0,
+            rss_kib,
+        })
     }
 }
 
@@ -212,7 +154,12 @@ pub async fn snapshot() -> Option<Vec<ProcRow>> {
         .output()
         .await
         .ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).lines().filter_map(parse_ps_row).collect())
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(parse_ps_row)
+            .collect(),
+    )
 }
 
 /// Parses the contents of `/proc/<pid>/stat`. Fields are read after the last `)` because the
@@ -254,14 +201,24 @@ pub async fn snapshot() -> Option<Vec<ProcRow>> {
                 .arg("PAGESIZE")
                 .output()
                 .ok()
-                .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok())
+                .and_then(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
                 .unwrap_or(4096)
                 / 1024
         });
         let rows = std::fs::read_dir("/proc")
             .ok()?
             .flatten()
-            .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit())))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+            })
             .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
             .filter_map(|stat| parse_stat(&stat, page_kib))
             .collect();
