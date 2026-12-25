@@ -1,5 +1,5 @@
 use super::*;
-use crate::{event::AgentEvent::*, view::Action};
+use crate::{app::Action, event::AgentEvent::*};
 use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 
@@ -22,15 +22,17 @@ fn sample() -> (App, View) {
     let mut view = View::default();
     view.workspace.project = "seigyo / design/ui".into();
     view.workspace.changes = "3 tracked +18 −4".into();
-    app.submit(
+    submit(
+        &mut app,
         "Fix the parser and test empty input".into(),
         Some("abc".into()),
     );
-    app.on_event(Coder, Started);
-    app.on_event(Coder, ThreadStarted("coder".into()));
-    app.on_event(Coder, Activity("✓ cargo test".into()));
-    app.on_event(Coder, Activity("Updated src/parser.rs".into()));
-    app.on_event(
+    send(&mut app, Coder, Started);
+    send(&mut app, Coder, ThreadStarted("coder".into()));
+    send(&mut app, Coder, Activity("✓ cargo test".into()));
+    send(&mut app, Coder, Activity("Updated src/parser.rs".into()));
+    send(
+        &mut app,
         Coder,
         TokensUsed(TokenUsage {
             input: 3000,
@@ -38,9 +40,13 @@ fn sample() -> (App, View) {
             output: 600,
         }),
     );
-    app.on_event(Coder, Completed);
-    app.on_event(Reviewer, Started);
-    app.on_event(Reviewer, Activity("› Running git diff abc".into()));
+    send(&mut app, Coder, Completed);
+    send(&mut app, Reviewer, Started);
+    send(
+        &mut app,
+        Reviewer,
+        Activity("› Running git diff abc".into()),
+    );
     (app, view)
 }
 
@@ -62,14 +68,14 @@ fn active_and_stopped_states_have_distinct_shortcuts_and_pinned_findings() {
         assert!(active.contains(label), "{label}");
     }
     assert!(!active.contains("F2 Review"));
-    assert_eq!(view.key(key(F(2)), &app), None);
-    assert_eq!(
+    assert!(view.key(key(F(2)), &app).is_none());
+    assert!(matches!(
         view.key(KeyEvent::new(Char('c'), KeyModifiers::CONTROL), &app),
-        Some(Action::Cancel)
-    );
-    app.revision_count = MAX_REVIEW_COUNT;
-    app.on_event(Reviewer,ReviewReady(r#"{"verdict":"CHANGES_REQUESTED","findings":"Missing test for empty input. Add it to tests/parser.rs."}"#.into()));
-    app.on_event(Reviewer, Completed);
+        Some(Action::CancelOrQuit)
+    ));
+    app.workflow.revision_count = MAX_REVIEW_COUNT;
+    send(&mut app,Reviewer,ReviewReady(r#"{"verdict":"CHANGES_REQUESTED","findings":"Missing test for empty input. Add it to tests/parser.rs."}"#.into()));
+    send(&mut app, Reviewer, Completed);
     for (w, h) in [(80, 24), (60, 19), (100, 28)] {
         let stopped = screen(&app, &mut view, w, h);
         for label in [
@@ -83,7 +89,10 @@ fn active_and_stopped_states_have_distinct_shortcuts_and_pinned_findings() {
     }
     view.key(key(F(6)), &app);
     assert!(screen(&app, &mut view, 60, 19).contains("tests/parser.rs"));
-    assert_eq!(view.key(key(F(3)), &app), Some(Action::Revise));
+    assert!(matches!(
+        view.key(key(F(3)), &app),
+        Some(Action::ManualRevision)
+    ));
 }
 
 #[test]
@@ -92,7 +101,7 @@ fn scroll_expand_switch_raw_tree_help_and_return() {
     for i in 0..40 {
         app.coder.log(&format!("event {i:02}"));
     }
-    app.on_event(Coder, Raw("raw record".into()));
+    send(&mut app, Coder, Raw("raw record".into()));
     view.key(key(Tab), &app);
     assert!(screen(&app, &mut view, 80, 24).contains("event 39"));
     view.key(key(Home), &app);
@@ -125,9 +134,10 @@ fn prompt_wraps_wide_cells_and_keeps_full_row_cursor_visible() {
         (vec!["e\u{301}x".into(), "".into()], 1, 0)
     );
     let mut view = View::default();
-    view.editor.insert(&"x".repeat(78));
+    let mut app = App::new();
+    app.input.insert(&"x".repeat(78));
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    terminal.draw(|f| draw(f, &App::new(), &mut view)).unwrap();
+    terminal.draw(|f| draw(f, &app, &mut view)).unwrap();
     let pos = terminal.get_cursor_position().unwrap();
     assert_eq!((pos.x, pos.y), (1, 20));
 }
@@ -158,7 +168,7 @@ fn extra_height_keeps_log_rows_and_tiny_terminals_recover() {
 #[test]
 fn log_height_does_not_shrink_at_breakpoints() {
     let (mut app, mut view) = sample();
-    app.notice = Some("Missing coverage. ".repeat(10));
+    app.workflow.notice = Some("Missing coverage. ".repeat(10));
     let mut last = 0;
     for height in 18..=32 {
         screen(&app, &mut view, 80, height);
@@ -171,19 +181,30 @@ fn log_height_does_not_shrink_at_breakpoints() {
 #[test]
 fn draft_cannot_submit_until_idle_and_session_totals_survive_new_tasks() {
     let (mut app, mut view) = sample();
-    view.editor.insert("Next?");
-    assert_eq!(view.key(key(Enter), &app), None);
-    app.on_event(Reviewer, Cancelled);
-    assert_eq!(
+    app.input.insert("Next?");
+    assert!(view.key(key(Enter), &app).is_none());
+    send(&mut app, Reviewer, Cancelled);
+    assert!(matches!(
         view.key(key(Enter), &app),
-        Some(Action::Submit("Next?".into()))
-    );
-    app.submit("Next?".into(), None);
+        Some(Action::PromptSubmitted)
+    ));
+    assert_eq!(app.input.text(), "Next?");
+    app.update(Action::PromptSubmitted);
+    app.update(Action::BaselineCaptured(None));
     assert_eq!(app.coder.tokens, TokenUsage::default());
     assert_eq!(app.session_tokens.input, 3000);
     assert_eq!(app.session_tokens.output, 600);
-    app.on_event(Coder, Completed);
+    send(&mut app, Coder, Completed);
     let screen = screen(&app, &mut view, 80, 24);
     assert!(screen.contains("No Git starting commit"));
     assert!(screen.contains("Needs attention"));
+}
+
+fn send(app: &mut App, role: AgentRole, event: crate::event::AgentEvent) {
+    app.update(Action::Agent(role, event));
+}
+fn submit(app: &mut App, text: String, baseline: Option<String>) {
+    app.input.insert(&text);
+    app.update(Action::PromptSubmitted);
+    app.update(Action::BaselineCaptured(baseline));
 }

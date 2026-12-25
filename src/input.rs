@@ -1,9 +1,17 @@
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edit {
+    Insert(char),
+    Backspace,
+    Navigate(KeyCode),
+    Paste(String),
+}
+
 use crossterm::event::KeyCode;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Cursor offsets always point to a grapheme boundary in the UTF-8 draft.
 #[derive(Default)]
-pub struct Editor {
+pub struct Input {
     pub text: String,
     pub cursor: usize,
     history: Vec<String>,
@@ -11,7 +19,18 @@ pub struct Editor {
     draft: String,
 }
 
-impl Editor {
+impl Input {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn update(&mut self, edit: Edit) {
+        match edit {
+            Edit::Insert(c) => self.edit(KeyCode::Char(c)),
+            Edit::Backspace => self.edit(KeyCode::Backspace),
+            Edit::Navigate(code) => self.edit(code),
+            Edit::Paste(s) => self.insert(&s),
+        }
+    }
     fn previous(&self) -> usize {
         self.text[..self.cursor]
             .grapheme_indices(true)
@@ -72,10 +91,7 @@ impl Editor {
         }
     }
 
-    pub fn submit(&mut self) -> Option<String> {
-        if self.text.trim().is_empty() {
-            return None;
-        }
+    pub fn take(&mut self) -> String {
         let prompt = std::mem::take(&mut self.text);
         if self.history.last() != Some(&prompt) {
             self.history.push(prompt.clone());
@@ -86,18 +102,18 @@ impl Editor {
         self.position = None;
         self.draft.clear();
         self.cursor = 0;
-        Some(prompt)
+        prompt
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod editor_tests {
     use super::*;
     use KeyCode::*;
 
     #[test]
     fn editing_respects_clusters_and_history_preserves_draft() {
-        let mut e = Editor::default();
+        let mut e = Input::default();
         e.insert("a猫e\u{301}🧑‍💻");
         e.edit(Left);
         e.edit(Backspace);
@@ -105,7 +121,7 @@ mod tests {
         e.edit(Home);
         e.edit(Right);
         e.edit(Char('?'));
-        assert_eq!(e.submit().unwrap(), "a?猫");
+        assert_eq!(e.take(), "a?猫");
         e.insert("draft");
         e.edit(Up);
         assert_eq!(e.text, "a?猫");
@@ -113,3 +129,6 @@ mod tests {
         assert_eq!(e.text, "draft");
     }
 }
+#[cfg(test)]
+#[path = "tests/input_tests.rs"]
+mod tests;

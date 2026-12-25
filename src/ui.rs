@@ -1,11 +1,11 @@
 use crate::{
+    app::App,
     consts::MAX_REVIEW_COUNT,
-    event::{
-        AgentRole::{self, *},
-        AgentSession, AgentState, App, WorkflowStatus,
-    },
+    event::AgentRole::{self, *},
+    session::{AgentSession, AgentState},
     usage::TokenUsage,
     view::{Focus, Mode, Scroll, View},
+    workflow::WorkflowStatus,
 };
 use ratatui::{
     Frame,
@@ -22,13 +22,17 @@ const WARN: Color = Color::Yellow;
 
 fn status(app: &App) -> (&'static str, Color) {
     use WorkflowStatus::*;
-    match app.workflow_status {
-        Idle => ("Ready", ACCENT),
+    match app.workflow.status {
         Running | Revising if app.reviewer.state == AgentState::Running => ("Reviewing", ACCENT),
         Running => ("Coding", ACCENT),
         Revising => ("Revising", ACCENT),
         Passed => ("✓ Passed", Color::Green),
-        Cancelled => ("Cancelled", Color::LightMagenta),
+        Idle if app.coder.state == AgentState::Cancelled
+            || app.reviewer.state == AgentState::Cancelled =>
+        {
+            ("Cancelled", Color::LightMagenta)
+        }
+        Idle => ("Ready", ACCENT),
         ChangesStillRequested => ("! Changes still requested", WARN),
         NeedsManualAttention => ("! Needs attention", Color::LightRed),
     }
@@ -98,7 +102,7 @@ pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
         Mode::Expanded => {
             let role = view.role(app);
             let [agent, logs] = Layout::vertical([Length(3), Min(3)]).areas(body);
-            frame.render_widget(agent_panel(name(role), app.session(role), agent), agent);
+            frame.render_widget(agent_panel(name(role), app.agent(role), agent), agent);
             log_panel(frame, app, view, role, logs);
         }
         Mode::Tree => tree(frame, app, view, body),
@@ -125,9 +129,10 @@ fn draw_header(frame: &mut Frame, app: &App, view: &View, area: Rect) {
     );
     frame.render_widget(Line::from(summary).right_aligned(), right);
     let title =
-        app.previous_input
+        app.workflow
+            .request
             .as_deref()
-            .unwrap_or(if app.workflow_status == WorkflowStatus::Idle {
+            .unwrap_or(if app.workflow.status == WorkflowStatus::Idle {
                 "Describe a task below to start"
             } else {
                 "Review working tree"
@@ -147,27 +152,36 @@ fn draw_header(frame: &mut Frame, app: &App, view: &View, area: Rect) {
 
 fn draw_footer(frame: &mut Frame, app: &App, view: &View, area: Rect) {
     let [line, keys] = Layout::vertical([Length(1), Length(1)]).areas(area);
+    frame.render_widget(workflow_footer(app, area.width), line);
+    draw_keys(frame, app, view, keys);
+}
+
+fn workflow_footer(app: &App, width: u16) -> Line<'static> {
     let (label, color) = status(app);
     let mut spans = vec![format!(" {label}").fg(color).bold()];
     let tokens = app.session_tokens;
-    let count = format!("{}/{}", app.revision_count, MAX_REVIEW_COUNT);
-    let revisions = if area.width >= 62 {
-        format!("   Auto revisions {count}")
+    let count = format!("{}/{}", app.workflow.revision_count, MAX_REVIEW_COUNT);
+    let revisions = if width >= 60 {
+        format!(" · {count} automatic revisions used")
     } else {
-        format!("  {count}")
+        format!(" · {count}")
     };
     let total = format!(
         "   {} session tokens",
         compact(tokens.input + tokens.output)
     );
-    if spans[0].width() + revisions.len() <= area.width as usize {
+    if spans[0].width() + revisions.len() <= width as usize {
         spans.push(revisions.into());
     }
-    if spans.iter().map(Span::width).sum::<usize>() + total.len() <= area.width as usize {
+    if tokens != TokenUsage::default()
+        && spans.iter().map(Span::width).sum::<usize>() + total.len() <= width as usize
+    {
         spans.push(total.into());
     }
-    frame.render_widget(Line::from(spans), line);
-
+    Line::from(spans)
+}
+fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
+    let area = keys;
     let mut actions = vec![];
     if app.busy() {
         actions.push("Ctrl+C Cancel");
@@ -178,7 +192,7 @@ fn draw_footer(frame: &mut Frame, app: &App, view: &View, area: Rect) {
         if app.can_revise() {
             actions.push("F3 Revise");
         }
-        if app.notice.is_some() {
+        if app.workflow.notice.is_some() {
             actions.push("F6 Details");
         }
         if view.focus == Focus::Prompt && !app.busy() {
@@ -228,7 +242,7 @@ fn draw_footer(frame: &mut Frame, app: &App, view: &View, area: Rect) {
 }
 
 fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
-    let (lines, row, column) = wrap(&view.editor.text, area.width - 2, view.editor.cursor);
+    let (lines, row, column) = wrap(&app.input.text, area.width - 2, app.input.cursor);
     // Grow the diagram one row at a time so making the terminal taller
     // never consumes existing log rows to cross a layout breakpoint.
     let diagram = if area.width < 56 {
@@ -237,6 +251,7 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         area.height.saturating_sub(12).clamp(2, 7)
     };
     let preview = app
+        .workflow
         .notice
         .as_deref()
         .map(|msg| wrap(msg, area.width - 13, usize::MAX).0)
@@ -363,7 +378,7 @@ fn diagram_panels(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         MUTED
     };
-    let back = if app.workflow_status == WorkflowStatus::Revising
+    let back = if app.workflow.status == WorkflowStatus::Revising
         && app.coder.state == AgentState::Running
     {
         WARN
@@ -404,7 +419,7 @@ fn agent_panel(title: &str, session: &AgentSession, area: Rect) -> Paragraph<'st
 
 fn small_agents(frame: &mut Frame, app: &App, area: Rect, selected: Option<AgentRole>) {
     for (i, role) in [Coder, Reviewer].into_iter().enumerate() {
-        let session = app.session(role);
+        let session = app.agent(role);
         let (label, color) = state(session);
         let branch = if role == Coder { "├" } else { "└" };
         let marker = if selected == Some(role) { "▶" } else { " " };
@@ -455,7 +470,7 @@ fn tree(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
 }
 
 fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, area: Rect) {
-    let session = app.session(role);
+    let session = app.agent(role);
     let focused = view.focus == Focus::Log(role);
     let (label, entries) = if view.raw {
         ("raw", &session.raw)
@@ -548,8 +563,12 @@ fn details(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             format!(
                 "{}\n{}\n\nRequest\n{}\n\nWorkspace · {}\n{}\n\nSession tokens\n{} input ({} cached) · {} output\n{} total",
                 status(app).0,
-                app.notice.as_deref().unwrap_or("No pending findings"),
-                app.previous_input
+                app.workflow
+                    .notice
+                    .as_deref()
+                    .unwrap_or("No pending findings"),
+                app.workflow
+                    .request
                     .as_deref()
                     .unwrap_or("No coding request yet"),
                 view.workspace.project,

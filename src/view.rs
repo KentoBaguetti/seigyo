@@ -1,6 +1,8 @@
 use crate::{
-    editor::Editor,
-    event::{AgentRole, App},
+    app::{Action, App},
+    event::AgentRole,
+    input::Edit,
+    keybindings,
     workspace::Workspace,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -58,7 +60,6 @@ pub struct LogView {
 
 #[derive(Default)]
 pub struct View {
-    pub editor: Editor,
     pub focus: Focus,
     pub mode: Mode,
     pub raw: bool,
@@ -68,25 +69,16 @@ pub struct View {
     pub workspace: Workspace,
 }
 
-#[derive(Debug, PartialEq)]
-pub enum Action {
-    Quit,
-    Cancel,
-    Submit(String),
-    Review,
-    Revise,
-}
-
 impl View {
     pub fn role(&self, app: &App) -> AgentRole {
         match self.focus {
             Focus::Log(role) => role,
-            Focus::Prompt if app.coder.state == crate::event::AgentState::Running => {
+            Focus::Prompt if app.coder.state == crate::session::AgentState::Running => {
                 AgentRole::Coder
             }
             Focus::Prompt
-                if app.reviewer.state != crate::event::AgentState::Idle
-                    && app.coder.state != crate::event::AgentState::Failed =>
+                if app.reviewer.state != crate::session::AgentState::Idle
+                    && app.coder.state != crate::session::AgentState::Failed =>
             {
                 AgentRole::Reviewer
             }
@@ -108,11 +100,7 @@ impl View {
         use Mode::*;
         let code = key.code;
         if key.modifiers.contains(KeyModifiers::CONTROL) && code == Char('c') {
-            return Some(if app.busy() {
-                Action::Cancel
-            } else {
-                Action::Quit
-            });
+            return keybindings::action(key);
         }
         if code == Esc {
             if self.mode != Dashboard {
@@ -135,8 +123,8 @@ impl View {
         }
         let role = self.role(app);
         match code {
-            F(2) if !app.busy() => return Some(Action::Review),
-            F(3) if app.can_revise() => return Some(Action::Revise),
+            F(2) if !app.busy() => return keybindings::action(key),
+            F(3) if app.can_revise() => return keybindings::action(key),
             F(6) => {
                 self.mode = if self.mode == Details {
                     Dashboard
@@ -174,16 +162,24 @@ impl View {
             }
             _ if self.focus != Prompt => self.log(role).scroll.key(code),
             Enter if !app.busy() => {
-                let prompt = self.editor.submit()?;
+                if app.input.text().trim().is_empty() {
+                    return None;
+                }
                 self.coder.scroll.top = None;
                 self.reviewer.scroll.top = None;
-                return Some(Action::Submit(prompt));
+                return keybindings::action(key);
             }
             _ if !key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.editor.edit(code)
+                return match code {
+                    Left | Right | Up | Down | Home | End | Delete => {
+                        Some(Action::Edit(Edit::Navigate(code)))
+                    }
+                    Char(_) | Backspace => keybindings::action(key),
+                    _ => None,
+                };
             }
             _ => {}
         }

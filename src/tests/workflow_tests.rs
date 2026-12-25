@@ -1,10 +1,14 @@
 use super::*;
+use crate::{
+    app::{Action, App, Effect},
+    event::{AgentEvent, AgentRequest, AgentRole},
+};
 use AgentEvent::*;
 use AgentRole::*;
 
-fn finish(app: &mut App, verdict: &str) -> Option<Launch> {
-    app.on_event(Reviewer, ReviewReady(verdict.into()));
-    app.on_event(Reviewer, Completed)
+fn finish(app: &mut App, verdict: &str) -> Option<AgentRequest> {
+    send(app, Reviewer, ReviewReady(verdict.into()));
+    send(app, Reviewer, Completed)
 }
 const CHANGES: &str = r#"{"verdict":"CHANGES_REQUESTED","findings":"Missing test"}"#;
 const PASS: &str = r#"{"verdict":"PASS","findings":""}"#;
@@ -13,22 +17,24 @@ const PASS: &str = r#"{"verdict":"PASS","findings":""}"#;
 fn empty_manual_review_never_reuses_a_verdict() {
     for old in [PASS, CHANGES] {
         let mut app = App::new();
-        app.review();
+        app.update(Action::ManualReview);
         finish(&mut app, old);
-        app.review();
-        assert_eq!(app.workflow_status, WorkflowStatus::Running);
-        assert!(app.on_event(Reviewer, Completed).is_none());
-        assert_eq!(app.workflow_status, WorkflowStatus::NeedsManualAttention);
+        app.update(Action::ManualReview);
+        assert_eq!(app.workflow.status, WorkflowStatus::Running);
+        assert!(send(&mut app, Reviewer, Completed).is_none());
+        assert_eq!(app.workflow.status, WorkflowStatus::NeedsManualAttention);
         assert!(!app.can_revise());
-        assert!(app.notice.unwrap().contains("No valid"));
+        assert!(app.workflow.notice.unwrap().contains("No valid"));
     }
 }
 
 fn coding() -> App {
     let mut app = App::new();
-    app.submit("fix parser".into(), Some("abc".into()));
-    app.on_event(Coder, ThreadStarted("same".into()));
-    assert_eq!(app.on_event(Coder, Completed).unwrap().role, Reviewer);
+    app.input.insert("fix parser");
+    app.update(Action::PromptSubmitted);
+    app.update(Action::BaselineCaptured(Some("abc".into())));
+    send(&mut app, Coder, ThreadStarted("same".into()));
+    assert_eq!(send(&mut app, Coder, Completed).unwrap().role, Reviewer);
     app
 }
 
@@ -38,12 +44,13 @@ fn cancellation_on_either_review_stops_the_workflow() {
         let mut app = coding();
         if second {
             finish(&mut app, CHANGES);
-            app.on_event(Coder, Completed);
+            send(&mut app, Coder, Completed);
         }
-        app.on_event(Reviewer, Cancelled);
-        assert_eq!(app.workflow_status, WorkflowStatus::Cancelled);
+        send(&mut app, Reviewer, Cancelled);
+        assert_eq!(app.workflow.status, WorkflowStatus::Idle);
+        assert_eq!(app.reviewer.state, AgentState::Cancelled);
         assert!(!app.busy() && !app.can_revise());
-        assert!(app.notice.is_none());
+        assert!(app.workflow.notice.is_none());
     }
 }
 
@@ -51,16 +58,24 @@ fn cancellation_on_either_review_stops_the_workflow() {
 fn one_automatic_revision_then_manual_revision_and_pass() {
     let mut app = coding();
     let launch = finish(&mut app, CHANGES).unwrap();
-    assert_eq!(launch.thread.as_deref(), Some("same"));
+    assert_eq!(launch.thread_id.as_deref(), Some("same"));
     assert!(launch.prompt.contains("Missing test"));
-    assert_eq!(app.notice.as_deref(), Some("Missing test"));
-    app.on_event(Coder, Completed);
+    assert_eq!(app.workflow.notice.as_deref(), Some("Missing test"));
+    send(&mut app, Coder, Completed);
     assert!(finish(&mut app, CHANGES).is_none());
-    assert_eq!(app.workflow_status, WorkflowStatus::ChangesStillRequested);
-    assert!(app.revise().is_some());
-    assert_eq!(app.revision_count, 1);
-    app.on_event(Coder, Completed);
+    assert_eq!(app.workflow.status, WorkflowStatus::ChangesStillRequested);
+    assert!(app.update(Action::ManualRevision).is_some());
+    assert_eq!(app.workflow.revision_count, 1);
+    send(&mut app, Coder, Completed);
     finish(&mut app, PASS);
-    assert!(app.notice.is_none() && !app.can_revise());
-    assert_eq!(app.workflow_status, WorkflowStatus::Passed);
+    assert!(app.workflow.notice.is_none() && !app.can_revise());
+    assert_eq!(app.workflow.status, WorkflowStatus::Passed);
+}
+
+fn send(app: &mut App, role: AgentRole, event: AgentEvent) -> Option<AgentRequest> {
+    match app.update(Action::Agent(role, event)) {
+        Some(Effect::StartAgent(req)) => Some(req),
+        None => None,
+        other => panic!("unexpected {other:?}"),
+    }
 }

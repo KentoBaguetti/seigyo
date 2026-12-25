@@ -9,10 +9,6 @@ fn git(args: &[&str]) -> Option<String> {
     })
 }
 
-pub fn baseline() -> Option<String> {
-    git(&["rev-parse", "--verify", "HEAD"])
-}
-
 #[derive(Default)]
 pub struct Workspace {
     pub project: String,

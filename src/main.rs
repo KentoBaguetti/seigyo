@@ -1,22 +1,26 @@
 mod agent;
+mod app;
+mod codex;
 mod consts;
-mod editor;
 mod event;
+mod input;
+mod keybindings;
+mod runtime;
+mod session;
 mod ui;
 mod usage;
 mod view;
 mod workflow;
 mod workspace;
+use view::View;
 
+use crate::app::{Action, App};
+use crate::runtime::Runtime;
 use crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind},
     execute,
 };
-use event::{AgentCommand, AgentEvent, AgentRole, App};
 use std::{io, time::Duration};
-use tokio::sync::mpsc;
-use view::{Action, View};
-use workflow::Launch;
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -27,51 +31,15 @@ async fn main() -> io::Result<()> {
     result
 }
 
-// A launch owns both channels so late events cannot affect the next run.
-struct Active {
-    role: AgentRole,
-    events: mpsc::Receiver<(AgentRole, AgentEvent)>,
-    commands: mpsc::Sender<AgentCommand>,
-}
-
-impl Active {
-    fn start(request: Launch) -> Self {
-        let (tx, events) = mpsc::channel(100);
-        let (commands, rx) = mpsc::channel(1);
-        tokio::spawn(agent::run_agent(
-            tx,
-            rx,
-            request.role,
-            request.prompt,
-            request.thread,
-        ));
-        Self {
-            role: request.role,
-            events,
-            commands,
-        }
-    }
-}
-
 fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
+    let mut runtime = Runtime::default();
     let mut app = App::new();
     let mut view = View::default();
     let mut workspace = workspace::watch();
-    let mut active: Option<Active> = None;
-    loop {
-        while let Some(run) = &mut active {
-            let (role, event) = match run.events.try_recv() {
-                Ok(pair) => pair,
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    (run.role, AgentEvent::Failed("Agent disconnected".into()))
-                }
-            };
-            if let Some(request) = app.on_event(role, event) {
-                active = Some(Active::start(request));
-            } else if !app.busy() {
-                active = None;
-            }
+
+    while !app.should_quit {
+        while let Some(action) = runtime.next_action() {
+            dispatch(&mut app, &mut runtime, action);
         }
         if let Ok(snapshot) = workspace.try_recv() {
             view.workspace = snapshot;
@@ -90,24 +58,23 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                     .replace('\r', "\n")
                     .replace('\t', "    ");
                 paste.retain(|c| c == '\n' || !c.is_control());
-                view.editor.insert(&paste);
-                None
+                Some(Action::Edit(input::Edit::Paste(paste)))
             }
             _ => None,
         };
-        let request = match action {
-            Some(Action::Quit) => return Ok(()),
-            Some(Action::Cancel) => {
-                if let Some(run) = &active {
-                    let _ = run.commands.try_send(AgentCommand::Cancel);
-                }
-                continue;
-            }
-            Some(Action::Submit(prompt)) => app.submit(prompt, workspace::baseline()),
-            Some(Action::Review) => app.review(),
-            Some(Action::Revise) => app.revise().expect("available revision"),
-            None => continue,
+        if let Some(action) = action {
+            dispatch(&mut app, &mut runtime, action);
+        }
+    }
+    Ok(())
+}
+
+fn dispatch(app: &mut App, runtime: &mut Runtime, mut action: Action) {
+    // Finish the baseline lookup before reading another key.
+    while let Some(effect) = app.update(action) {
+        let Some(next) = runtime.execute(effect) else {
+            break;
         };
-        active = Some(Active::start(request));
+        action = next;
     }
 }
