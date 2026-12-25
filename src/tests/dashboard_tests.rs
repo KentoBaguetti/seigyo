@@ -222,3 +222,51 @@ fn a_proposed_pass_does_not_look_successful_if_the_process_fails() {
     let failed = screen(&app, &mut view, 100, 30);
     assert!(failed.contains("Needs attention") && !failed.contains("Review passed"));
 }
+
+#[test]
+fn resize_warning_blocks_hidden_input_and_launches_until_redrawn() {
+    use crossterm::event::Event;
+    use ratatui::layout::Size;
+    let (mut app, mut view) = sample();
+    app.workflow.revision_count = MAX_REVIEW_COUNT;
+    send(
+        &mut app,
+        Reviewer,
+        ReviewReady(r#"{"verdict":"CHANGES_REQUESTED","findings":"Add tests"}"#.into()),
+    );
+    send(&mut app, Reviewer, Completed);
+    assert!(app.can_revise());
+    app.input.insert("saved draft");
+    let full = Size::new(28, 10);
+    let small = Size::new(26, 9);
+    assert!(screen(&app, &mut view, 26, 9).contains("Resize"));
+    for event in [
+        Event::Key(key(Enter)),
+        Event::Key(key(F(2))),
+        Event::Key(key(F(3))),
+        Event::Paste("hidden".into()),
+        Event::Key(key(Char('x'))),
+        Event::Key(key(Backspace)),
+        Event::Resize(28, 10),
+    ] {
+        assert!(view.event(event, &app, small).is_none());
+    }
+    assert!(matches!(
+        view.event(Event::Key(key(Esc)), &app, small),
+        Some(Action::Quit)
+    ));
+    assert!(view.event(Event::Key(key(Enter)), &app, full).is_none());
+    assert!(screen(&app, &mut view, 28, 10).contains("saved draft"));
+    for size in [Size::new(27, 10), Size::new(28, 9)] {
+        assert!(view.event(Event::Key(key(Enter)), &app, size).is_none());
+    }
+    for code in [Enter, F(2), F(3)] {
+        assert!(view.event(Event::Key(key(code)), &app, full).is_some());
+    }
+    app.update(Action::ManualRevision);
+    screen(&app, &mut view, 26, 9);
+    let cancel = Event::Key(KeyEvent::new(Char('c'), KeyModifiers::CONTROL));
+    let action = view.event(cancel, &app, small).unwrap();
+    assert_eq!(app.update(action), Some(crate::app::Effect::CancelAgent));
+    assert_eq!(app.input.text(), "saved draft");
+}

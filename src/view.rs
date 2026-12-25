@@ -5,8 +5,8 @@ use crate::{
     keybindings,
     workspace::Workspace,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::text::Line;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{layout::Size, text::Line};
 
 #[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Focus {
@@ -60,6 +60,7 @@ pub struct LogView {
 
 #[derive(Default)]
 pub struct View {
+    pub resize_warning: bool,
     pub focus: Focus,
     pub mode: Mode,
     pub raw: bool,
@@ -90,6 +91,34 @@ impl View {
         match role {
             AgentRole::Coder => &mut self.coder,
             AgentRole::Reviewer => &mut self.reviewer,
+        }
+    }
+
+    pub fn fits(width: u16, height: u16) -> bool {
+        width >= 28 && height >= 10
+    }
+
+    pub fn event(&mut self, event: Event, app: &App, size: Size) -> Option<Action> {
+        // A resize can occur between drawing the frame and reading the key.
+        // Require both the last frame and the current terminal to fit.
+        if self.resize_warning || !Self::fits(size.width, size.height) {
+            return match event {
+                Event::Key(key) => keybindings::action(key)
+                    .filter(|action| matches!(action, Action::Quit | Action::CancelOrQuit)),
+                _ => None,
+            };
+        }
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key, app),
+            Event::Paste(text) if self.mode == Mode::Dashboard && self.focus == Focus::Prompt => {
+                let mut paste = text
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .replace('\t', "    ");
+                paste.retain(|c| c == '\n' || !c.is_control());
+                Some(Action::Edit(Edit::Paste(paste)))
+            }
+            _ => None,
         }
     }
 

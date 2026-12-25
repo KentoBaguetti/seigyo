@@ -21,7 +21,7 @@ Run `cargo run --locked` from a Git checkout with Codex configured. Enter sends 
 | Ctrl+C | Cancel the active agent or quit when idle. |
 | Esc | Return to the dashboard, return focus to the prompt or quit from the prompt. |
 
-The dashboard shows both logs from 76 columns up. Narrow terminals show the selected log. Use Tab to switch agents. The minimum size is 28×10.
+The dashboard shows both logs from 76 columns up. Narrow terminals show the selected log. Use Tab to switch agents. The minimum size is 28×10. While the resize warning is visible, Seigyo preserves the draft and ignores input except Ctrl+C and Esc.
 
 Git counts refresh about every four seconds. Tracked line totals compare the working tree with HEAD and include pre-existing edits. New untracked files count separately. Session tokens include input and output across requests. Cached input is already part of input. Agent totals reset for each new request. Timers count active time.
 

@@ -17,7 +17,7 @@ use view::View;
 use crate::app::{Action, App};
 use crate::runtime::Runtime;
 use crossterm::{
-    event::{DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind},
+    event::{DisableBracketedPaste, EnableBracketedPaste},
     execute,
 };
 use std::{io, time::Duration};
@@ -48,21 +48,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
         if !crossterm::event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let action = match crossterm::event::read()? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => view.key(key, &app),
-            Event::Paste(text)
-                if view.mode == view::Mode::Dashboard && view.focus == view::Focus::Prompt =>
-            {
-                let mut paste = text
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .replace('\t', "    ");
-                paste.retain(|c| c == '\n' || !c.is_control());
-                Some(Action::Edit(input::Edit::Paste(paste)))
-            }
-            _ => None,
-        };
-        if let Some(action) = action {
+        let event = crossterm::event::read()?;
+        if let Some(action) = view.event(event, &app, terminal.size()?) {
             dispatch(&mut app, &mut runtime, action);
         }
     }

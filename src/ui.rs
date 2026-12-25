@@ -84,10 +84,11 @@ fn clip(text: &str, width: u16) -> String {
 
 pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
     let area = frame.area();
-    if area.width < 28 || area.height < 10 {
+    view.resize_warning = !View::fits(area.width, area.height);
+    if view.resize_warning {
         frame.render_widget(
             Paragraph::new(format!(
-                "{}\nResize to 28×10\nEsc back / quit",
+                "{}\nResize to 28×10\nEsc quit · Ctrl+C cancel",
                 status(app).0
             )),
             area,
