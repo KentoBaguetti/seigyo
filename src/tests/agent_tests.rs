@@ -11,8 +11,7 @@ async fn reviewer(script: &str, cancel: bool) -> Vec<AgentEvent> {
         let mut received = Vec::new();
         // The channel must close after the terminal event. A detached sampler
         // or stderr reader retaining a sender would keep this loop alive.
-        while let Some((role, event)) = events.recv().await {
-            assert!(matches!(role, AgentRole::Reviewer));
+        while let Some(event) = events.recv().await {
             if cancel && matches!(event, AgentEvent::Started) {
                 commands.send(AgentCommand::Cancel).await.unwrap();
             }

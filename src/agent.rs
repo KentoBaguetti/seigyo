@@ -17,7 +17,7 @@ use crate::{
     usage::{CpuSampler, snapshot},
 };
 
-type Events = Sender<(AgentRole, AgentEvent)>;
+type Events = Sender<AgentEvent>;
 
 pub async fn run_agent(tx: Events, rx: Receiver<AgentCommand>, request: AgentRequest) {
     let mut command = Command::new("codex");
@@ -28,7 +28,7 @@ pub async fn run_agent(tx: Events, rx: Receiver<AgentCommand>, request: AgentReq
 async fn run_process(
     mut command: Command,
     tx: Events,
-    mut rx: Receiver<AgentCommand>,
+    rx: Receiver<AgentCommand>,
     role: AgentRole,
 ) {
     command
@@ -42,12 +42,12 @@ async fn run_process(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
-            let _ = tx.send((role, AgentEvent::Failed(err.to_string()))).await;
+            let _ = tx.send(AgentEvent::Failed(err.to_string())).await;
             return;
         }
     };
 
-    let _ = tx.send((role, AgentEvent::Started)).await;
+    let _ = tx.send(AgentEvent::Started).await;
     let pid = child.id().expect("new child has a process ID");
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
@@ -55,17 +55,12 @@ async fn run_process(
     // Keep both readers and the sampler scoped to this task. They stop before
     // the terminal event, even if the runtime cancels the whole task.
     let result = tokio::select! {
-        Some(AgentCommand::Cancel) = rx.recv() => {
-            let _ = child.kill().await;
-            let _ = tx.send((role, AgentEvent::Cancelled)).await;
-            return;
-        }
-        () = sample_loop(&tx, role, pid) => return,
+        () = sample_loop(&tx, pid) => return,
         result = async {
             tokio::try_join!(
-                child.wait(),
-                read_stdout(stdout, &tx, role),
-                read_stderr(stderr, &tx, role),
+                async { child.wait().await.map_err(failed) },
+                read_stdout(stdout, &tx, rx),
+                read_stderr(stderr, &tx),
             )
         } => result,
     };
@@ -73,38 +68,51 @@ async fn run_process(
     let event = match result {
         Ok((status, decoder, ())) if status.success() => {
             if let Some(review) = decoder.review(role) {
-                let _ = tx.send((role, review)).await;
+                let _ = tx.send(review).await;
             }
             AgentEvent::Completed
         }
         Ok((status, ..)) => AgentEvent::Failed(format!("Codex exited with status: {status}")),
-        Err(err) => AgentEvent::Failed(err.to_string()),
+        Err(AgentEvent::Cancelled) => {
+            let _ = child.kill().await;
+            AgentEvent::Cancelled
+        }
+        Err(event) => event,
     };
-    let _ = tx.send((role, event)).await;
+    let _ = tx.send(event).await;
+}
+
+fn failed(error: io::Error) -> AgentEvent {
+    AgentEvent::Failed(error.to_string())
 }
 
 async fn read_stdout(
     stdout: ChildStdout,
     tx: &Events,
-    role: AgentRole,
-) -> io::Result<codex::Decoder> {
+    mut rx: Receiver<AgentCommand>,
+) -> Result<codex::Decoder, AgentEvent> {
     let mut lines = BufReader::new(stdout).lines();
     let mut decoder = codex::Decoder::default();
-    while let Some(line) = lines.next_line().await? {
+    // As before, cancellation is accepted only while Codex stdout is open.
+    loop {
+        let line = tokio::select! {
+            Some(AgentCommand::Cancel) = rx.recv() => return Err(AgentEvent::Cancelled),
+            line = lines.next_line() => line.map_err(failed)?,
+        };
+        let Some(line) = line else { return Ok(decoder) };
         for event in decoder.decode(&line) {
-            if tx.send((role, event)).await.is_err() {
+            if tx.send(event).await.is_err() {
                 return Ok(decoder);
             }
         }
     }
-    Ok(decoder)
 }
 
-async fn read_stderr(stderr: ChildStderr, tx: &Events, role: AgentRole) -> io::Result<()> {
+async fn read_stderr(stderr: ChildStderr, tx: &Events) -> Result<(), AgentEvent> {
     let mut lines = BufReader::new(stderr).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let event = AgentEvent::Activity(format!("stderr: {line}"));
-        if tx.send((role, event)).await.is_err() {
+        if tx.send(event).await.is_err() {
             break;
         }
     }
@@ -112,7 +120,7 @@ async fn read_stderr(stderr: ChildStderr, tx: &Events, role: AgentRole) -> io::R
 }
 
 /// Sample the agent's process tree until the receiver closes or the process ends.
-async fn sample_loop(tx: &Events, role: AgentRole, pid: u32) {
+async fn sample_loop(tx: &Events, pid: u32) {
     let mut sampler = CpuSampler::default();
     let mut ticks = interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -120,10 +128,7 @@ async fn sample_loop(tx: &Events, role: AgentRole, pid: u32) {
         ticks.tick().await;
         if let Some(rows) = snapshot().await
             && let Some(usage) = sampler.sample(&rows, pid, Instant::now())
-            && tx
-                .send((role, AgentEvent::ProcessSampled(usage)))
-                .await
-                .is_err()
+            && tx.send(AgentEvent::ProcessSampled(usage)).await.is_err()
         {
             return;
         }

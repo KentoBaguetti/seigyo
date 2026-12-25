@@ -1,8 +1,8 @@
-use crate::app::{Action, Effect};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
     agent,
+    app::{Action, Effect},
     event::{AgentCommand, AgentEvent, AgentRequest, AgentRole},
 };
 
@@ -12,8 +12,9 @@ pub struct Runtime {
 }
 
 struct ActiveAgent {
+    role: AgentRole,
     commands: mpsc::Sender<AgentCommand>,
-    events: mpsc::Receiver<(AgentRole, AgentEvent)>,
+    events: mpsc::Receiver<AgentEvent>,
     task: JoinHandle<()>,
 }
 
@@ -37,8 +38,10 @@ impl Runtime {
         debug_assert!(self.active.is_none());
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
+        let role = request.role;
         let task = tokio::spawn(agent::run_agent(tx, rx, request));
         self.active = Some(ActiveAgent {
+            role,
             commands,
             events,
             task,
@@ -53,7 +56,15 @@ impl Runtime {
     }
 
     pub fn next_action(&mut self) -> Option<Action> {
-        let (role, event) = self.active.as_mut()?.events.try_recv().ok()?;
+        let active = self.active.as_mut()?;
+        let role = active.role;
+        let event = match active.events.try_recv() {
+            Ok(event) => event,
+            Err(mpsc::error::TryRecvError::Empty) => return None,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                AgentEvent::Failed("Agent task stopped without a final event".into())
+            }
+        };
         if matches!(
             event,
             AgentEvent::Completed | AgentEvent::Cancelled | AgentEvent::Failed(_)
@@ -74,3 +85,7 @@ fn git_head() -> Option<String> {
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
+
+#[cfg(test)]
+#[path = "tests/runtime_tests.rs"]
+mod tests;
