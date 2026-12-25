@@ -137,6 +137,7 @@ impl App {
                 let prompt = self.workflow.reviewer_completed(&self.coder);
                 self.reviewer.activity =
                     if self.workflow.status == crate::workflow::WorkflowStatus::Passed {
+                        self.reviewer.log("✓ Review passed");
                         "Review passed"
                     } else if self.workflow.has_findings() || prompt.is_some() {
                         "Changes requested"

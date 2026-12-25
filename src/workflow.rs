@@ -60,7 +60,11 @@ impl Workflow {
         self.latest_review = None;
         self.notice = None;
         self.status = WorkflowStatus::Running;
-        "Review the latest git diff".into()
+        // A fresh reviewer thread does not know the automatic review format.
+        let format = REVIEW_INSTRUCTIONS
+            .split_once("## Response format")
+            .map_or(REVIEW_INSTRUCTIONS, |(_, format)| format);
+        format!("Review the latest git diff. Do not edit files.\n{format}")
     }
 
     pub fn manual_revision(&mut self, coder: &AgentSession) -> Option<String> {

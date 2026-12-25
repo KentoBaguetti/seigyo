@@ -115,7 +115,9 @@ fn describe_event(json: &Value) -> Option<String> {
             "agent_message" if completed => {
                 let text = item["text"].as_str()?;
                 match serde_json::from_str::<crate::workflow::Review>(text) {
-                    Ok(review) if review.verdict == "PASS" => "✓ Review passed".into(),
+                    Ok(review) if review.verdict == "PASS" => {
+                        "Review submitted · awaiting exit".into()
+                    }
                     Ok(review) if review.verdict == "CHANGES_REQUESTED" => {
                         format!("! {}", review.findings)
                     }

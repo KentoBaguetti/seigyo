@@ -208,3 +208,17 @@ fn submit(app: &mut App, text: String, baseline: Option<String>) {
     app.update(Action::PromptSubmitted);
     app.update(Action::BaselineCaptured(baseline));
 }
+
+#[test]
+fn a_proposed_pass_does_not_look_successful_if_the_process_fails() {
+    let (mut app, mut view) = sample();
+    let mut decoder = crate::codex::Decoder::default();
+    let line = serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":r#"{"verdict":"PASS","findings":""}"#}});
+    for event in decoder.decode(&line.to_string()) {
+        send(&mut app, Reviewer, event);
+    }
+    assert!(!screen(&app, &mut view, 100, 30).contains("Review passed"));
+    send(&mut app, Reviewer, Failed("Process exited 1".into()));
+    let failed = screen(&app, &mut view, 100, 30);
+    assert!(failed.contains("Needs attention") && !failed.contains("Review passed"));
+}

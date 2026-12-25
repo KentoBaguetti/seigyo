@@ -36,6 +36,14 @@ fn launch(role: AgentRole, prompt: &str, thread: Option<&str>) -> Option<Effect>
     }))
 }
 
+fn manual_review_prompt() -> String {
+    let (_, format) = crate::consts::REVIEW_INSTRUCTIONS
+        .split_once("## Response format")
+        .unwrap();
+    assert!(format.contains("CHANGES_REQUESTED") && format.contains("PASS"));
+    format!("Review the latest git diff. Do not edit files.\n{format}")
+}
+
 fn assert_busy(app: &mut App) {
     for action in [
         Action::PromptSubmitted,
@@ -85,7 +93,7 @@ fn quit_keys_exit_while_idle_and_escape_always_exits() {
     let mut app = App::new();
     assert_eq!(
         app.update(Action::ManualReview),
-        launch(AgentRole::Reviewer, "Review the latest git diff", None)
+        launch(AgentRole::Reviewer, &manual_review_prompt(), None)
     );
     assert_eq!(app.update(Action::CancelOrQuit), Some(Effect::CancelAgent));
     assert!(!app.should_quit);
@@ -242,7 +250,7 @@ fn manual_revision_needs_a_review_and_a_thread_and_does_not_spend_the_budget() {
     app.coder.thread_id = None;
     assert_eq!(
         app.update(Action::ManualReview),
-        launch(Reviewer, "Review the latest git diff", None)
+        launch(Reviewer, &manual_review_prompt(), None)
     );
     report(&mut app, CHANGES);
     assert_eq!(finish(&mut app, Reviewer), None);
