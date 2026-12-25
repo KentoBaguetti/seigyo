@@ -102,13 +102,17 @@ pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
     let area = frame.area();
     view.resize_warning = !View::fits(area.width, area.height);
     if view.resize_warning {
-        frame.render_widget(
-            Paragraph::new(format!(
-                "{}\nResize to 28×10\nEsc quit · Ctrl+C cancel",
-                status(app).0
-            )),
-            area,
-        );
+        let keys = if app.busy() {
+            "Ctrl+C cancel · Esc quit"
+        } else {
+            "Ctrl+C quit · Esc quit"
+        };
+        let mut lines = vec![Line::from("Resize to 28×10"), Line::from(keys)];
+        if let Some(diff) = diff_label(app) {
+            lines.push(Line::from(diff));
+        }
+        lines.push(Line::from(status(app).0));
+        frame.render_widget(Paragraph::new(lines), area);
         return;
     }
     let [header, body, footer] = Layout::vertical([Length(2), Min(1), Length(2)]).areas(area);

@@ -376,3 +376,56 @@ fn manual_diff_pass_keeps_failed_request_in_footer_and_details() {
         assert!(body.contains(label), "{label}");
     }
 }
+
+#[test]
+fn resize_warning_tracks_diff_review_and_ctrl_c_with_a_saved_draft() {
+    use crate::app::Effect;
+    use crossterm::event::Event;
+    use ratatui::layout::Size;
+
+    let mut app = App::new();
+    let mut view = View::default();
+    let ctrl_c = Event::Key(KeyEvent::new(Char('c'), KeyModifiers::CONTROL));
+    let small = Size::new(26, 9);
+    submit(&mut app, "Implement export".into(), Some("abc".into()));
+    send(&mut app, Coder, Failed("Build failed".into()));
+    app.input.insert("next draft");
+
+    for cancel in [true, false] {
+        app.update(Action::ManualReview);
+        let busy = screen(&app, &mut view, 26, 9);
+        assert!(
+            busy.contains("Reviewing diff") && busy.contains("Ctrl+C cancel"),
+            "{busy}"
+        );
+        if cancel {
+            let action = view.event(ctrl_c.clone(), &app, small).unwrap();
+            assert_eq!(app.update(action), Some(Effect::CancelAgent));
+            send(&mut app, Reviewer, Cancelled);
+        } else {
+            send(
+                &mut app,
+                Reviewer,
+                ReviewReady(r#"{"verdict":"PASS","findings":""}"#.into()),
+            );
+            send(&mut app, Reviewer, Completed);
+        }
+        let idle = screen(&app, &mut view, 26, 9);
+        let result = if cancel {
+            "Diff cancelled"
+        } else {
+            "Diff passed"
+        };
+        assert!(
+            idle.contains(result) && idle.contains("Task failed"),
+            "{idle}"
+        );
+        assert!(idle.contains("Ctrl+C quit") && !idle.contains("Ctrl+C cancel"));
+        assert!(!app.should_quit);
+        assert!(screen(&app, &mut view, 60, 19).contains("next draft"));
+    }
+    screen(&app, &mut view, 26, 9);
+    let action = view.event(ctrl_c, &app, small).unwrap();
+    app.update(action);
+    assert!(app.should_quit);
+}
