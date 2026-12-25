@@ -8,7 +8,8 @@ use ratatui::{
 
 use crate::{
     consts::MAX_REVIEW_COUNT,
-    event::{AgentSession, AgentState, App, WorkflowStatus},
+    app::{App, WorkflowStatus},
+    session::{AgentSession, AgentState},
     usage::TokenUsage,
 };
 

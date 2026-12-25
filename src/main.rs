@@ -4,20 +4,19 @@ mod consts;
 mod event;
 mod input;
 mod keybindings;
+mod session;
 mod ui;
 mod usage;
 
 use std::{io, time::Duration};
 
-use crate::app::Action;
+use crate::app::{Action, App, ReviewJson, WorkflowStatus};
 use crossterm::event::Event;
 use tokio::sync::mpsc;
 
 use crate::consts::{CODER_REVIEW_INSTRUCTIONS, MAX_REVIEW_COUNT, REVIEW_INSTRUCTIONS};
-use crate::event::{
-    AgentCommand, AgentEvent, AgentRole, AgentState, App, ReviewJson, WorkflowStatus,
-};
-use crate::usage::TokenUsage;
+use crate::event::{AgentCommand, AgentEvent, AgentRole};
+use crate::session::AgentState;
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -56,7 +55,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
 
                     app.coder.handle_event(agent_event);
 
-                    if coder_completed && !matches!(app.reviewer.state, AgentState::Running) {
+                    if coder_completed && !app.reviewer.is_running() {
                         let thread_id = app.reviewer.thread_id.clone();
                         let agent_tx = tx.clone();
 
@@ -184,9 +183,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
             match action {
                 Action::Quit => break Ok(()),
                 Action::CancelOrQuit => {
-                    if !matches!(app.coder.state, AgentState::Running)
-                        && !matches!(app.reviewer.state, AgentState::Running)
-                    {
+                    if !app.coder.is_running() && !app.reviewer.is_running() {
                         break Ok(());
                     }
 
@@ -199,9 +196,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
 
                 Action::Edit(edit) => app.input.update(edit),
                 Action::PromptSubmitted => {
-                    if matches!(app.coder.state, AgentState::Running)
-                        || matches!(app.reviewer.state, AgentState::Running)
-                    {
+                    if app.coder.is_running() || app.reviewer.is_running() {
                         continue;
                     }
 
@@ -216,8 +211,8 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
                     app.previous_input = Some(prompt.clone());
                     app.coder.state = AgentState::Running;
                     app.revision_count = 0;
-                    app.coder.tokens = TokenUsage::default();
-                    app.reviewer.tokens = TokenUsage::default();
+                    app.coder.reset_tokens();
+                    app.reviewer.reset_tokens();
                     app.latest_review = None;
                     app.baseline_git_commit = record_git_command_output(vec![
                         "rev-parse".to_string(),
@@ -237,9 +232,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
 
                 // Temporary branch. Manually let the user start a review
                 Action::ManualReview => {
-                    if matches!(app.reviewer.state, AgentState::Running)
-                        || matches!(app.coder.state, AgentState::Running)
-                    {
+                    if app.reviewer.is_running() || app.coder.is_running() {
                         continue;
                     }
 
@@ -266,9 +259,7 @@ async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
 
                 // temporary branch to send the reviewed message to the coder
                 Action::ManualRevision => {
-                    if matches!(app.coder.state, AgentState::Running)
-                        || matches!(app.reviewer.state, AgentState::Running)
-                    {
+                    if app.coder.is_running() || app.reviewer.is_running() {
                         continue;
                     }
 
