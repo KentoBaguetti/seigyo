@@ -1,5 +1,6 @@
 mod agent;
 mod app;
+mod codex;
 mod consts;
 mod event;
 mod input;

@@ -37,13 +37,7 @@ impl Runtime {
         debug_assert!(self.active.is_none());
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
-        let task = tokio::spawn(agent::run_agent(
-            tx,
-            rx,
-            request.role,
-            request.prompt,
-            request.thread_id,
-        ));
+        let task = tokio::spawn(agent::run_agent(tx, rx, request));
         self.active = Some(ActiveAgent {
             commands,
             events,
