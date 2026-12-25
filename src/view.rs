@@ -57,14 +57,19 @@ pub struct LogView {
     pub raw: bool,
     pub first: usize,
     pub starts: Vec<usize>,
+    anchor: Option<(usize, usize)>,
     pub rows: Vec<Line<'static>>,
 }
 
 impl LogView {
-    // Record the absolute entry number and the visible row within that entry
-    // before a rollover or a change in wrapping invalidates the cached rows.
-    pub fn anchor(&self) -> Option<(usize, usize)> {
-        let top = self.scroll.top?.min(self.scroll.max);
+    // Only scrolling changes the intended entry and wrapped row. A larger
+    // panel can display earlier entries or fit the whole entry on one row.
+    fn key(&mut self, key: KeyCode) {
+        self.scroll.key(key);
+        self.anchor = self.scroll.top.and_then(|top| self.position(top));
+    }
+
+    fn position(&self, top: usize) -> Option<(usize, usize)> {
         let index = self
             .starts
             .partition_point(|&start| start <= top)
@@ -72,7 +77,10 @@ impl LogView {
         Some((self.first + index, top - self.starts[index]))
     }
 
-    pub fn restore(&mut self, (entry, offset): (usize, usize)) {
+    pub fn restore(&mut self) {
+        let Some((entry, offset)) = self.anchor else {
+            return;
+        };
         self.scroll.top = Some(match entry.checked_sub(self.first) {
             Some(i) if i < self.starts.len() => {
                 let end = self.starts.get(i + 1).copied().unwrap_or(self.rows.len());
@@ -189,8 +197,8 @@ impl View {
             _ if self.mode == Details => self.details.key(code),
             F(4) => {
                 self.raw = !self.raw;
-                self.coder.scroll.top = None;
-                self.reviewer.scroll.top = None;
+                self.coder.key(End);
+                self.reviewer.key(End);
             }
             F(5) => {
                 self.mode = if self.mode == Tree { Dashboard } else { Tree };
@@ -213,13 +221,16 @@ impl View {
                     Expanded
                 };
             }
-            _ if self.focus != Prompt => self.log(role).scroll.key(code),
+            Up | Down | PageUp | PageDown | Home | End if self.focus != Prompt => {
+                self.log(role).key(code)
+            }
+            _ if self.focus != Prompt => {}
             Enter if !app.busy() => {
                 if app.input.text().trim().is_empty() {
                     return None;
                 }
-                self.coder.scroll.top = None;
-                self.reviewer.scroll.top = None;
+                self.coder.key(End);
+                self.reviewer.key(End);
                 return keybindings::action(key);
             }
             _ if !key

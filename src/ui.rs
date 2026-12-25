@@ -534,7 +534,6 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
         || log.first != first
         || log.starts.len() != entries.len()
     {
-        let anchor = log.anchor();
         log.width = inner.width;
         log.raw = raw;
         log.first = first;
@@ -553,9 +552,7 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
             log.rows
                 .extend(lines.into_iter().map(|line| Line::from(line).fg(color)));
         }
-        if let Some(anchor) = anchor {
-            log.restore(anchor);
-        }
+        log.restore();
     }
     draw_rows(frame, &log.rows, inner, &mut log.scroll);
 }

@@ -429,3 +429,46 @@ fn resize_warning_tracks_diff_review_and_ctrl_c_with_a_saved_draft() {
     app.update(action);
     assert!(app.should_quit);
 }
+
+#[test]
+fn expanding_a_paused_log_preserves_the_entry_and_wrapped_row() {
+    for raw in [false, true] {
+        for wrapped in [false, true] {
+            let mut app = App::new();
+            let mut view = View {
+                raw,
+                ..View::default()
+            };
+            for i in 0..110 {
+                let mut text = format!("entry-{i:03}");
+                if wrapped {
+                    text.push_str(&format!("{}continued-{i:03}", " ".repeat(29)));
+                }
+                send(
+                    &mut app,
+                    Coder,
+                    if raw { Raw(text) } else { Activity(text) },
+                );
+            }
+            screen(&app, &mut view, 80, 24);
+            view.key(key(Tab), &app);
+            view.key(key(Up), &app);
+            let before = screen(&app, &mut view, 80, 24);
+            let first = if wrapped {
+                "continued-105"
+            } else {
+                "entry-101"
+            };
+            assert!(
+                before.contains("paused") && before.contains(first),
+                "{before}"
+            );
+            view.key(key(Enter), &app);
+            let expanded = screen(&app, &mut view, 80, 24);
+            assert!(expanded.contains("paused") && expanded.contains("entry-109"));
+            view.key(key(Enter), &app);
+            let after = screen(&app, &mut view, 80, 24);
+            assert_eq!(after, before, "raw={raw} wrapped={wrapped}");
+        }
+    }
+}
