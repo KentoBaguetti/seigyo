@@ -70,3 +70,37 @@ async fn cancellation_stops_process_and_sampler() {
         [AgentEvent::Started, AgentEvent::Cancelled]
     ));
 }
+
+#[tokio::test]
+async fn cancellation_remains_available_after_stdout_closes() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "exec 1>&-; echo closed >&2; exec sleep 30"]);
+    let (tx, mut events) = mpsc::channel(10);
+    let (commands, rx) = mpsc::channel(1);
+    let task = tokio::spawn(run_process(command, tx, rx, AgentRole::Reviewer));
+    timeout(Duration::from_secs(3), async {
+        while let Some(event) = events.recv().await {
+            if matches!(event,AgentEvent::Activity(ref msg) if msg=="stderr: closed") {
+                // Let the reader observe EOF before requesting cancellation.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                commands
+                    .send(AgentCommand::Cancel)
+                    .await
+                    .expect("cancel channel closed at EOF");
+                break;
+            }
+        }
+        let mut cancelled = false;
+        while let Some(event) = events.recv().await {
+            assert!(!matches!(
+                event,
+                AgentEvent::Completed | AgentEvent::ReviewReady(_) | AgentEvent::Failed(_)
+            ));
+            cancelled |= matches!(event, AgentEvent::Cancelled);
+        }
+        assert!(cancelled);
+        task.await.unwrap();
+    })
+    .await
+    .expect("agent kept running after cancellation");
+}
