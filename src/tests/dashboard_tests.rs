@@ -337,3 +337,42 @@ fn paused_logs_hold_the_wrapped_row_until_its_entry_expires() {
         assert!(live.contains("continued-150") && !live.contains("paused"));
     }
 }
+
+#[test]
+fn manual_diff_pass_keeps_failed_request_in_footer_and_details() {
+    let mut app = App::new();
+    let mut view = View::default();
+    submit(&mut app, "Implement export".into(), Some("abc".into()));
+    send(&mut app, Coder, Failed("Build error".into()));
+    app.update(Action::ManualReview);
+    send(
+        &mut app,
+        Reviewer,
+        ReviewReady(r#"{"verdict":"PASS","findings":""}"#.into()),
+    );
+    send(&mut app, Reviewer, Completed);
+    assert_eq!(app.workflow.status, WorkflowStatus::NeedsManualAttention);
+    let dashboard = screen(&app, &mut view, 60, 19);
+    let footer = dashboard.lines().nth_back(1).unwrap();
+    assert!(
+        footer.contains("Task failed") && footer.contains("Diff passed"),
+        "{footer}"
+    );
+    view.key(key(F(6)), &app);
+    let details = screen(&app, &mut view, 60, 19);
+    let body = details
+        .split_once("Task details")
+        .unwrap()
+        .1
+        .split_once('└')
+        .unwrap()
+        .0;
+    for label in [
+        "Task failed",
+        "Implement export",
+        "Build error",
+        "Diff passed",
+    ] {
+        assert!(body.contains(label), "{label}");
+    }
+}

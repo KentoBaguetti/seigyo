@@ -3,7 +3,7 @@ use crate::{
     input::{Edit, Input},
     session::{AgentSession, AgentState, Timer},
     usage::TokenUsage,
-    workflow::Workflow,
+    workflow::{DiffReview, Workflow, WorkflowStatus},
 };
 
 #[derive(Debug)]
@@ -94,7 +94,10 @@ impl App {
                 self.reviewer.reset_request();
                 return Some(Effect::CaptureBaseline);
             }
-            Action::ManualReview => (AgentRole::Reviewer, self.workflow.manual_review()),
+            Action::ManualReview => (
+                AgentRole::Reviewer,
+                self.workflow.manual_review(&self.coder),
+            ),
             Action::ManualRevision => (
                 AgentRole::Coder,
                 self.workflow.manual_revision(&self.coder)?,
@@ -135,16 +138,21 @@ impl App {
             },
             AgentRole::Reviewer => {
                 let prompt = self.workflow.reviewer_completed(&self.coder);
-                self.reviewer.activity =
-                    if self.workflow.status == crate::workflow::WorkflowStatus::Passed {
-                        self.reviewer.log("✓ Review passed");
-                        "Review passed"
-                    } else if self.workflow.has_findings() || prompt.is_some() {
-                        "Changes requested"
-                    } else {
-                        "No valid verdict"
-                    }
-                    .into();
+                self.reviewer.activity = if matches!(self.workflow.diff, Some(DiffReview::Passed))
+                    || (self.workflow.request.is_none()
+                        && self.workflow.status == WorkflowStatus::Passed)
+                {
+                    self.reviewer.log("✓ Diff passed");
+                    "Diff passed"
+                } else if self.workflow.status == WorkflowStatus::Passed {
+                    self.reviewer.log("✓ Review passed");
+                    "Review passed"
+                } else if self.workflow.has_findings() || prompt.is_some() {
+                    "Changes requested"
+                } else {
+                    "No valid verdict"
+                }
+                .into();
                 let prompt = prompt?;
                 self.reviewer.log("↩ Returned to coder");
                 Some((AgentRole::Coder, prompt))

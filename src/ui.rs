@@ -5,7 +5,7 @@ use crate::{
     session::{AgentSession, AgentState},
     usage::TokenUsage,
     view::{Focus, Mode, Scroll, View},
-    workflow::WorkflowStatus,
+    workflow::{DiffReview, WorkflowStatus},
 };
 use ratatui::{
     Frame,
@@ -26,7 +26,13 @@ fn status(app: &App) -> (&'static str, Color) {
         Running | Revising if app.reviewer.state == AgentState::Running => ("Reviewing", ACCENT),
         Running => ("Coding", ACCENT),
         Revising => ("Revising", ACCENT),
+        Passed if app.workflow.request.is_none() => ("✓ Diff passed", Color::Green),
         Passed => ("✓ Passed", Color::Green),
+        NeedsManualAttention
+            if app.coder.state == AgentState::Failed && app.workflow.diff.is_some() =>
+        {
+            ("Task failed", Color::LightRed)
+        }
         Idle if app.coder.state == AgentState::Cancelled
             || app.reviewer.state == AgentState::Cancelled =>
         {
@@ -36,6 +42,16 @@ fn status(app: &App) -> (&'static str, Color) {
         ChangesStillRequested => ("! Changes still requested", WARN),
         NeedsManualAttention => ("! Needs attention", Color::LightRed),
     }
+}
+
+fn diff_label(app: &App) -> Option<&'static str> {
+    Some(match app.workflow.diff.as_ref()? {
+        DiffReview::Running => "Reviewing diff",
+        DiffReview::Passed => "Diff passed",
+        DiffReview::Changes(_) => "Diff changes requested",
+        DiffReview::Invalid(_) => "Diff needs attention",
+        DiffReview::Cancelled => "Diff cancelled",
+    })
 }
 
 fn state(session: &AgentSession) -> (String, Color) {
@@ -160,6 +176,9 @@ fn draw_footer(frame: &mut Frame, app: &App, view: &View, area: Rect) {
 fn workflow_footer(app: &App, width: u16) -> Line<'static> {
     let (label, color) = status(app);
     let mut spans = vec![format!(" {label}").fg(color).bold()];
+    if let Some(result) = diff_label(app) {
+        spans.push(format!(" · {result}").into());
+    }
     let tokens = app.session_tokens;
     let count = format!("{}/{}", app.workflow.revision_count, MAX_REVIEW_COUNT);
     let revisions = if width >= 60 {
@@ -171,7 +190,9 @@ fn workflow_footer(app: &App, width: u16) -> Line<'static> {
         "   {} session tokens",
         compact(tokens.input + tokens.output)
     );
-    if spans[0].width() + revisions.len() <= width as usize {
+    if spans.iter().map(Span::width).sum::<usize>() + Span::raw(&revisions).width()
+        <= width as usize
+    {
         spans.push(revisions.into());
     }
     if tokens != TokenUsage::default()
@@ -193,7 +214,7 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         if app.can_revise() {
             actions.push("F3 Revise");
         }
-        if app.workflow.notice.is_some() {
+        if app.workflow.visible_notice().is_some() {
             actions.push("F6 Details");
         }
         if view.focus == Focus::Prompt && !app.busy() {
@@ -212,7 +233,11 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
             });
         }
         if !app.busy() {
-            actions.push("F2 Review");
+            actions.push(if app.workflow.can_review_task(&app.coder) {
+                "F2 Review task"
+            } else {
+                "F2 Review diff"
+            });
         }
         actions.push("Tab Focus");
         actions.push("F1 Help");
@@ -253,8 +278,7 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     };
     let preview = app
         .workflow
-        .notice
-        .as_deref()
+        .visible_notice()
         .map(|msg| wrap(msg, area.width - 13, usize::MAX).0)
         .unwrap_or_default();
     let notice = preview.len().min(if area.height < 12 { 1 } else { 2 }) as u16;
@@ -549,7 +573,8 @@ const HELP: &str = "Prompt
 
 Workflow
   Ctrl+C      Cancel active agent, quit when idle
-  F2          Review latest diff when idle
+  F2          Recheck completed task with Git baseline
+              Otherwise review only the current diff
   F3          Send pending findings back to coder
   F6          Task, findings and workspace totals
 
@@ -569,15 +594,22 @@ fn details(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         (" Keyboard shortcuts ", HELP.to_owned())
     } else {
         let tokens = app.session_tokens;
+        let mut outcome = status(app).0.to_owned();
+        if let Some(reason) = &app.workflow.notice {
+            outcome.push_str(&format!("\n{reason}"));
+        }
+        if let Some(diff) = diff_label(app) {
+            outcome.push_str(&format!("\n\n{diff}"));
+        }
+        if let Some(DiffReview::Invalid(reason) | DiffReview::Changes(reason)) = &app.workflow.diff
+        {
+            outcome.push_str(&format!("\n{reason}"));
+        }
         (
             " Task details ",
             format!(
-                "{}\n{}\n\nRequest\n{}\n\nWorkspace · {}\n{}\n\nSession tokens\n{} input ({} cached) · {} output\n{} total",
-                status(app).0,
-                app.workflow
-                    .notice
-                    .as_deref()
-                    .unwrap_or("No pending findings"),
+                "{}\n\nRequest\n{}\n\nWorkspace · {}\n{}\n\nSession tokens\n{} input ({} cached) · {} output\n{} total",
+                outcome,
                 app.workflow
                     .request
                     .as_deref()

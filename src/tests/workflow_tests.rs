@@ -79,3 +79,38 @@ fn send(app: &mut App, role: AgentRole, event: AgentEvent) -> Option<AgentReques
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[test]
+fn f2_retries_unusable_task_reviews_with_the_original_scope() {
+    let mut app = coding();
+    for response in ["not JSON", r#"{"verdict":"UNKNOWN","findings":""}"#] {
+        assert!(finish(&mut app, response).is_none());
+        let Some(Effect::StartAgent(retry)) = app.update(Action::ManualReview) else {
+            panic!("expected a reviewer")
+        };
+        assert_eq!(retry.role, Reviewer);
+        assert!(retry.prompt.contains("Original coding request: fix parser"));
+        assert!(retry.prompt.contains("Baseline git commit hash: abc"));
+    }
+    finish(&mut app, PASS);
+    assert_eq!(app.workflow.status, WorkflowStatus::Passed);
+}
+
+#[test]
+fn diff_review_cannot_approve_or_automatically_resume_an_unreviewable_task() {
+    for event in [Failed("Build failed".into()), Cancelled, Completed] {
+        let mut app = App::new();
+        app.input.insert("Implement export");
+        app.update(Action::PromptSubmitted);
+        app.update(Action::BaselineCaptured(None));
+        send(&mut app, Coder, ThreadStarted("coder".into()));
+        send(&mut app, Coder, event);
+        for result in [PASS, CHANGES] {
+            app.update(Action::ManualReview);
+            assert!(finish(&mut app, result).is_none());
+            assert_ne!(app.workflow.status, WorkflowStatus::Passed);
+            assert_eq!(app.workflow.revision_count, 0);
+            assert_eq!(app.can_revise(), result == CHANGES);
+        }
+    }
+}

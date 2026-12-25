@@ -13,7 +13,7 @@ Run `cargo run --locked` from a Git checkout with Codex configured. Enter sends 
 | ↑ / ↓ | Recall prompts, scroll a focused log or select an agent in the tree. |
 | Tab / Shift+Tab | Move focus between the prompt and logs. |
 | PgUp / PgDn, Home / End | Page through a log or jump to the start or live tail. |
-| F2 | Review the current diff when idle. Actionable findings can trigger the remaining automatic revision. |
+| F2 | Recheck a completed coding task against its original request and Git baseline. Otherwise, review only the current diff. A diff check cannot approve the task or start an automatic revision. |
 | F3 | Send pending findings to a resumable coder for a manual revision. |
 | F4 | Toggle readable activity and raw Codex stdout. Raw events can include sensitive workspace data. |
 | F5 | Switch between the handoff diagram and the two-agent task tree. |
