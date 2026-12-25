@@ -1,40 +1,47 @@
-use std::{process::Stdio, time::{Duration, Instant}};
-
-use serde_json::{Value};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader}, process::Command, sync::{mpsc::Sender, mpsc::Receiver},
-    task::JoinHandle, time::{interval, MissedTickBehavior},
+use std::{
+    process::Stdio,
+    time::{Duration, Instant},
 };
 
-use crate::{event::AgentEvent, event::AgentRole, event::AgentCommand, usage::{new_tokens, parse_turn_usage, snapshot, CpuSampler, TokenUsage}};
+use serde_json::Value;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::{mpsc::Receiver, mpsc::Sender},
+    task::JoinHandle,
+    time::{MissedTickBehavior, interval},
+};
+
+use crate::{
+    event::AgentCommand,
+    event::AgentEvent,
+    event::AgentRole,
+    usage::{CpuSampler, TokenUsage, new_tokens, parse_turn_usage, snapshot},
+};
 
 pub async fn run_agent(
-        tx: Sender<(AgentRole, AgentEvent)>,
-        mut rx: Receiver<AgentCommand>,
-        role: AgentRole,
-        prompt: String,
-        thread_id: Option<String>
-    ) {
-
+    tx: Sender<(AgentRole, AgentEvent)>,
+    mut rx: Receiver<AgentCommand>,
+    role: AgentRole,
+    prompt: String,
+    thread_id: Option<String>,
+) {
     let mut args = vec![
         "exec".to_string(),
         "--json".to_string(),
         "--model".to_string(),
         "gpt-6.1-terra".to_string(), // use cheap agents for testing
-        "--sandbox".to_string()
+        "--sandbox".to_string(),
     ];
 
-    let mut agent_role_args: Vec<String> = vec![];
-    match role {
-        AgentRole::Coder => {
-            agent_role_args = vec!["workspace-write".to_string(), "--skip-git-repo-check".to_string()];
+    args.push(
+        match role {
+            AgentRole::Coder => "workspace-write",
+            AgentRole::Reviewer => "read-only",
         }
-
-        AgentRole::Reviewer => {
-            agent_role_args = vec!["read-only".to_string(), "--skip-git-repo-check".to_string()];
-        }
-    }
-    args.append(&mut agent_role_args);
+        .into(),
+    );
+    args.push("--skip-git-repo-check".into());
 
     match thread_id {
         Some(id) => {
@@ -60,14 +67,14 @@ pub async fn run_agent(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
-            let _ = tx
-                .send((role, AgentEvent::Failed(err.to_string())))
-                .await;
+            let _ = tx.send((role, AgentEvent::Failed(err.to_string()))).await;
             return;
         }
     };
 
-    let sampler = child.id().map(|pid| tokio::spawn(sample_loop(tx.clone(), role, pid)));
+    let sampler = child
+        .id()
+        .map(|pid| tokio::spawn(sample_loop(tx.clone(), role, pid)));
     let _ = tx.send((role, AgentEvent::Started)).await;
 
     let stdout = child.stdout.take().unwrap();
@@ -109,6 +116,13 @@ pub async fn run_agent(
 
         match next_line {
             Ok(Some(line)) => {
+                if tx
+                    .send((role, AgentEvent::Raw(line.clone())))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 let Ok(json) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -121,7 +135,9 @@ pub async fn run_agent(
                     }
                 }
 
-                if json["type"] == "turn.completed" && let Some(reported) = parse_turn_usage(&json) {
+                if json["type"] == "turn.completed"
+                    && let Some(reported) = parse_turn_usage(&json)
+                {
                     let used = new_tokens(&mut run_reported, reported);
                     let _ = tx.send((role, AgentEvent::TokensUsed(used))).await;
                 }
@@ -133,7 +149,9 @@ pub async fn run_agent(
                     latest_agent_message = Some(text.to_owned());
                 }
 
-                let msg = describe_event(&json);
+                let Some(msg) = describe_event(&json) else {
+                    continue;
+                };
 
                 if tx.send((role, AgentEvent::Activity(msg))).await.is_err() {
                     break;
@@ -144,9 +162,7 @@ pub async fn run_agent(
 
             Err(err) => {
                 stop(sampler).await;
-                let _ = tx
-                    .send((role, AgentEvent::Failed(err.to_string())))
-                    .await;
+                let _ = tx.send((role, AgentEvent::Failed(err.to_string()))).await;
                 return;
             }
         }
@@ -158,8 +174,12 @@ pub async fn run_agent(
 
     match result {
         Ok(status) if status.success() => {
-            if matches!(role, AgentRole::Reviewer) && let Some(review_message) = latest_agent_message {
-                let _ = tx.send((role, AgentEvent::ReviewReady(review_message))).await;
+            if matches!(role, AgentRole::Reviewer)
+                && let Some(review_message) = latest_agent_message
+            {
+                let _ = tx
+                    .send((role, AgentEvent::ReviewReady(review_message)))
+                    .await;
             }
 
             let _ = tx.send((role, AgentEvent::Completed)).await;
@@ -167,14 +187,15 @@ pub async fn run_agent(
 
         Ok(status) => {
             let _ = tx
-                .send((role, AgentEvent::Failed(format!("Codex exited with status: {status}"))))
+                .send((
+                    role,
+                    AgentEvent::Failed(format!("Codex exited with status: {status}")),
+                ))
                 .await;
         }
 
         Err(err) => {
-            let _ = tx
-                .send((role, AgentEvent::Failed(err.to_string())))
-                .await;
+            let _ = tx.send((role, AgentEvent::Failed(err.to_string()))).await;
         }
     }
 }
@@ -194,7 +215,10 @@ async fn sample_loop(tx: Sender<(AgentRole, AgentEvent)>, role: AgentRole, pid: 
         ticks.tick().await;
         if let Some(rows) = snapshot().await
             && let Some(usage) = sampler.sample(&rows, pid, Instant::now())
-            && tx.send((role, AgentEvent::ProcessSampled(usage))).await.is_err()
+            && tx
+                .send((role, AgentEvent::ProcessSampled(usage)))
+                .await
+                .is_err()
         {
             return;
         }
@@ -212,48 +236,73 @@ async fn stop(task: Option<JoinHandle<()>>) {
     }
 }
 
-// Take the JSON line and return it as a string
-fn describe_event(json: &Value) -> String {
-    let event_type = json["type"]
-        .as_str()
-        .unwrap_or("unknown");
+fn describe_event(json: &Value) -> Option<String> {
+    let item = &json["item"];
+    let kind = json["type"].as_str()?;
+    let completed = kind == "item.completed";
+    let detail = match kind {
+        "turn.started" => "Working…".into(),
+        "turn.failed" => "! Turn failed".into(),
+        "error" => format!("! {}", json["message"].as_str().unwrap_or("Codex error")),
+        "item.started" | "item.updated" | "item.completed" => match item["type"].as_str()? {
+            "command_execution" => {
+                let cmd = item["command"].as_str().unwrap_or("command");
+                match (completed, item["exit_code"].as_i64()) {
+                    (false, _) => format!("› Running {cmd}"),
+                    (true, Some(0)) => format!("✓ {cmd}"),
+                    (true, Some(code)) => format!("! Exit {code} · {cmd}"),
+                    _ => format!("Finished {cmd}"),
+                }
+            }
+            "agent_message" if completed => {
+                let text = item["text"].as_str()?;
+                match serde_json::from_str::<crate::event::ReviewJson>(text) {
+                    Ok(review) if review.verdict == "PASS" => "✓ Review passed".into(),
+                    Ok(review) if review.verdict == "CHANGES_REQUESTED" => {
+                        format!("! {}", review.findings)
+                    }
+                    _ => text.to_owned(),
+                }
+            }
+            "file_change" => {
+                let paths = item["changes"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|file| file["path"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let verb = if !completed {
+                    "Editing"
+                } else if item["status"] == "failed" {
+                    "! Failed to edit"
+                } else {
+                    "Edited"
+                };
+                format!("{verb} {paths}")
+            }
+            "agent_message" => return None,
+            name => format!(
+                "{} {}",
+                if completed { "Finished" } else { "Started" },
+                name.replace('_', " ")
+            ),
+        },
+        _ => return None,
+    };
+    Some(detail)
+}
 
-    match event_type {
-        "thread.started" => "Thread started".to_string(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-        "turn.started" => "Agent is working...".to_string(),
-
-        "turn.completed" => "Agent turn completed".to_string(),
-
-        "turn.failed" => "Agent turn failed".to_string(),
-
-        "item.started" | "item.updated" | "item.completed" => {
-            let item_type = json["item"]["type"]
-                .as_str()
-                .unwrap_or("unknown");
-
-            let detail = json["item"]["command"]
-                .as_str()
-                .or_else(|| json["item"]["text"].as_str())
-                .unwrap_or("");
-
-            let description = if detail.is_empty() {
-                item_type.to_string()
-            } else {
-                format!("{item_type}: {detail}")
-            };
-
-            return format!("{event_type} - {description}");
-        }
-
-        "error" => {
-            let message = json["message"]
-                .as_str()
-                .unwrap_or("Unknown error");
-
-            return format!("Codex error: {message}");
-        }
-
-        _ => event_type.to_string(),
+    #[test]
+    fn command_failure_and_review_messages_are_readable() {
+        let command = json!({"type":"item.completed","item":{"type":"command_execution","command":"cargo test","exit_code":1}});
+        assert_eq!(describe_event(&command).unwrap(), "! Exit 1 · cargo test");
+        let review = json!({"type":"item.completed","item":{"type":"agent_message","text":r#"{"verdict":"CHANGES_REQUESTED","findings":"Fix parser"}"#}});
+        assert_eq!(describe_event(&review).unwrap(), "! Fix parser");
+        assert_eq!(describe_event(&json!({"type":"turn.completed"})), None);
     }
 }

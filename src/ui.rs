@@ -127,6 +127,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 fn workflow_footer(app: &App, width: u16) -> Paragraph<'static> {
     let (status, color) = match app.workflow_status {
         WorkflowStatus::Idle => ("Idle", Color::Gray),
+        WorkflowStatus::Cancelled => ("Cancelled", Color::LightMagenta),
         WorkflowStatus::Running => ("Running", Color::Yellow),
         WorkflowStatus::Revising => ("Revising", Color::Yellow),
         WorkflowStatus::Passed => ("Passed", Color::Green),
