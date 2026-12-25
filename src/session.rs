@@ -46,6 +46,8 @@ pub struct AgentSession {
     pub timer: Timer,
     pub raw: Vec<String>,
     pub logs: Vec<String>,
+    pub first_log: usize,
+    pub first_raw: usize,
     pub tokens: TokenUsage,
     pub process: Option<ProcessUsage>,
 }
@@ -59,6 +61,8 @@ impl AgentSession {
             timer: Timer::default(),
             raw: vec![],
             logs: Vec::new(),
+            first_log: 0,
+            first_raw: 0,
             tokens: TokenUsage::default(),
             process: None,
         }
@@ -81,10 +85,15 @@ impl AgentSession {
         } else {
             text.to_owned()
         };
-        self.logs.push(entry);
-        if self.logs.len() > 100 {
-            self.logs.remove(0);
+        Self::append(&mut self.logs, &mut self.first_log, entry);
+    }
+
+    fn append(entries: &mut Vec<String>, first: &mut usize, entry: String) {
+        if entries.len() == 100 {
+            entries.remove(0);
+            *first += 1;
         }
+        entries.push(entry);
     }
 
     pub fn handle_event(&mut self, event: AgentEvent) {
@@ -92,7 +101,7 @@ impl AgentSession {
             AgentEvent::Started => {
                 self.state = AgentState::Running;
                 self.activity = "Codex started".to_string();
-                self.logs.push("Agent started".to_string());
+                Self::append(&mut self.logs, &mut self.first_log, "Agent started".into());
             }
 
             AgentEvent::Raw(mut line) => {
@@ -100,10 +109,7 @@ impl AgentSession {
                     line.truncate(line.floor_char_boundary(16384));
                     line.push('…');
                 }
-                self.raw.push(line);
-                if self.raw.len() > 100 {
-                    self.raw.remove(0);
-                }
+                Self::append(&mut self.raw, &mut self.first_raw, line);
             }
             AgentEvent::Activity(msg) => {
                 if matches!(msg.as_str(), "Thread started" | "Agent turn completed") {
@@ -153,10 +159,6 @@ impl AgentSession {
         }
         if self.state != AgentState::Running {
             self.timer.stop();
-        }
-        // keep track of the latest 100 logs
-        if self.logs.len() > 100 {
-            self.logs.remove(0);
         }
     }
 }

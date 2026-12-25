@@ -473,10 +473,10 @@ fn tree(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
 fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, area: Rect) {
     let session = app.agent(role);
     let focused = view.focus == Focus::Log(role);
-    let (label, entries) = if view.raw {
-        ("raw", &session.raw)
+    let (label, entries, first) = if view.raw {
+        ("raw", &session.raw, session.first_raw)
     } else {
-        ("log", &session.logs)
+        ("log", &session.logs, session.first_log)
     };
     let raw = view.raw;
     let log = view.log(role);
@@ -501,12 +501,19 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
         return;
     }
     // Idle frames and spinner ticks reuse the wrapped log, including raw JSON.
-    if log.width != inner.width || log.raw != raw || &log.entries != entries {
+    if log.width != inner.width
+        || log.raw != raw
+        || log.first != first
+        || log.starts.len() != entries.len()
+    {
+        let anchor = log.anchor();
         log.width = inner.width;
         log.raw = raw;
-        log.entries.clone_from(entries);
+        log.first = first;
+        log.starts.clear();
         log.rows.clear();
         for entry in entries {
+            log.starts.push(log.rows.len());
             let color = if entry.contains("  ! ") || entry.starts_with("ERROR:") {
                 WARN
             } else if entry.contains("  → ") || entry.contains("  ↩ ") {
@@ -517,6 +524,9 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
             let lines = wrap(entry, inner.width, usize::MAX).0;
             log.rows
                 .extend(lines.into_iter().map(|line| Line::from(line).fg(color)));
+        }
+        if let Some(anchor) = anchor {
+            log.restore(anchor);
         }
     }
     draw_rows(frame, &log.rows, inner, &mut log.scroll);

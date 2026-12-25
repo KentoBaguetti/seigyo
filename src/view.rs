@@ -55,8 +55,32 @@ pub struct LogView {
     pub scroll: Scroll,
     pub width: u16,
     pub raw: bool,
-    pub entries: Vec<String>,
+    pub first: usize,
+    pub starts: Vec<usize>,
     pub rows: Vec<Line<'static>>,
+}
+
+impl LogView {
+    // Record the absolute entry number and the visible row within that entry
+    // before a rollover or a change in wrapping invalidates the cached rows.
+    pub fn anchor(&self) -> Option<(usize, usize)> {
+        let top = self.scroll.top?.min(self.scroll.max);
+        let index = self
+            .starts
+            .partition_point(|&start| start <= top)
+            .checked_sub(1)?;
+        Some((self.first + index, top - self.starts[index]))
+    }
+
+    pub fn restore(&mut self, (entry, offset): (usize, usize)) {
+        self.scroll.top = Some(match entry.checked_sub(self.first) {
+            Some(i) if i < self.starts.len() => {
+                let end = self.starts.get(i + 1).copied().unwrap_or(self.rows.len());
+                (self.starts[i] + offset).min(end - 1)
+            }
+            _ => 0,
+        });
+    }
 }
 
 #[derive(Default)]

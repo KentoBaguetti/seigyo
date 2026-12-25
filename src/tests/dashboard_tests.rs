@@ -286,3 +286,54 @@ fn narrow_dashboard_follows_running_reviewer_unless_a_log_is_selected() {
     let selected = screen(&app, &mut view, 60, 19);
     assert!(selected.contains("Coder log") && !selected.contains("Reviewer log"));
 }
+
+#[test]
+fn paused_logs_hold_the_wrapped_row_until_its_entry_expires() {
+    for raw in [false, true] {
+        let mut app = App::new();
+        let mut view = View {
+            raw,
+            focus: Focus::Log(Coder),
+            ..View::default()
+        };
+        let append = |app: &mut App, i| {
+            let text = format!("entry-{i:03}{}continued-{i:03}", " ".repeat(29));
+            send(app, Coder, if raw { Raw(text) } else { Activity(text) });
+        };
+        for i in 0..110 {
+            append(&mut app, i);
+        }
+        screen(&app, &mut view, 80, 24);
+        view.key(key(Home), &app);
+        for _ in 0..71 {
+            view.key(key(Down), &app);
+        }
+        let before = screen(&app, &mut view, 80, 24);
+        assert!(before.contains("continued-045") && !before.contains("entry-045"));
+        for i in 110..130 {
+            append(&mut app, i);
+        }
+        // The activity summary stays live even when the log is paused.
+        let after = screen(&app, &mut view, 80, 24);
+        let log = |text: &str| {
+            text.lines()
+                .skip_while(|line| !line.contains("paused"))
+                .take(10)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(log(&after), log(&before));
+        if !raw {
+            assert!(after.contains("entry-129"));
+        }
+        for i in 130..150 {
+            append(&mut app, i);
+        }
+        let expired = screen(&app, &mut view, 80, 24);
+        assert!(expired.contains("entry-050") && expired.contains("paused"));
+        view.key(key(End), &app);
+        append(&mut app, 150);
+        let live = screen(&app, &mut view, 80, 24);
+        assert!(live.contains("continued-150") && !live.contains("paused"));
+    }
+}
