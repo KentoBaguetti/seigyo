@@ -20,7 +20,8 @@ use crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste},
     execute,
 };
-use std::{io, time::Duration};
+use seigyo::{assignments::Assignments, profiles::Registry, settings::ProjectSettings};
+use std::{env, io, path::Path, time::Duration};
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -31,9 +32,33 @@ async fn main() -> io::Result<()> {
     result
 }
 
+fn startup(home: Option<&Path>, cwd: &Path) -> App {
+    let Some(home) = home.filter(|dir| dir.is_absolute()) else {
+        let mut app = App::with_assignments(Assignments::default());
+        app.coder
+            .log("! Cannot locate home directory. Using built-in profiles.");
+        return app;
+    };
+    let config = home.join(".config/seigyo");
+    let registry = Registry::load(&config.join("agents"));
+    let (assignments, warning) = match ProjectSettings::discover(&config, cwd) {
+        Ok(settings) => settings.load(registry),
+        Err(error) => (
+            Assignments::new(registry, None, None),
+            Some(error.to_string()),
+        ),
+    };
+    let mut app = App::with_assignments(assignments);
+    if let Some(message) = warning {
+        app.coder
+            .log(&format!("! Cannot load project defaults: {message}"));
+    }
+    app
+}
+
 fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let mut runtime = Runtime::default();
-    let mut app = App::new();
+    let mut app = startup(env::home_dir().as_deref(), Path::new("."));
     let mut view = View::default();
     let mut workspace = workspace::watch();
 

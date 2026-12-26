@@ -39,6 +39,7 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::with_assignments(Assignments::default())
     }
