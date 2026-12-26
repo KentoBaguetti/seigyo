@@ -221,14 +221,26 @@ fn corrupt_or_mismatched_files_are_not_overwritten() {
     let dir = Directory::new();
     let settings = ProjectSettings::discover(&dir.0, &dir.0).unwrap();
     fs::create_dir_all(settings.file.parent().unwrap()).unwrap();
-    for data in ["{", r#"{"/other":{"coder":"builtin.reviewer"}}"#] {
-        fs::write(&settings.file, data).unwrap();
+    let key = serde_json::to_string(&settings.key).unwrap();
+    for example in [
+        "{",
+        "{}",
+        r#"{"/other":{"coder":"builtin.reviewer"}}"#,
+        r#"{KEY:{"reviewer":"builtin.reviewer"},KEY:{"coder":"builtin.coder"}}"#,
+        r#"{KEY:["builtin.reviewer","builtin.coder"]}"#,
+        r#"{KEY:{"coder":"builtin.coder","coder":"user.other"}}"#,
+        r#"{KEY:{"coder":"builtin.coder"},"/other":{}}"#,
+        r#"{KEY:{"coder":"builtin.coder"}} {}"#,
+    ] {
+        let data = example.replace("KEY", &key);
+        fs::write(&settings.file, &data).unwrap();
         let (mut choices, warning) = settings.load(Registry::default());
-        assert!(warning.unwrap().contains(".json"));
+        assert!(warning.is_some_and(|msg| msg.contains(".json")), "{data}");
         assert_eq!(choices.selected(Coder).1, Source::Builtin);
         choices.use_for_session(Coder, REVIEWER).unwrap();
         assert!(settings.save(&mut choices, Coder, CODER).is_err());
+        assert_eq!(choices.role(Coder).session_override(), Some(REVIEWER));
         assert_eq!(choices.selected(Coder).1, Source::Session);
-        assert_eq!(fs::read_to_string(&settings.file).unwrap(), data);
+        assert_eq!(fs::read(&settings.file).unwrap(), data.as_bytes());
     }
 }

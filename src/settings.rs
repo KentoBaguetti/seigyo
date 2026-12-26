@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -10,7 +11,10 @@ use crate::{
     assignments::{AgentRole, Assignments},
     profiles::Registry,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -52,14 +56,10 @@ impl ProjectSettings {
             Ok(_) => {}
         }
         let data = fs::read(&self.file)?;
-        let mut projects: BTreeMap<String, Defaults> = serde_json::from_slice(&data)?;
-        match projects.pop_first() {
-            Some((key, defaults)) if key == self.key && projects.is_empty() => Ok(defaults),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "project path mismatch",
-            )),
-        }
+        let mut json = serde_json::Deserializer::from_slice(&data);
+        let defaults = json.deserialize_map(ProjectEntry(&self.key))?;
+        json.end()?;
+        Ok(defaults)
     }
 
     pub fn load(&self, registry: Registry) -> (Assignments, Option<String>) {
@@ -87,6 +87,49 @@ impl ProjectSettings {
                 Ok(serde_json::to_vec_pretty(&projects)?)
             })
         })
+    }
+}
+
+struct ProjectEntry<'a>(&'a str);
+
+impl<'de> Visitor<'de> for ProjectEntry<'_> {
+    type Value = Defaults;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("exactly one matching project entry")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Defaults, M::Error> {
+        if map.next_key::<String>()?.as_deref() != Some(self.0) {
+            return Err(M::Error::custom("project path mismatch"));
+        }
+        let defaults = map.next_value_seed(DefaultsObject)?;
+        if map.next_key::<IgnoredAny>()?.is_some() {
+            return Err(M::Error::custom("expected a single project entry"));
+        }
+        Ok(defaults)
+    }
+}
+
+struct DefaultsObject;
+
+impl<'de> DeserializeSeed<'de> for DefaultsObject {
+    type Value = Defaults;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Defaults, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DefaultsObject {
+    type Value = Defaults;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an object with optional coder and reviewer IDs")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Defaults, M::Error> {
+        Defaults::deserialize(MapAccessDeserializer::new(map))
     }
 }
 
