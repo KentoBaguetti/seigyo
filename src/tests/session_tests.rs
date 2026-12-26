@@ -35,7 +35,7 @@ fn usage_accumulates_tokens_and_drops_process_when_done() {
         })
     );
     assert_eq!(session.activity, "Codex started");
-    assert_eq!(session.logs, vec!["Agent started".to_string()]);
+    assert!(matches!(session.logs.as_slice(), [LogEntry::Text(text)] if text == "Agent started"));
 
     session.handle_event(AgentEvent::Completed);
 
@@ -57,8 +57,8 @@ fn keeps_the_last_hundred_log_entries() {
         session.handle_event(AgentEvent::Activity(i.to_string()));
     }
     assert_eq!(session.logs.len(), 100);
-    assert_eq!(session.logs[0], "4");
-    assert_eq!(session.logs[99], "103");
+    assert!(matches!(&session.logs[0], LogEntry::Text(text) if text == "4"));
+    assert!(matches!(&session.logs[99], LogEntry::Text(text) if text == "103"));
 }
 
 #[test]

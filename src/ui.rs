@@ -2,7 +2,7 @@ use crate::{
     app::App,
     consts::MAX_REVIEW_COUNT,
     event::AgentRole::{self, *},
-    session::{AgentSession, AgentState},
+    session::{AgentSession, AgentState, LogEntry},
     usage::TokenUsage,
     view::{Focus, Mode, Scroll, View},
     workflow::{DiffReview, ReviewRecord, ReviewScope, WorkflowStatus},
@@ -499,10 +499,10 @@ fn tree(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
 fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, area: Rect) {
     let session = app.agent(role);
     let focused = view.focus == Focus::Log(role);
-    let (label, entries, first) = if view.raw {
-        ("raw", &session.raw, session.first_raw)
+    let (label, count, first) = if view.raw {
+        ("raw", session.raw.len(), session.first_raw)
     } else {
-        ("log", &session.logs, session.first_log)
+        ("log", session.logs.len(), session.first_log)
     };
     let raw = view.raw;
     let log = view.log(role);
@@ -517,7 +517,7 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
         .border_style(if focused { ACCENT } else { MUTED });
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if entries.is_empty() {
+    if count == 0 {
         let hint = if role == Coder {
             "Waiting for a request"
         } else {
@@ -526,18 +526,32 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
         frame.render_widget(Line::from(hint).dark_gray(), inner);
         return;
     }
-    if log.width != inner.width
-        || log.raw != raw
-        || log.first != first
-        || log.starts.len() != entries.len()
+    if log.width != inner.width || log.raw != raw || log.first != first || log.starts.len() != count
     {
         log.width = inner.width;
         log.raw = raw;
         log.first = first;
         log.starts.clear();
         log.rows.clear();
-        for entry in entries {
+        for index in 0..count {
             log.starts.push(log.rows.len());
+            let entry = if raw {
+                &session.raw[index]
+            } else {
+                match &session.logs[index] {
+                    LogEntry::Text(text) => text,
+                    LogEntry::Review(record) => {
+                        log.rows.extend(review_rows(record, inner.width));
+                        if let Ok(review) = &record.result
+                            && review.verdict == "PASS"
+                            && review.findings.is_empty()
+                        {
+                            log.rows.push(Line::from("✓ No issues found").green());
+                        }
+                        continue;
+                    }
+                }
+            };
             let color = if entry.contains("  ! ") || entry.starts_with("ERROR:") {
                 WARN
             } else if entry.contains("  → ") || entry.contains("  ↩ ") {

@@ -1,7 +1,7 @@
 use crate::{
     event::{AgentEvent, AgentRequest, AgentRole},
     input::{Edit, Input},
-    session::{AgentSession, AgentState, Timer},
+    session::{AgentSession, AgentState, LogEntry, Timer},
     usage::TokenUsage,
     workflow::{ReviewScope, Workflow},
 };
@@ -143,10 +143,8 @@ impl App {
                 self.reviewer.activity = match &record.result {
                     Ok(review) if review.verdict == "PASS" => {
                         if record.scope == ReviewScope::Diff {
-                            self.reviewer.log("✓ Diff passed");
                             "Diff passed"
                         } else {
-                            self.reviewer.log("✓ Review passed");
                             "Review passed"
                         }
                     }
@@ -154,6 +152,7 @@ impl App {
                     Err(_) => "No valid verdict",
                 }
                 .into();
+                self.reviewer.append_log(LogEntry::Review(record));
                 let prompt = prompt?;
                 self.reviewer.log("↩ Returned to coder");
                 Some((AgentRole::Coder, prompt))
