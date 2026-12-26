@@ -213,7 +213,11 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         actions.push("Ctrl+C Cancel");
     }
     if view.mode == Mode::Help || view.mode == Mode::Details {
-        actions.extend(["Esc Back", "↑↓ Scroll", "PgUp/Dn Page"]);
+        actions.push("Esc Back");
+        if view.mode == Mode::Details {
+            actions.push("F4 Reviewer raw");
+        }
+        actions.extend(["↑↓ Scroll", "PgUp/Dn Page"]);
     } else {
         if app.can_revise() {
             actions.push("F3 Revise");
@@ -597,6 +601,7 @@ Navigation
   PgUp / PgDn Scroll a page
   Home / End  Oldest / follow latest
   F4          Toggle raw Codex output
+              From Details, open raw reviewer output
   F5          Toggle task tree
   Esc         Back, then quit from prompt
   F1          Help · ? outside the prompt";

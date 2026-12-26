@@ -616,3 +616,35 @@ fn review_history_is_available_after_the_log_rolls_over() {
     assert!(history.contains("Task review #1") && history.contains("Add a test"));
     assert!(history.contains("Task review #2"));
 }
+
+#[test]
+fn f4_from_details_opens_raw_reviewer_output_even_if_raw_mode_was_on() {
+    for raw in [false, true] {
+        let mut app = App::new();
+        let mut view = View {
+            raw,
+            focus: Focus::Log(Coder),
+            ..View::default()
+        };
+        app.update(Action::ManualReview);
+        send(
+            &mut app,
+            Reviewer,
+            Raw("original malformed response".into()),
+        );
+        send(&mut app, Reviewer, ReviewReady("{oops".into()));
+        send(&mut app, Reviewer, Completed);
+        view.key(key(F(6)), &app);
+        let details = screen(&app, &mut view, 90, 26);
+        assert!(details.contains("Invalid JSON response") && details.contains("F4 Reviewer raw"));
+        assert!(view.key(key(F(4)), &app).is_none());
+        let output = screen(&app, &mut view, 90, 26);
+        assert!(
+            output.contains("Reviewer raw") && output.contains("original malformed response"),
+            "{output}"
+        );
+        assert_eq!(view.focus, Focus::Log(Reviewer));
+        view.key(key(F(4)), &app);
+        assert!(screen(&app, &mut view, 90, 26).contains("Reviewer log"));
+    }
+}

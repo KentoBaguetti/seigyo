@@ -191,12 +191,18 @@ impl View {
                 };
                 self.details.top = Some(0);
             }
-            _ if self.mode == Details => self.details.key(code),
             F(4) => {
-                self.raw = !self.raw;
+                if self.mode == Details {
+                    self.mode = Expanded;
+                    self.focus = Log(Reviewer);
+                    self.raw = true;
+                } else {
+                    self.raw = !self.raw;
+                }
                 self.coder.key(End);
                 self.reviewer.key(End);
             }
+            _ if self.mode == Details => self.details.key(code),
             F(5) => {
                 self.mode = if self.mode == Tree { Dashboard } else { Tree };
                 self.focus = Log(role);
