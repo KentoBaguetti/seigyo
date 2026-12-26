@@ -25,7 +25,7 @@ The dashboard shows both logs from 76 columns up. Narrow terminals show the sele
 
 ## Review results
 
-After the reviewer exits successfully, the readable log shows a numbered task or diff review, the elapsed task time and the formatted JSON. Green ✓ means `PASS`. Yellow ! means `CHANGES_REQUESTED`. A red × explains why Seigyo could not accept a verdict. F4 shows raw events, including messages that arrived before the process exited. Extra JSON fields remain in raw output. F3 sends only the accepted `verdict` and `findings` fields.
+Seigyo labels reviewer prose as unconfirmed. After the reviewer exits successfully, the readable log shows a numbered task or diff review, the elapsed task time and the formatted JSON. Green ✓ means `PASS`. Yellow ! means `CHANGES_REQUESTED`. A red × explains why Seigyo could not accept a verdict. F4 shows raw events, including messages that arrived before the process exited. Extra JSON fields remain in raw output. F3 sends only the accepted `verdict` and `findings` fields.
 
 Press F6 to see the review history for the current request. Use the arrow keys or Page Up and Page Down to scroll. History survives automatic revisions and F2 retries. Submitting a new request resets the history and numbering. Older reviews can still appear in the rolling log. Seigyo keeps both views in memory only.
 

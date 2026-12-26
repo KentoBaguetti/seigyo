@@ -110,14 +110,18 @@ fn describe_event(json: &Value, role: AgentRole) -> Option<String> {
             }
             "agent_message" if completed => {
                 let text = item["text"].as_str()?;
-                if role == AgentRole::Reviewer
-                    && (text.trim_start().starts_with('{')
-                        || text.contains("\"verdict\"")
-                        || matches!(text.trim(), "PASS" | "CHANGES_REQUESTED"))
+                if role == AgentRole::Coder {
+                    text.to_owned()
+                } else if text.trim_start().starts_with('{')
+                    || text.contains("\"verdict\"")
+                    || matches!(text.trim(), "PASS" | "CHANGES_REQUESTED")
                 {
                     "Review submitted · awaiting exit".into()
                 } else {
-                    text.to_owned()
+                    text.lines()
+                        .map(|line| format!("Unconfirmed · {line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 }
             }
             "file_change" => {

@@ -648,3 +648,22 @@ fn f4_from_details_opens_raw_reviewer_output_even_if_raw_mode_was_on() {
         assert!(screen(&app, &mut view, 90, 26).contains("Reviewer log"));
     }
 }
+
+#[test]
+fn reviewer_prose_stays_unconfirmed_after_a_failed_exit() {
+    let (mut app, mut view) = sample();
+    let mut decoder = crate::codex::Decoder::new(Reviewer);
+    let line =
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"Verdict: PASS"}}"#;
+    for event in decoder.decode(line) {
+        send(&mut app, Reviewer, event);
+    }
+    let running = screen(&app, &mut view, 100, 28);
+    assert!(running.contains("Unconfirmed · Verdict: PASS"), "{running}");
+    send(&mut app, Reviewer, Failed("exit 1".into()));
+    let failed = screen(&app, &mut view, 100, 28);
+    assert!(failed.contains("Unconfirmed · Verdict: PASS"));
+    assert!(!failed.contains("Review passed") && failed.contains("Needs attention"));
+    view.key(key(F(6)), &app);
+    assert!(!screen(&app, &mut view, 100, 28).contains("Review history"));
+}
