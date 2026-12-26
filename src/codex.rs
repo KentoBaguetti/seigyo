@@ -26,13 +26,21 @@ pub(super) fn args(role: AgentRole, prompt: String, thread_id: Option<String>) -
     args
 }
 
-#[derive(Default)]
 pub(super) struct Decoder {
+    role: AgentRole,
     reported: TokenUsage,
     latest_message: Option<String>,
 }
 
 impl Decoder {
+    pub(super) fn new(role: AgentRole) -> Self {
+        Self {
+            role,
+            reported: TokenUsage::default(),
+            latest_message: None,
+        }
+    }
+
     pub(super) fn decode(&mut self, line: &str) -> Vec<AgentEvent> {
         let Ok(json) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
@@ -52,24 +60,21 @@ impl Decoder {
                     )));
                 }
             }
-            Some("item.completed") if json["item"]["type"] == "agent_message" => {
-                if let Some(text) = json["item"]["text"].as_str() {
-                    self.latest_message = Some(text.to_owned());
-                }
+            Some("item.completed")
+                if self.role == AgentRole::Reviewer && json["item"]["type"] == "agent_message" =>
+            {
+                self.latest_message = json["item"]["text"].as_str().map(str::to_owned);
             }
             _ => {}
         }
-        if let Some(msg) = describe_event(&json) {
+        if let Some(msg) = describe_event(&json, self.role) {
             events.push(AgentEvent::Activity(msg));
         }
         events
     }
 
-    pub(super) fn review(self, role: AgentRole) -> Option<AgentEvent> {
-        match role {
-            AgentRole::Reviewer => self.latest_message.map(AgentEvent::ReviewReady),
-            AgentRole::Coder => None,
-        }
+    pub(super) fn review(self) -> Option<AgentEvent> {
+        self.latest_message.map(AgentEvent::ReviewReady)
     }
 }
 
@@ -83,7 +88,7 @@ fn parse_turn_usage(json: &Value) -> Option<TokenUsage> {
     })
 }
 
-fn describe_event(json: &Value) -> Option<String> {
+fn describe_event(json: &Value, role: AgentRole) -> Option<String> {
     let item = &json["item"];
     let kind = json["type"].as_str()?;
     let completed = kind == "item.completed";
@@ -105,14 +110,18 @@ fn describe_event(json: &Value) -> Option<String> {
             }
             "agent_message" if completed => {
                 let text = item["text"].as_str()?;
-                match serde_json::from_str::<crate::workflow::Review>(text) {
-                    Ok(review) if review.verdict == "PASS" => {
-                        "Review submitted · awaiting exit".into()
-                    }
-                    Ok(review) if review.verdict == "CHANGES_REQUESTED" => {
-                        format!("! {}", review.findings)
-                    }
-                    _ => text.to_owned(),
+                if role == AgentRole::Coder {
+                    text.to_owned()
+                } else if text.trim_start().starts_with('{')
+                    || text.contains("\"verdict\"")
+                    || matches!(text.trim(), "PASS" | "CHANGES_REQUESTED")
+                {
+                    "Review submitted · awaiting exit".into()
+                } else {
+                    text.lines()
+                        .map(|line| format!("Unconfirmed · {line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 }
             }
             "file_change" => {
@@ -151,11 +160,21 @@ mod description_tests {
     #[test]
     fn command_failure_and_review_messages_are_readable() {
         let command = json!({"type":"item.completed","item":{"type":"command_execution","command":"cargo test","exit_code":1}});
-        assert_eq!(describe_event(&command).unwrap(), "! Exit 1 · cargo test");
-        let review = json!({"type":"item.completed","item":{"type":"agent_message","text":r#"{"verdict":"CHANGES_REQUESTED","findings":"Fix parser"}"#}});
-        assert_eq!(describe_event(&review).unwrap(), "! Fix parser");
         assert_eq!(
-            describe_event(&json!({"type":"turn.completed"})).as_deref(),
+            describe_event(&command, AgentRole::Coder).unwrap(),
+            "! Exit 1 · cargo test"
+        );
+        let review = json!({"type":"item.completed","item":{"type":"agent_message","text":r#"{"verdict":"CHANGES_REQUESTED","findings":"Fix parser"}"#}});
+        assert_eq!(
+            describe_event(&review, AgentRole::Coder).unwrap(),
+            review["item"]["text"].as_str().unwrap()
+        );
+        assert_eq!(
+            describe_event(&review, AgentRole::Reviewer).unwrap(),
+            "Review submitted · awaiting exit"
+        );
+        assert_eq!(
+            describe_event(&json!({"type":"turn.completed"}), AgentRole::Reviewer).as_deref(),
             Some("Agent turn completed")
         );
     }

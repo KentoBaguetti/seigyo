@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 #[derive(Default, Debug, Clone)]
 pub struct Timer {
@@ -27,6 +30,7 @@ impl Timer {
 use crate::{
     event::AgentEvent,
     usage::{ProcessUsage, TokenUsage},
+    workflow::ReviewRecord,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,13 +43,19 @@ pub enum AgentState {
 }
 
 #[derive(Debug, Clone)]
+pub enum LogEntry {
+    Text(String),
+    Review(Rc<ReviewRecord>),
+}
+
+#[derive(Debug, Clone)]
 pub struct AgentSession {
     pub state: AgentState,
     pub thread_id: Option<String>,
     pub activity: String,
     pub timer: Timer,
     pub raw: Vec<String>,
-    pub logs: Vec<String>,
+    pub logs: Vec<LogEntry>,
     pub first_log: usize,
     pub first_raw: usize,
     pub tokens: TokenUsage,
@@ -85,10 +95,14 @@ impl AgentSession {
         } else {
             text.to_owned()
         };
+        self.append_log(LogEntry::Text(entry));
+    }
+
+    pub fn append_log(&mut self, entry: LogEntry) {
         Self::append(&mut self.logs, &mut self.first_log, entry);
     }
 
-    fn append(entries: &mut Vec<String>, first: &mut usize, entry: String) {
+    fn append<T>(entries: &mut Vec<T>, first: &mut usize, entry: T) {
         if entries.len() == 100 {
             entries.remove(0);
             *first += 1;
@@ -101,7 +115,7 @@ impl AgentSession {
             AgentEvent::Started => {
                 self.state = AgentState::Running;
                 self.activity = "Codex started".to_string();
-                Self::append(&mut self.logs, &mut self.first_log, "Agent started".into());
+                self.append_log(LogEntry::Text("Agent started".into()));
             }
 
             AgentEvent::Raw(mut line) => {

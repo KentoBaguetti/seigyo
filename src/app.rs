@@ -1,9 +1,9 @@
 use crate::{
     event::{AgentEvent, AgentRequest, AgentRole},
     input::{Edit, Input},
-    session::{AgentSession, AgentState, Timer},
+    session::{AgentSession, AgentState, LogEntry, Timer},
     usage::TokenUsage,
-    workflow::{DiffReview, Workflow, WorkflowStatus},
+    workflow::{ReviewScope, Workflow},
 };
 
 #[derive(Debug)]
@@ -137,22 +137,22 @@ impl App {
                 }
             },
             AgentRole::Reviewer => {
-                let prompt = self.workflow.reviewer_completed(&self.coder);
-                self.reviewer.activity = if matches!(self.workflow.diff, Some(DiffReview::Passed))
-                    || (self.workflow.request.is_none()
-                        && self.workflow.status == WorkflowStatus::Passed)
-                {
-                    self.reviewer.log("✓ Diff passed");
-                    "Diff passed"
-                } else if self.workflow.status == WorkflowStatus::Passed {
-                    self.reviewer.log("✓ Review passed");
-                    "Review passed"
-                } else if self.workflow.has_findings() || prompt.is_some() {
-                    "Changes requested"
-                } else {
-                    "No valid verdict"
+                let (record, prompt) = self
+                    .workflow
+                    .reviewer_completed(&self.coder, self.timer.label());
+                self.reviewer.activity = match &record.result {
+                    Ok(review) if review.verdict == "PASS" => {
+                        if record.scope == ReviewScope::Diff {
+                            "Diff passed"
+                        } else {
+                            "Review passed"
+                        }
+                    }
+                    Ok(_) => "Changes requested",
+                    Err(_) => "No valid verdict",
                 }
                 .into();
+                self.reviewer.append_log(LogEntry::Review(record));
                 let prompt = prompt?;
                 self.reviewer.log("↩ Returned to coder");
                 Some((AgentRole::Coder, prompt))

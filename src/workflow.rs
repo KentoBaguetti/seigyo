@@ -3,12 +3,53 @@ use crate::{
     input::Input,
     session::{AgentSession, AgentState},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::rc::Rc;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Review {
     pub verdict: String,
     pub findings: String,
+}
+
+impl Review {
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        if raw.trim().is_empty() {
+            return Err("Empty reviewer response");
+        }
+        let review: Self = serde_json::from_str(raw).map_err(|error| {
+            if error.is_data() {
+                "Expected string fields for verdict and findings"
+            } else {
+                "Invalid JSON response"
+            }
+        })?;
+        if !raw.trim_start().starts_with('{') {
+            return Err("Expected a JSON object");
+        }
+        match review.verdict.as_str() {
+            "PASS" => Ok(review),
+            "CHANGES_REQUESTED" if review.findings.trim().is_empty() => {
+                Err("Missing findings for CHANGES_REQUESTED")
+            }
+            "CHANGES_REQUESTED" => Ok(review),
+            _ => Err("Unknown review verdict"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReviewScope {
+    Task,
+    Diff,
+}
+
+#[derive(Debug)]
+pub struct ReviewRecord {
+    pub number: usize,
+    pub scope: ReviewScope,
+    pub elapsed: String,
+    pub result: Result<Review, &'static str>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -30,15 +71,21 @@ pub enum DiffReview {
     Cancelled,
 }
 
+enum PendingReview {
+    Response(String),
+    Revision(Rc<ReviewRecord>),
+}
+
 #[derive(Default)]
 pub struct Workflow {
+    pub history: Vec<Rc<ReviewRecord>>,
     pub diff: Option<DiffReview>,
     pub status: WorkflowStatus,
     pub revision_count: u8,
     pub request: Option<String>,
     pub notice: Option<String>,
     baseline: Option<String>,
-    latest_review: Option<String>,
+    pending_review: Option<PendingReview>,
     pub awaiting_baseline: bool,
 }
 
@@ -74,7 +121,7 @@ impl Workflow {
     }
 
     pub fn manual_review(&mut self, coder: &AgentSession) -> String {
-        self.latest_review = None;
+        self.pending_review = None;
         if coder.state == AgentState::Completed
             && let Some(prompt) = self.task_prompt()
         {
@@ -97,10 +144,11 @@ impl Workflow {
 
     pub fn manual_revision(&mut self, coder: &AgentSession) -> Option<String> {
         coder.thread_id.as_ref()?;
-        if !self.has_findings() {
+        let Some(PendingReview::Revision(record)) = &self.pending_review else {
             return None;
-        }
-        let review = self.latest_review.take()?;
+        };
+        let review = serde_json::to_string(record.result.as_ref().ok()?).ok()?;
+        self.pending_review = None;
         if let Some(DiffReview::Changes(findings)) = self.diff.take() {
             self.notice = Some(findings);
         }
@@ -116,7 +164,7 @@ impl Workflow {
             self.notice = None;
             return Ok(None);
         }
-        self.latest_review = None;
+        self.pending_review = None;
         let Some(prompt) = self.task_prompt() else {
             self.status = WorkflowStatus::NeedsManualAttention;
             return Err("Automatic review skipped: No Git starting commit.");
@@ -143,65 +191,79 @@ impl Workflow {
     }
 
     pub fn has_findings(&self) -> bool {
-        if let Some(diff) = &self.diff {
-            return matches!(diff, DiffReview::Changes(_));
-        }
-        self.latest_review.is_some()
-            && self.notice.is_some()
-            && matches!(
-                self.status,
-                WorkflowStatus::ChangesStillRequested | WorkflowStatus::NeedsManualAttention
-            )
-    }
-    pub fn save_review(&mut self, message: String) {
-        self.latest_review = Some(message);
+        matches!(self.pending_review, Some(PendingReview::Revision(_)))
     }
 
-    pub fn reviewer_completed(&mut self, coder: &AgentSession) -> Option<String> {
-        let Some((raw, review)) = self.latest_review.take().and_then(|raw| {
-            let review = serde_json::from_str::<Review>(&raw).ok()?;
-            Some((raw, review))
-        }) else {
-            self.invalid_review();
-            return None;
+    pub fn save_review(&mut self, message: String) {
+        self.pending_review = Some(PendingReview::Response(message));
+    }
+
+    pub fn reviewer_completed(
+        &mut self,
+        coder: &AgentSession,
+        elapsed: String,
+    ) -> (Rc<ReviewRecord>, Option<String>) {
+        let result = match self.pending_review.take() {
+            Some(PendingReview::Response(raw)) => Review::parse(&raw),
+            _ => Err("Empty reviewer response"),
         };
-        let findings = review.findings.trim();
-        match review.verdict.as_str() {
-            "PASS" if self.diff.is_some() => self.diff = Some(DiffReview::Passed),
-            "PASS" => {
-                self.status = WorkflowStatus::Passed;
-                self.notice = None;
-            }
-            "CHANGES_REQUESTED" if !findings.is_empty() => {
-                self.latest_review = Some(raw);
+        let record = Rc::new(ReviewRecord {
+            number: self.history.len() + 1,
+            scope: if self.request.is_some() && self.diff.is_none() {
+                ReviewScope::Task
+            } else {
+                ReviewScope::Diff
+            },
+            elapsed,
+            result,
+        });
+        let prompt = match &record.result {
+            Ok(review) if review.verdict == "PASS" => {
                 if self.diff.is_some() {
-                    self.diff = Some(DiffReview::Changes(findings.into()));
-                    return None;
+                    self.diff = Some(DiffReview::Passed);
+                } else {
+                    self.status = WorkflowStatus::Passed;
+                    self.notice = None;
                 }
-                self.status = WorkflowStatus::NeedsManualAttention;
-                self.notice = Some(findings.into());
-                if self.revision_count >= MAX_REVIEW_COUNT {
-                    self.status = WorkflowStatus::ChangesStillRequested;
-                } else if self.can_review_task(coder) && coder.thread_id.is_some() {
-                    self.revision_count += 1;
-                    self.latest_review = None;
-                    self.status = WorkflowStatus::Revising;
-                    return Some(format!("{CODER_REVIEW_INSTRUCTIONS}{findings}"));
-                }
+                None
             }
-            _ => self.invalid_review(),
+            Ok(review) => {
+                let prompt = self.request_changes(coder, review.findings.trim());
+                if prompt.is_none() {
+                    self.pending_review = Some(PendingReview::Revision(Rc::clone(&record)));
+                }
+                prompt
+            }
+            Err(reason) => {
+                self.failed(format!(
+                    "No valid review verdict. {reason}. Press F2 to retry or F4 for raw output."
+                ));
+                None
+            }
+        };
+        self.history.push(Rc::clone(&record));
+        (record, prompt)
+    }
+
+    fn request_changes(&mut self, coder: &AgentSession, findings: &str) -> Option<String> {
+        if self.diff.is_some() {
+            self.diff = Some(DiffReview::Changes(findings.into()));
+        } else {
+            self.notice = Some(findings.into());
+            self.status = WorkflowStatus::NeedsManualAttention;
+            if self.revision_count >= MAX_REVIEW_COUNT {
+                self.status = WorkflowStatus::ChangesStillRequested;
+            } else if self.can_review_task(coder) && coder.thread_id.is_some() {
+                self.revision_count += 1;
+                self.status = WorkflowStatus::Revising;
+                return Some(format!("{CODER_REVIEW_INSTRUCTIONS}{findings}"));
+            }
         }
         None
     }
 
-    fn invalid_review(&mut self) {
-        self.failed(
-            "No valid review verdict. Inspect the reviewer log or press F2 to retry.".into(),
-        );
-    }
-
     pub fn failed(&mut self, reason: String) {
-        self.latest_review = None;
+        self.pending_review = None;
         if self.diff.is_some() {
             self.diff = Some(DiffReview::Invalid(reason));
             return;
@@ -211,7 +273,7 @@ impl Workflow {
     }
 
     pub fn cancelled(&mut self) {
-        self.latest_review = None;
+        self.pending_review = None;
         if self.diff.is_some() {
             self.diff = Some(DiffReview::Cancelled);
             return;

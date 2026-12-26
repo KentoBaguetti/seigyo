@@ -14,14 +14,22 @@ Run `cargo run --locked` from a Git checkout with Codex configured. Enter sends 
 | Tab / Shift+Tab | Move focus between the prompt and logs. |
 | PgUp / PgDn, Home / End | Page through a log or jump to the start or live tail. |
 | F2 | Recheck a completed coding task against its original request and Git baseline. Otherwise, review only the current diff. A diff check cannot approve the task or start an automatic revision. |
-| F3 | Send pending findings to a resumable coder for a manual revision. |
-| F4 | Toggle readable activity and raw Codex stdout. Raw events can include sensitive workspace data. |
+| F3 | Send the accepted verdict and findings shown in F6 to a resumable coder. |
+| F4 | Toggle readable activity and raw Codex stdout. From F6, open the raw reviewer log. Raw events can include sensitive workspace data. |
 | F5 | Switch between the handoff diagram and the two-agent task tree. |
-| F6 | Read the full request, findings, Git summary and token totals. |
+| F6 | Read the request, review history, Git summary and token totals. |
 | Ctrl+C | Cancel the active agent or quit when idle. |
 | Esc | Return to the dashboard, return focus to the prompt or quit from the prompt. |
 
 The dashboard shows both logs from 76 columns up. Narrow terminals show the selected log. Use Tab to switch agents. The minimum size is 28×10. While the resize warning is visible, Seigyo preserves the draft and ignores input except Ctrl+C and Esc.
+
+## Review results
+
+Seigyo labels reviewer prose as unconfirmed. After the reviewer exits successfully, the readable log shows a numbered task or diff review, the elapsed task time and the formatted JSON. Green ✓ means `PASS`. Yellow ! means `CHANGES_REQUESTED`. A red × explains why Seigyo could not accept a verdict. F4 shows raw events, including messages that arrived before the process exited. Extra JSON fields remain in raw output. F3 sends only the accepted `verdict` and `findings` fields.
+
+Press F6 to see the review history for the current request. Use the arrow keys or Page Up and Page Down to scroll. History survives automatic revisions and F2 retries. Submitting a new request resets the history and numbering. Older reviews can still appear in the rolling log. Seigyo keeps both views in memory only.
+
+## Workspace and usage
 
 Git counts refresh about every four seconds. Tracked line totals compare the working tree with HEAD and include pre-existing edits. New untracked files count separately. Session tokens include input and output across requests. Cached input is already part of input. Agent totals reset for each new request. Timers count active time.
 

@@ -212,7 +212,7 @@ fn submit(app: &mut App, text: String, baseline: Option<String>) {
 #[test]
 fn a_proposed_pass_does_not_look_successful_if_the_process_fails() {
     let (mut app, mut view) = sample();
-    let mut decoder = crate::codex::Decoder::default();
+    let mut decoder = crate::codex::Decoder::new(Reviewer);
     let line = serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":r#"{"verdict":"PASS","findings":""}"#}});
     for event in decoder.decode(&line.to_string()) {
         send(&mut app, Reviewer, event);
@@ -470,4 +470,200 @@ fn expanding_a_paused_log_preserves_the_entry_and_wrapped_row() {
             assert_eq!(after, before, "raw={raw} wrapped={wrapped}");
         }
     }
+}
+
+#[test]
+fn details_keep_both_task_reviews_after_automatic_revision() {
+    let (mut app, mut view) = sample();
+    send(
+        &mut app,
+        Reviewer,
+        ReviewReady(r#"{"verdict":"CHANGES_REQUESTED","findings":"Add a test"}"#.into()),
+    );
+    send(&mut app, Reviewer, Completed);
+    assert!(app.coder.is_running());
+    send(&mut app, Coder, Completed);
+    send(
+        &mut app,
+        Reviewer,
+        ReviewReady(r#"{"verdict":"PASS","findings":""}"#.into()),
+    );
+    send(&mut app, Reviewer, Completed);
+    view.key(key(F(6)), &app);
+    let body = screen(&app, &mut view, 80, 32);
+    assert!(body.contains("Review history"));
+    let (first, second) = body.split_once("Task review #2").unwrap();
+    assert!(first.contains("Task review #1") && first.contains("CHANGES_REQUESTED"));
+    assert!(first.contains(r#""findings": "Add a test""#));
+    assert!(second.contains(r#""verdict": "PASS""#));
+    assert!(second.contains(r#""findings": """#));
+    assert!(second.contains("Session tokens"));
+}
+
+#[test]
+fn clean_log_publishes_one_final_result_after_exit_and_raw_output_stays_unchanged() {
+    let (mut app, mut view) = sample();
+    let message = r#"{"verdict":"CHANGES_REQUESTED","findings":"Fix parser"}"#;
+    let raw =
+        serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":message}})
+            .to_string();
+    let mut decoder = crate::codex::Decoder::new(Reviewer);
+    send(&mut app, Reviewer, Raw(raw.clone()));
+    for event in decoder.decode(&raw) {
+        send(&mut app, Reviewer, event);
+    }
+    let pending = screen(&app, &mut view, 100, 32);
+    assert!(pending.contains("awaiting exit"));
+    assert!(!pending.contains("Fix parser") && !pending.contains("Task review #"));
+    send(&mut app, Reviewer, decoder.review().unwrap());
+    assert!(!screen(&app, &mut view, 100, 32).contains("Task review #"));
+    send(&mut app, Reviewer, Completed);
+    assert!(app.coder.is_running());
+    view.key(key(BackTab), &app);
+    view.key(key(Enter), &app);
+    let clean = screen(&app, &mut view, 100, 32);
+    assert_eq!(clean.matches("Fix parser").count(), 1);
+    assert_eq!(clean.matches("Task review #1").count(), 1);
+    assert!(clean.contains(r#""verdict": "CHANGES_REQUESTED""#));
+    assert!(clean.contains(r#""findings": "Fix parser""#));
+    assert!(clean.find("Task review #1").unwrap() < clean.find("Returned to coder").unwrap());
+    view.key(key(F(4)), &app);
+    let raw_screen = screen(&app, &mut view, 160, 32);
+    assert!(raw_screen.contains(&raw) && !raw_screen.contains("Task review #"));
+    assert_eq!(app.reviewer.raw, [raw]);
+}
+
+#[test]
+fn diff_review_is_labelled_and_invalid_retry_does_not_publish_a_pass() {
+    let mut app = App::new();
+    let mut view = View::default();
+    app.update(Action::ManualReview);
+    send(
+        &mut app,
+        Reviewer,
+        ReviewReady(r#"{"verdict":"PASS","findings":""}"#.into()),
+    );
+    send(&mut app, Reviewer, Completed);
+    let passed = screen(&app, &mut view, 80, 24);
+    assert!(
+        passed.contains("Diff review #1") && passed.contains(r#""verdict": "PASS""#),
+        "{passed}"
+    );
+    assert!(passed.contains("F6 Details") && passed.contains("No issues found"));
+    app.update(Action::ManualReview);
+    send(&mut app, Reviewer, ReviewReady("{".into()));
+    send(&mut app, Reviewer, Completed);
+    let invalid = screen(&app, &mut view, 110, 32);
+    let latest = invalid.split_once("Diff review #2").unwrap().1;
+    assert!(latest.contains("Invalid JSON response") && !latest.contains("PASS"));
+    assert!(latest.contains("No verdict accepted"));
+    assert!(!app.can_revise());
+}
+
+#[test]
+fn wrapped_review_preserves_json_and_verdict_colors() {
+    for (verdict, color) in [("PASS", Color::Green), ("CHANGES_REQUESTED", WARN)] {
+        let mut app = App::new();
+        let findings = if verdict == "PASS" {
+            ""
+        } else {
+            "file.rs:2: \"猫\" and e\u{301}\nSecond finding 🦀"
+        };
+        let expected = serde_json::json!({"verdict":verdict, "findings":findings});
+        app.update(Action::ManualReview);
+        send(&mut app, Reviewer, ReviewReady(expected.to_string()));
+        send(&mut app, Reviewer, Completed);
+        let rows = review_rows(&app.workflow.history[0], 26);
+        assert!(rows.iter().all(|line| line.width() <= 26));
+        assert_eq!(rows[0].style.fg, Some(color));
+        let json = rows[1..].iter().map(Line::to_string).collect::<String>();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            expected
+        );
+        assert_eq!(rows[2].spans[0].style.fg, Some(ACCENT));
+        assert_eq!(rows[2].spans[1].style.fg, Some(color));
+    }
+}
+
+#[test]
+fn review_history_is_available_after_the_log_rolls_over() {
+    let (mut app, mut view) = sample();
+    send(
+        &mut app,
+        Reviewer,
+        ReviewReady(r#"{"verdict":"CHANGES_REQUESTED","findings":"Add a test"}"#.into()),
+    );
+    send(&mut app, Reviewer, Completed);
+    send(&mut app, Coder, Completed);
+    for i in 0..100 {
+        send(&mut app, Reviewer, Activity(format!("Running check {i}")));
+    }
+    send(
+        &mut app,
+        Reviewer,
+        ReviewReady(r#"{"verdict":"PASS","findings":""}"#.into()),
+    );
+    send(&mut app, Reviewer, Completed);
+    view.key(key(BackTab), &app);
+    view.key(key(Enter), &app);
+    screen(&app, &mut view, 80, 24);
+    view.key(key(Home), &app);
+    let oldest = screen(&app, &mut view, 80, 24);
+    assert!(oldest.contains("Running check") && !oldest.contains("Task review #1"));
+    view.key(key(F(6)), &app);
+    let history = screen(&app, &mut view, 80, 32);
+    assert!(history.contains("Task review #1") && history.contains("Add a test"));
+    assert!(history.contains("Task review #2"));
+}
+
+#[test]
+fn f4_from_details_opens_raw_reviewer_output_even_if_raw_mode_was_on() {
+    for raw in [false, true] {
+        let mut app = App::new();
+        let mut view = View {
+            raw,
+            focus: Focus::Log(Coder),
+            ..View::default()
+        };
+        app.update(Action::ManualReview);
+        send(
+            &mut app,
+            Reviewer,
+            Raw("original malformed response".into()),
+        );
+        send(&mut app, Reviewer, ReviewReady("{oops".into()));
+        send(&mut app, Reviewer, Completed);
+        view.key(key(F(6)), &app);
+        let details = screen(&app, &mut view, 90, 26);
+        assert!(details.contains("Invalid JSON response") && details.contains("F4 Reviewer raw"));
+        assert!(view.key(key(F(4)), &app).is_none());
+        let output = screen(&app, &mut view, 90, 26);
+        assert!(
+            output.contains("Reviewer raw") && output.contains("original malformed response"),
+            "{output}"
+        );
+        assert_eq!(view.focus, Focus::Log(Reviewer));
+        view.key(key(F(4)), &app);
+        assert!(screen(&app, &mut view, 90, 26).contains("Reviewer log"));
+    }
+}
+
+#[test]
+fn reviewer_prose_stays_unconfirmed_after_a_failed_exit() {
+    let (mut app, mut view) = sample();
+    let mut decoder = crate::codex::Decoder::new(Reviewer);
+    let line =
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"Verdict: PASS"}}"#;
+    for event in decoder.decode(line) {
+        send(&mut app, Reviewer, event);
+    }
+    let running = screen(&app, &mut view, 100, 28);
+    assert!(running.contains("Unconfirmed · Verdict: PASS"), "{running}");
+    send(&mut app, Reviewer, Failed("exit 1".into()));
+    let failed = screen(&app, &mut view, 100, 28);
+    assert!(failed.contains("Unconfirmed · Verdict: PASS"));
+    assert!(!failed.contains("Review passed") && failed.contains("Needs attention"));
+    view.key(key(F(6)), &app);
+    assert!(!screen(&app, &mut view, 100, 28).contains("Review history"));
 }

@@ -59,7 +59,7 @@ async fn run_process(
         result = async {
             tokio::try_join!(
                 async { child.wait().await.map_err(failed) },
-                read_stdout(stdout, &tx),
+                read_stdout(stdout, &tx, role),
                 read_stderr(stderr, &tx),
             )
         } => result,
@@ -67,7 +67,7 @@ async fn run_process(
 
     let event = match result {
         Ok((status, decoder, ())) if status.success() => {
-            if let Some(review) = decoder.review(role) {
+            if let Some(review) = decoder.review() {
                 let _ = tx.send(review).await;
             }
             AgentEvent::Completed
@@ -86,9 +86,13 @@ fn failed(error: io::Error) -> AgentEvent {
     AgentEvent::Failed(error.to_string())
 }
 
-async fn read_stdout(stdout: ChildStdout, tx: &Events) -> Result<codex::Decoder, AgentEvent> {
+async fn read_stdout(
+    stdout: ChildStdout,
+    tx: &Events,
+    role: AgentRole,
+) -> Result<codex::Decoder, AgentEvent> {
     let mut lines = BufReader::new(stdout).lines();
-    let mut decoder = codex::Decoder::default();
+    let mut decoder = codex::Decoder::new(role);
     while let Some(line) = lines.next_line().await.map_err(failed)? {
         if tx.send(AgentEvent::Raw(line.clone())).await.is_err() {
             return Ok(decoder);

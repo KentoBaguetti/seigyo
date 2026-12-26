@@ -67,7 +67,7 @@ fn sandbox_and_resume_arguments_follow_the_role_and_thread() {
 
 #[test]
 fn decoder_preserves_event_order_and_delta_per_process() {
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder::new(AgentRole::Reviewer);
     assert!(decoder.decode("invalid JSON").is_empty());
     assert!(matches!(
         decoder.decode(r#"{"type":"thread.started","thread_id":"abc"}"#).as_slice(),
@@ -86,14 +86,14 @@ fn decoder_preserves_event_order_and_delta_per_process() {
         Some(AgentEvent::TokensUsed(usage)) if usage.input == 0
     ));
     assert!(matches!(
-        Decoder::default().decode(line).first(),
+        Decoder::new(AgentRole::Reviewer).decode(line).first(),
         Some(AgentEvent::TokensUsed(usage)) if usage.input == 12
     ));
 }
 
 #[test]
 fn only_completed_agent_messages_can_become_a_review() {
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder::new(AgentRole::Reviewer);
     for line in [
         r#"{"type":"item.completed","item":{"type":"agent_message","text":"first"}}"#,
         r#"{"type":"item.completed","item":{"type":"agent_message","text":"last"}}"#,
@@ -102,12 +102,19 @@ fn only_completed_agent_messages_can_become_a_review() {
     ] {
         decoder.decode(line);
     }
-    assert!(
-        matches!(decoder.review(AgentRole::Reviewer), Some(AgentEvent::ReviewReady(msg)) if msg == "last")
-    );
+    assert!(matches!(decoder.review(), Some(AgentEvent::ReviewReady(msg)) if msg == "last"));
 
-    let mut coder = Decoder::default();
+    let mut coder = Decoder::new(AgentRole::Coder);
     coder.decode(r#"{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#);
-    assert!(coder.review(AgentRole::Coder).is_none());
-    assert!(Decoder::default().review(AgentRole::Reviewer).is_none());
+    assert!(coder.review().is_none());
+    assert!(Decoder::new(AgentRole::Reviewer).review().is_none());
+}
+
+#[test]
+fn malformed_final_message_cannot_reuse_a_previous_result() {
+    let mut decoder = Decoder::new(AgentRole::Reviewer);
+    let proposal = json!({"type":"item.completed","item":{"type":"agent_message","text":r#"{"verdict":"PASS","findings":""}"#}});
+    decoder.decode(&proposal.to_string());
+    decoder.decode(r#"{"type":"item.completed","item":{"type":"agent_message","text":null}}"#);
+    assert!(decoder.review().is_none());
 }
