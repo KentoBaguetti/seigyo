@@ -114,3 +114,56 @@ fn diff_review_cannot_approve_or_automatically_resume_an_unreviewable_task() {
         }
     }
 }
+
+#[test]
+fn review_history_survives_revision_and_resets_on_new_request() {
+    let mut app = coding();
+    send(&mut app, Reviewer, ReviewReady(CHANGES.into()));
+    assert!(app.workflow.history.is_empty());
+    assert_eq!(send(&mut app, Reviewer, Completed).unwrap().role, Coder);
+    send(&mut app, Coder, Completed);
+    finish(&mut app, PASS);
+    let history = &app.workflow.history;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].number, 1);
+    assert_eq!(history[0].scope, ReviewScope::Task);
+    assert_eq!(history[0].result.as_ref().unwrap().findings, "Missing test");
+    assert_eq!(history[1].number, 2);
+    assert_eq!(history[1].result.as_ref().unwrap().verdict, "PASS");
+    app.input.insert("another request");
+    app.update(Action::PromptSubmitted);
+    assert!(app.workflow.history.is_empty());
+}
+
+#[test]
+fn only_successful_reviewer_exits_record_results_and_invalid_responses_have_reasons() {
+    let mut app = App::new();
+    for event in [Failed("exit 1".into()), Cancelled] {
+        app.update(Action::ManualReview);
+        send(&mut app, Reviewer, ReviewReady(PASS.into()));
+        send(&mut app, Reviewer, event);
+        assert!(app.workflow.history.is_empty());
+    }
+    for (raw, reason) in [
+        ("", "Empty reviewer response"),
+        ("{", "Invalid JSON response"),
+        ("{}", "Expected string fields"),
+        (r#"["PASS",""]"#, "Expected a JSON object"),
+        (
+            r#"{"verdict":"OTHER","findings":""}"#,
+            "Unknown review verdict",
+        ),
+        (
+            r#"{"verdict":"CHANGES_REQUESTED","findings":" "}"#,
+            "Missing findings",
+        ),
+    ] {
+        app.update(Action::ManualReview);
+        assert!(finish(&mut app, raw).is_none());
+        let record = app.workflow.history.last().unwrap();
+        assert_eq!(record.scope, ReviewScope::Diff);
+        assert!(record.result.as_ref().unwrap_err().contains(reason));
+        assert!(app.workflow.visible_notice().unwrap().contains(reason));
+        assert!(!app.can_revise());
+    }
+}

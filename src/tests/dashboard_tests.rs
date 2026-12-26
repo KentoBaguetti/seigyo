@@ -471,3 +471,31 @@ fn expanding_a_paused_log_preserves_the_entry_and_wrapped_row() {
         }
     }
 }
+
+#[test]
+fn details_keep_both_task_reviews_after_automatic_revision() {
+    let (mut app, mut view) = sample();
+    send(
+        &mut app,
+        Reviewer,
+        ReviewReady(r#"{"verdict":"CHANGES_REQUESTED","findings":"Add a test"}"#.into()),
+    );
+    send(&mut app, Reviewer, Completed);
+    assert!(app.coder.is_running());
+    send(&mut app, Coder, Completed);
+    send(
+        &mut app,
+        Reviewer,
+        ReviewReady(r#"{"verdict":"PASS","findings":""}"#.into()),
+    );
+    send(&mut app, Reviewer, Completed);
+    view.key(key(F(6)), &app);
+    let body = screen(&app, &mut view, 80, 32);
+    assert!(body.contains("Review history"));
+    let (first, second) = body.split_once("Task review #2").unwrap();
+    assert!(first.contains("Task review #1") && first.contains("CHANGES_REQUESTED"));
+    assert!(first.contains(r#""findings": "Add a test""#));
+    assert!(second.contains(r#""verdict": "PASS""#));
+    assert!(second.contains(r#""findings": """#));
+    assert!(second.contains("Session tokens"));
+}

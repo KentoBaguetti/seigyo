@@ -5,7 +5,7 @@ use crate::{
     session::{AgentSession, AgentState},
     usage::TokenUsage,
     view::{Focus, Mode, Scroll, View},
-    workflow::{DiffReview, WorkflowStatus},
+    workflow::{DiffReview, ReviewRecord, ReviewScope, WorkflowStatus},
 };
 use ratatui::{
     Frame,
@@ -218,7 +218,7 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         if app.can_revise() {
             actions.push("F3 Revise");
         }
-        if app.workflow.visible_notice().is_some() {
+        if app.workflow.visible_notice().is_some() || !app.workflow.history.is_empty() {
             actions.push("F6 Details");
         }
         if view.focus == Focus::Prompt && !app.busy() {
@@ -574,7 +574,7 @@ Workflow
   F2          Recheck completed task with Git baseline
               Otherwise review only the current diff
   F3          Send pending findings back to coder
-  F6          Task, findings and workspace totals
+  F6          Task, review history and workspace totals
 
 Navigation
   Tab / Shift+Tab   Cycle focus
@@ -587,11 +587,65 @@ Navigation
   Esc         Back, then quit from prompt
   F1          Help · ? outside the prompt";
 
+fn review_rows(record: &ReviewRecord, width: u16) -> Vec<Line<'static>> {
+    let (icon, color) = match &record.result {
+        Ok(review) if review.verdict == "PASS" => ("✓", Color::Green),
+        Ok(_) => ("!", WARN),
+        Err(_) => ("×", Color::LightRed),
+    };
+    let scope = match record.scope {
+        ReviewScope::Task => "Task",
+        ReviewScope::Diff => "Diff",
+    };
+    let title = format!(
+        "{icon} {scope} review #{} · {}",
+        record.number, record.elapsed
+    );
+    let mut rows = wrap(&title, width, usize::MAX)
+        .0
+        .into_iter()
+        .map(|line| Line::from(line).fg(color).bold())
+        .collect::<Vec<_>>();
+    let review = match &record.result {
+        Ok(review) => review,
+        Err(reason) => {
+            let message = format!("No verdict accepted. {reason}.");
+            rows.extend(
+                wrap(&message, width, usize::MAX)
+                    .0
+                    .into_iter()
+                    .map(|line| Line::from(line).fg(color)),
+            );
+            return rows;
+        }
+    };
+    let json = serde_json::to_string_pretty(review).expect("review contains only strings");
+    for line in json.lines() {
+        let value_color = if line.starts_with("  \"verdict\"") {
+            color
+        } else {
+            Color::Reset
+        };
+        for (index, part) in wrap(line, width, usize::MAX).0.into_iter().enumerate() {
+            if index == 0
+                && let Some((key, value)) = part.split_once(": ")
+            {
+                rows.push(Line::from(vec![
+                    format!("{key}: ").fg(ACCENT),
+                    value.to_owned().fg(value_color),
+                ]));
+            } else {
+                rows.push(Line::from(part).fg(value_color));
+            }
+        }
+    }
+    rows
+}
+
 fn details(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let (title, text) = if view.mode == Mode::Help {
         (" Keyboard shortcuts ", HELP.to_owned())
     } else {
-        let tokens = app.session_tokens;
         let mut outcome = status(app).0.to_owned();
         if let Some(reason) = &app.workflow.notice {
             outcome.push_str(&format!("\n{reason}"));
@@ -606,29 +660,49 @@ fn details(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         (
             " Task details ",
             format!(
-                "{}\n\nRequest\n{}\n\nWorkspace · {}\n{}\n\nSession tokens\n{} input ({} cached) · {} output\n{} total",
-                outcome,
+                "{outcome}\n\nRequest\n{}",
                 app.workflow
                     .request
                     .as_deref()
                     .unwrap_or("No coding request yet"),
-                view.workspace.project,
-                view.workspace.changes,
-                tokens.input,
-                tokens.cached_input,
-                tokens.output,
-                tokens.input + tokens.output
             ),
         )
     };
     let block = Block::bordered().title(title).border_style(ACCENT);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let rows = wrap(&text, inner.width, usize::MAX)
+    let mut rows = wrap(&text, inner.width, usize::MAX)
         .0
         .into_iter()
         .map(Line::raw)
         .collect::<Vec<_>>();
+    if view.mode == Mode::Details {
+        let history = &app.workflow.history;
+        if !history.is_empty() {
+            rows.push(Line::default());
+            rows.push(Line::from("Review history").cyan().bold());
+            for record in history {
+                rows.push(Line::default());
+                rows.extend(review_rows(record, inner.width));
+            }
+        }
+        let tokens = app.session_tokens;
+        let totals = format!(
+            "\nWorkspace · {}\n{}\n\nSession tokens\n{} input ({} cached) · {} output\n{} total",
+            view.workspace.project,
+            view.workspace.changes,
+            tokens.input,
+            tokens.cached_input,
+            tokens.output,
+            tokens.input + tokens.output
+        );
+        rows.extend(
+            wrap(&totals, inner.width, usize::MAX)
+                .0
+                .into_iter()
+                .map(Line::raw),
+        );
+    }
     draw_rows(frame, &rows, inner, &mut view.details);
 }
 
