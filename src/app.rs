@@ -59,15 +59,20 @@ impl App {
             app.coder.log(&format!("! Profile: {diagnostic}"));
         }
         for role in [AgentRole::Coder, AgentRole::Reviewer] {
-            if let Some(id) = app.assignments.role(role).project_default()
-                && app.assignments.registry().get(id).is_none()
-            {
+            if let Some(id) = app.missing_default(role) {
                 let fallback = &app.assignments.selected(role).0.id;
                 let warning = format!("! Saved profile {id:?} is unavailable. Using {fallback}.");
                 app.session(role).log(&warning);
             }
         }
         app
+    }
+
+    pub fn missing_default(&self, role: AgentRole) -> Option<&str> {
+        self.assignments
+            .role(role)
+            .project_default()
+            .filter(|id| self.assignments.registry().get(id).is_none())
     }
 
     pub fn busy(&self) -> bool {

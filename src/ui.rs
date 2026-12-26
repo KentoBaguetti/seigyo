@@ -19,6 +19,7 @@ use unicode_segmentation::UnicodeSegmentation;
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
 const WARN: Color = Color::Yellow;
+const TWO_LOG_WIDTH: u16 = 76;
 
 fn status(app: &App) -> (&'static str, Color) {
     use WorkflowStatus::*;
@@ -182,6 +183,17 @@ fn workflow_footer(app: &App, width: u16) -> Line<'static> {
     let mut spans = vec![format!(" {label}").fg(color).bold()];
     if let Some(result) = diff_label(app) {
         spans.push(format!(" · {result}").into());
+    } else if width < TWO_LOG_WIDTH
+        && app.workflow.status == WorkflowStatus::Idle
+        && app.workflow.request.is_none()
+        && app.missing_default(Reviewer).is_some()
+    {
+        let warning = if width >= 40 {
+            " · ! Reviewer profile unavailable"
+        } else {
+            " · ! Reviewer fallback"
+        };
+        spans.push(warning.fg(WARN));
     }
     let tokens = app.session_tokens;
     let count = format!("{}/{}", app.workflow.revision_count, MAX_REVIEW_COUNT);
@@ -308,7 +320,7 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             diagram_panels(frame, app, agents);
         }
     }
-    if area.width >= 76 {
+    if area.width >= TWO_LOG_WIDTH {
         let [left, right] = Layout::horizontal([Ratio(1, 2), Ratio(1, 2)]).areas(logs);
         log_panel(frame, app, view, Coder, left);
         log_panel(frame, app, view, Reviewer, right);
