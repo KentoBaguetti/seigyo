@@ -77,9 +77,8 @@ fn project_filename_hash_is_stable() {
     assert_eq!(fnv1a("hello"), 0xa430d84680aabd0b);
 }
 
-fn git(cwd: &Path, args: &[&str]) {
-    let result = Command::new("git")
-        .current_dir(cwd)
+fn git(cwd: &Path, args: &[&str]) -> Vec<u8> {
+    let result = git_command(cwd)
         .args([
             "-c",
             "user.name=Test",
@@ -97,6 +96,36 @@ fn git(cwd: &Path, args: &[&str]) {
         result.status.success(),
         "{args:?}: {}",
         String::from_utf8_lossy(&result.stderr)
+    );
+    result.stdout
+}
+
+#[test]
+fn worktree_fixture_leaves_callers_head_and_index_unchanged() {
+    let caller = Directory::new();
+    let root = caller.0.canonicalize().unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["commit", "--allow-empty", "-m", "caller"]);
+    fs::write(root.join("marker"), "staged in caller").unwrap();
+    git(&root, &["add", "marker"]);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let staged = git(&root, &["ls-files", "--stage"]);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .env("GIT_DIR", root.join(".git"))
+        .env("GIT_WORK_TREE", &root)
+        .env("GIT_INDEX_FILE", root.join(".git/index"))
+        .args([
+            "--exact",
+            "settings::tests::branches_subdirectories_and_linked_worktrees_share_settings",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&root, &["ls-files", "--stage"]), staged);
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && report.contains("1 passed"),
+        "{report}"
     );
 }
 

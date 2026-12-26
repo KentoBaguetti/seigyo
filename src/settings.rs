@@ -96,9 +96,20 @@ fn fnv1a(key: &str) -> u64 {
     })
 }
 
+fn git_command(cwd: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(cwd);
+    #[cfg(test)]
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    command
+}
+
 fn project_directory(cwd: &Path) -> io::Result<PathBuf> {
-    let git = Command::new("git")
-        .current_dir(cwd)
+    let git = git_command(cwd)
         .env("LC_ALL", "C")
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .output()?;
