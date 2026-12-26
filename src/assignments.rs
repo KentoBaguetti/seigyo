@@ -101,7 +101,7 @@ impl Assignments {
         self.role_mut(role).session_override = None;
     }
 
-    pub fn set_project_default(
+    pub(crate) fn set_project_default(
         &mut self,
         role: AgentRole,
         id: &str,
