@@ -1,0 +1,307 @@
+use super::*;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Directory(PathBuf);
+
+impl Directory {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "seigyo-profiles-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn add(&self, file: &str, header: &str, body: &str) {
+        fs::write(self.0.join(file), format!("---\n{header}\n---\n{body}\n")).unwrap();
+    }
+
+    fn load(&self) -> Registry {
+        Registry::load(&self.0)
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn absent_personal_directory_needs_no_setup() {
+    let dir = Directory::new();
+    let missing = dir.0.join("agents");
+    let registry = Registry::load(&missing);
+    assert!(!missing.exists());
+    assert!(registry.diagnostics().is_empty());
+    assert_eq!(registry.profiles().count(), 2);
+    for (id, name) in [(CODER, "Coder"), (REVIEWER, "Reviewer")] {
+        let profile = registry.get(id).unwrap();
+        assert_eq!(profile.local.name, name);
+        assert!(profile.local.extends.is_none());
+        assert!(!profile.instructions.is_empty());
+        assert!(profile.skills.is_empty());
+    }
+    assert!(
+        !registry
+            .get(REVIEWER)
+            .unwrap()
+            .instructions
+            .contains("## Response format")
+    );
+}
+
+#[test]
+fn file_name_determines_id_and_cannot_replace_a_builtin() {
+    let dir = Directory::new();
+    dir.add("Coder.md", r#"{"name":"Different"}"#, "custom");
+    let registry = dir.load();
+    assert_eq!(registry.get("user.coder").unwrap().instructions, "custom");
+    assert_eq!(registry.get(CODER).unwrap().local.name, "Coder");
+    dir.add("Coder.md", r#"{"name":"Renamed"}"#, "edited");
+    assert_eq!(dir.load().get("user.coder").unwrap().local.name, "Renamed");
+    assert_eq!(registry.get("user.coder").unwrap().instructions, "custom");
+}
+
+#[test]
+fn three_levels_resolve_parent_first_without_affecting_siblings() {
+    let dir = Directory::new();
+    dir.add(
+        "root.md",
+        r#"{"name":"Base", "skills":["a","b","a"]}"#,
+        "Base rule",
+    );
+    dir.add(
+        "mid.md",
+        r#"{"name":"Middle","extends":"user.root","skills":["b","c"]}"#,
+        "Middle rule",
+    );
+    dir.add(
+        "child.md",
+        r#"{"name":"Child","extends":"user.mid","skills":["d","a","d"]}"#,
+        "Child rule",
+    );
+    dir.add(
+        "sibling.md",
+        r#"{"name":"Sibling","extends":"user.mid"}"#,
+        "Sibling rule",
+    );
+    let registry = dir.load();
+    assert!(registry.diagnostics().is_empty());
+    let child = registry.get("user.child").unwrap();
+    assert_eq!(child.instructions, "Base rule\n\nMiddle rule\n\nChild rule");
+    assert_eq!(child.skills, ["a", "b", "c", "d"]);
+    assert_eq!(child.local.instructions, "Child rule");
+    assert_eq!(child.local.skills, ["d", "a", "d"]);
+    let sibling = registry.get("user.sibling").unwrap();
+    assert_eq!(
+        sibling.instructions,
+        "Base rule\n\nMiddle rule\n\nSibling rule"
+    );
+    assert_eq!(sibling.skills, ["a", "b", "c"]);
+    assert_eq!(registry.get("user.root").unwrap().instructions, "Base rule");
+}
+
+#[test]
+fn extends_builtins_with_optional_body_and_namespaced_skills() {
+    let dir = Directory::new();
+    dir.add(
+        "review.md",
+        r#"{"name":"Review","extends":"builtin.reviewer","skills":["asd-ste100","plugin:check"]}"#,
+        "",
+    );
+    dir.add(
+        "rust.md",
+        r#"{"name":"Rust","extends":"builtin.coder"}"#,
+        "Check ownership.",
+    );
+    let registry = dir.load();
+    let review = registry.get("user.review").unwrap();
+    assert_eq!(
+        review.instructions,
+        registry.get(REVIEWER).unwrap().instructions
+    );
+    assert_eq!(review.skills, ["asd-ste100", "plugin:check"]);
+    assert_eq!(
+        registry.get("user.rust").unwrap().instructions,
+        format!(
+            "{}\n\nCheck ownership.",
+            registry.get(CODER).unwrap().instructions
+        )
+    );
+}
+
+#[test]
+fn multiline_json_and_markdown_keep_indentation_and_horizontal_rules() {
+    let dir = Directory::new();
+    fs::write(
+        dir.0.join("test.md"),
+        "---\r\n{\r\n  \"name\": \"日本語\"\r\n}\r\n---\r\n    code\r\n---\r\n# Next\r\n",
+    )
+    .unwrap();
+    let registry = dir.load();
+    let profile = registry.get("user.test").unwrap();
+    assert_eq!(profile.local.name, "日本語");
+    assert_eq!(profile.instructions, "    code\n---\n# Next");
+}
+
+#[test]
+fn malformed_sources_do_not_hide_valid_profiles() {
+    let dir = Directory::new();
+    dir.add("valid.md", r#"{"name":"Valid"}"#, "ok");
+    dir.add("ignore.txt", "invalid", "ignored");
+    fs::create_dir(dir.0.join("folder.md")).unwrap();
+    let invalid = [
+        "no header",
+        "---\n{}",
+        "---\n{bad}\n---",
+        "---\n{}\n---",
+        "---\n[\"a\",null,[]]\n---",
+        "---\n{\"name\":\"  \"}\n---",
+        "---\n{\"name\":\"a\",\"name\":\"b\"}\n---",
+        "---\n{\"name\":\"a\",\"sandbox\":\"workspace-write\"}\n---",
+        "---\n{\"name\":\"a\",\"skills\":[\"bad name\"]}\n---",
+        "---\n{\"name\":\"a\",\"extends\":\"../outside\"}\n---",
+    ];
+    for (i, text) in invalid.iter().enumerate() {
+        fs::write(dir.0.join(format!("bad{i}.md")), text).unwrap();
+    }
+    fs::write(dir.0.join("broken.md"), [0xff]).unwrap();
+    fs::write(dir.0.join("invalid id.md"), "invalid").unwrap();
+    let registry = dir.load();
+    assert_eq!(registry.profiles().count(), 3);
+    assert_eq!(registry.get("user.valid").unwrap().instructions, "ok");
+    assert_eq!(registry.diagnostics().len(), invalid.len() + 2);
+    for error in registry.diagnostics() {
+        assert!(error.path.is_file());
+        assert!(!error.message.is_empty());
+    }
+}
+
+#[test]
+fn cycles_and_missing_parents_report_the_file_and_full_chain() {
+    let dir = Directory::new();
+    for (id, parent) in [
+        ("a", "b"),
+        ("b", "a"),
+        ("c", "a"),
+        ("self", "self"),
+        ("x", "y"),
+        ("y", "missing"),
+    ] {
+        dir.add(
+            &format!("{id}.md"),
+            &format!(r#"{{"name":"{id}","extends":"user.{parent}"}}"#),
+            "rule",
+        );
+    }
+    let registry = dir.load();
+    assert_eq!(registry.profiles().count(), 2);
+    assert_eq!(registry.diagnostics().len(), 6);
+    for (file, chain, reason) in [
+        ("c.md", "user.c -> user.a -> user.b -> user.a", "cycle"),
+        ("self.md", "user.self -> user.self", "cycle"),
+        ("x.md", "user.x -> user.y -> user.missing", "missing parent"),
+    ] {
+        let error = registry
+            .diagnostics()
+            .iter()
+            .find(|e| e.path == dir.0.join(file))
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains(file) && error.contains(chain) && error.contains(reason),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_ids_invalidate_both_definitions_and_dependents() {
+    let first = Directory::new();
+    let second = Directory::new();
+    first.add("base.md", r#"{"name":"First"}"#, "first");
+    second.add("BASE.md", r#"{"name":"Other"}"#, "second");
+    first.add(
+        "child.md",
+        r#"{"name":"Child","extends":"user.base"}"#,
+        "child",
+    );
+    let mut sources = loader::Sources::load(&first.0);
+    sources.personal(second.0.join("BASE.md"));
+    let registry = Registry::resolve(sources);
+    assert!(registry.get("user.base").is_none());
+    assert!(registry.get("user.child").is_none());
+    assert_eq!(registry.diagnostics().len(), 3);
+    assert!(
+        registry
+            .diagnostics()
+            .iter()
+            .all(|e| e.message.contains("duplicate profile ID"))
+    );
+    assert!(
+        registry
+            .diagnostics()
+            .iter()
+            .any(|e| e.chain == ["user.child", "user.base"])
+    );
+}
+
+#[test]
+fn unreadable_directory_reports_an_error_and_retains_builtins() {
+    let dir = Directory::new();
+    let path = dir.0.join("file");
+    fs::write(&path, "").unwrap();
+    let registry = Registry::load(&path);
+    assert_eq!(registry.profiles().count(), 2);
+    assert_eq!(registry.diagnostics()[0].path, path);
+}
+
+#[test]
+fn invalid_parent_reports_each_dependent_without_affecting_other_families() {
+    let dir = Directory::new();
+    dir.add(
+        "root.md",
+        r#"{"name":"Root","skills":"not an array"}"#,
+        "broken",
+    );
+    dir.add(
+        "mid.md",
+        r#"{"name":"Middle","extends":"user.root"}"#,
+        "middle",
+    );
+    dir.add(
+        "child.md",
+        r#"{"name":"Child","extends":"user.mid"}"#,
+        "child",
+    );
+    dir.add(
+        "other.md",
+        r#"{"name":"Other","extends":"builtin.coder"}"#,
+        "valid",
+    );
+    let registry = dir.load();
+    assert!(registry.get("user.other").is_some());
+    assert_eq!(registry.diagnostics().len(), 3);
+    let child = registry
+        .diagnostics()
+        .iter()
+        .find(|e| e.path.ends_with("child.md"))
+        .unwrap();
+    assert_eq!(child.chain, ["user.child", "user.mid", "user.root"]);
+    assert!(child.message.contains("invalid JSON header"));
+    assert!(
+        registry
+            .diagnostics()
+            .iter()
+            .any(|e| e.path.ends_with("root.md"))
+    );
+    assert!(registry.get("user.child").is_none());
+}
