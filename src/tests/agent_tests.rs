@@ -9,8 +9,7 @@ async fn reviewer(script: &str, cancel: bool) -> Vec<AgentEvent> {
     let task = tokio::spawn(run_process(command, tx, rx, AgentRole::Reviewer));
     timeout(Duration::from_secs(5), async {
         let mut received = Vec::new();
-        // The channel must close after the terminal event. A detached sampler
-        // or stderr reader retaining a sender would keep this loop alive.
+        // A detached sampler or stderr reader retaining a sender would keep this loop alive.
         while let Some(event) = events.recv().await {
             if cancel && matches!(event, AgentEvent::Started) {
                 commands.send(AgentCommand::Cancel).await.unwrap();

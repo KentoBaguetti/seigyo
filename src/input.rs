@@ -9,7 +9,6 @@ pub enum Edit {
 use crossterm::event::KeyCode;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Cursor offsets always point to a grapheme boundary in the UTF-8 draft.
 #[derive(Default)]
 pub struct Input {
     pub text: String,

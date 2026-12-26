@@ -22,7 +22,6 @@ pub enum WorkflowStatus {
     NeedsManualAttention,
 }
 
-/// A separate diff check must never change the outcome of a coding request.
 pub enum DiffReview {
     Running,
     Passed,
@@ -113,7 +112,6 @@ impl Workflow {
 
     pub fn automatic_review(&mut self) -> Result<Option<String>, &'static str> {
         if self.request.is_none() {
-            // A manual review and F3 can precede the first submitted request.
             self.status = WorkflowStatus::Idle;
             self.notice = None;
             return Ok(None);
@@ -159,7 +157,6 @@ impl Workflow {
         self.latest_review = Some(message);
     }
 
-    /// Only a successful reviewer exit can apply the saved verdict.
     pub fn reviewer_completed(&mut self, coder: &AgentSession) -> Option<String> {
         let Some((raw, review)) = self.latest_review.take().and_then(|raw| {
             let review = serde_json::from_str::<Review>(&raw).ok()?;

@@ -28,7 +28,7 @@ use crate::{
     event::AgentEvent,
     usage::{ProcessUsage, TokenUsage},
 };
-/// Current state of the agent
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
     Idle,

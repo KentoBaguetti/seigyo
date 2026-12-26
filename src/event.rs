@@ -1,5 +1,5 @@
 use crate::usage::{ProcessUsage, TokenUsage};
-/// Event
+
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     Started,
