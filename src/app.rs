@@ -1,3 +1,5 @@
+use seigyo::assignments::Assignments;
+
 use crate::{
     event::{AgentEvent, AgentRequest, AgentRole},
     input::{Edit, Input},
@@ -26,6 +28,7 @@ pub enum Effect {
 }
 
 pub struct App {
+    pub assignments: Assignments,
     pub coder: AgentSession,
     pub reviewer: AgentSession,
     pub input: Input,
@@ -37,7 +40,12 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        Self {
+        Self::with_assignments(Assignments::default())
+    }
+
+    pub fn with_assignments(assignments: Assignments) -> Self {
+        let mut app = Self {
+            assignments,
             coder: AgentSession::new(),
             reviewer: AgentSession::new(),
             input: Input::default(),
@@ -45,7 +53,20 @@ impl App {
             session_tokens: TokenUsage::default(),
             timer: Timer::default(),
             should_quit: false,
+        };
+        for diagnostic in app.assignments.registry().diagnostics() {
+            app.coder.log(&format!("! Profile: {diagnostic}"));
         }
+        for role in [AgentRole::Coder, AgentRole::Reviewer] {
+            if let Some(id) = app.assignments.role(role).project_default()
+                && app.assignments.registry().get(id).is_none()
+            {
+                let fallback = &app.assignments.selected(role).0.id;
+                let warning = format!("! Saved profile {id:?} is unavailable. Using {fallback}.");
+                app.session(role).log(&warning);
+            }
+        }
+        app
     }
 
     pub fn busy(&self) -> bool {

@@ -1,3 +1,5 @@
+use std::io;
+
 use crate::profiles::{CODER, Profile, REVIEWER, Registry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +101,22 @@ impl Assignments {
         self.role_mut(role).session_override = None;
     }
 
-    pub(crate) fn validate(&self, id: &str) -> Result<(), String> {
+    pub fn set_project_default(
+        &mut self,
+        role: AgentRole,
+        id: &str,
+        save: impl FnOnce(AgentRole, &str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.validate(id).map_err(io::Error::other)?;
+        save(role, id)?;
+        *self.role_mut(role) = RoleAssignment {
+            project_default: Some(id.to_owned()),
+            session_override: None,
+        };
+        Ok(())
+    }
+
+    fn validate(&self, id: &str) -> Result<(), String> {
         self.registry
             .get(id)
             .map(|_| ())

@@ -51,3 +51,30 @@ fn invalid_saved_ids_remain_available_for_repair() {
         Some("user.missing")
     );
 }
+
+#[test]
+fn save_validates_before_writing_and_commits_only_after_success() {
+    let mut assignments = Assignments::new(Registry::default(), Some(CODER.into()), None);
+    assignments.use_for_session(Coder, REVIEWER).unwrap();
+    assignments.use_for_session(Reviewer, CODER).unwrap();
+    assert!(
+        assignments
+            .set_project_default(Coder, "user.missing", |_, _| {
+                panic!("invalid ID reached storage")
+            })
+            .is_err()
+    );
+    let failure =
+        assignments.set_project_default(Coder, CODER, |_, _| Err(io::Error::other("write failed")));
+    assert!(failure.is_err());
+    assert_eq!(assignments.role(Coder).project_default(), Some(CODER));
+    check(&assignments, Coder, REVIEWER, Source::Session);
+    assignments
+        .set_project_default(Coder, REVIEWER, |role, id| {
+            assert_eq!((role, id), (Coder, REVIEWER));
+            Ok(())
+        })
+        .unwrap();
+    check(&assignments, Coder, REVIEWER, Source::Project);
+    check(&assignments, Reviewer, CODER, Source::Session);
+}
