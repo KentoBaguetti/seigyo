@@ -1,3 +1,29 @@
+use std::time::{Duration, Instant};
+
+#[derive(Default, Debug, Clone)]
+pub struct Timer {
+    started: Option<Instant>,
+    elapsed: Duration,
+}
+
+impl Timer {
+    pub fn start(&mut self) {
+        self.started.get_or_insert_with(Instant::now);
+    }
+    pub fn stop(&mut self) {
+        if let Some(start) = self.started.take() {
+            self.elapsed += start.elapsed();
+        }
+    }
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed + self.started.map_or(Duration::ZERO, |start| start.elapsed())
+    }
+    pub fn label(&self) -> String {
+        let secs = self.elapsed().as_secs();
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+}
+
 use crate::{
     event::AgentEvent,
     usage::{ProcessUsage, TokenUsage},
@@ -17,7 +43,11 @@ pub struct AgentSession {
     pub state: AgentState,
     pub thread_id: Option<String>,
     pub activity: String,
+    pub timer: Timer,
+    pub raw: Vec<String>,
     pub logs: Vec<String>,
+    pub first_log: usize,
+    pub first_raw: usize,
     pub tokens: TokenUsage,
     pub process: Option<ProcessUsage>,
 }
@@ -27,8 +57,12 @@ impl AgentSession {
         Self {
             state: AgentState::Idle,
             thread_id: None,
-            activity: "Waiting for agent...".to_string(),
+            activity: "Waiting for a task".to_string(),
+            timer: Timer::default(),
+            raw: vec![],
             logs: Vec::new(),
+            first_log: 0,
+            first_raw: 0,
             tokens: TokenUsage::default(),
             process: None,
         }
@@ -37,9 +71,29 @@ impl AgentSession {
     pub fn is_running(&self) -> bool {
         self.state == AgentState::Running
     }
-
-    pub fn reset_tokens(&mut self) {
+    pub fn reset_request(&mut self) {
+        self.state = AgentState::Idle;
+        self.timer = Timer::default();
         self.tokens = TokenUsage::default();
+        self.activity = "Waiting for coder".into();
+        self.log("── New request ──");
+    }
+
+    pub fn log(&mut self, text: &str) {
+        let entry = if self.timer.started.is_some() {
+            format!("{}  {text}", self.timer.label())
+        } else {
+            text.to_owned()
+        };
+        Self::append(&mut self.logs, &mut self.first_log, entry);
+    }
+
+    fn append(entries: &mut Vec<String>, first: &mut usize, entry: String) {
+        if entries.len() == 100 {
+            entries.remove(0);
+            *first += 1;
+        }
+        entries.push(entry);
     }
 
     pub fn handle_event(&mut self, event: AgentEvent) {
@@ -47,26 +101,38 @@ impl AgentSession {
             AgentEvent::Started => {
                 self.state = AgentState::Running;
                 self.activity = "Codex started".to_string();
-                self.logs.push("Agent started".to_string());
+                Self::append(&mut self.logs, &mut self.first_log, "Agent started".into());
             }
 
+            AgentEvent::Raw(mut line) => {
+                if line.len() > 16384 {
+                    line.truncate(line.floor_char_boundary(16384));
+                    line.push('…');
+                }
+                Self::append(&mut self.raw, &mut self.first_raw, line);
+            }
             AgentEvent::Activity(msg) => {
+                if matches!(msg.as_str(), "Thread started" | "Agent turn completed") {
+                    return;
+                }
                 self.activity = msg.clone();
-                self.logs.push(msg);
+                self.log(&msg);
             }
 
             AgentEvent::Completed => {
                 self.state = AgentState::Completed;
                 self.process = None;
-                self.activity = "Agent completed".to_string();
-                self.logs.push("Agent completed".to_string());
+                if self.activity == "Codex started" {
+                    self.activity = "Finished without a summary".into();
+                }
+                self.log("Agent completed");
             }
 
             AgentEvent::Failed(err) => {
                 self.state = AgentState::Failed;
                 self.process = None;
                 self.activity = err.clone();
-                self.logs.push(format!("ERROR: {err}"));
+                self.log(&format!("! {err}"));
             }
 
             AgentEvent::ThreadStarted(id) => {
@@ -76,9 +142,9 @@ impl AgentSession {
 
             AgentEvent::Cancelled => {
                 self.state = AgentState::Cancelled;
+                self.activity = "Stopped by user".into();
                 self.process = None;
-                self.logs
-                    .push("Agent has been cancelled by user".to_string());
+                self.log("Cancelled by user");
             }
 
             AgentEvent::ReviewReady(_) => {}
@@ -91,9 +157,8 @@ impl AgentSession {
                 self.process = Some(usage);
             }
         }
-        // keep track of the latest 100 logs
-        if self.logs.len() > 100 {
-            self.logs.remove(0);
+        if self.state != AgentState::Running {
+            self.timer.stop();
         }
     }
 }

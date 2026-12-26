@@ -1,0 +1,252 @@
+use crate::{
+    app::{Action, App},
+    event::AgentRole,
+    input::Edit,
+    keybindings,
+    session::AgentState,
+    workspace::Workspace,
+};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{layout::Size, text::Line};
+
+#[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Focus {
+    #[default]
+    Prompt,
+    Log(AgentRole),
+}
+
+#[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Mode {
+    #[default]
+    Dashboard,
+    Expanded,
+    Tree,
+    Details,
+    Help,
+}
+
+#[derive(Default)]
+pub struct Scroll {
+    pub top: Option<usize>,
+    pub max: usize,
+    pub page: usize,
+}
+
+impl Scroll {
+    pub fn key(&mut self, key: KeyCode) {
+        use KeyCode::*;
+        let current = self.top.unwrap_or(self.max).min(self.max);
+        let next = match key {
+            Up => current.saturating_sub(1),
+            Down => current + 1,
+            PageUp => current.saturating_sub(self.page),
+            PageDown => current + self.page,
+            Home => 0,
+            End => self.max,
+            _ => return,
+        };
+        self.top = (next < self.max).then_some(next);
+    }
+}
+
+#[derive(Default)]
+pub struct LogView {
+    pub scroll: Scroll,
+    pub width: u16,
+    pub raw: bool,
+    pub first: usize,
+    pub starts: Vec<usize>,
+    anchor: Option<(usize, usize)>,
+    pub rows: Vec<Line<'static>>,
+}
+
+impl LogView {
+    // Only scrolling changes the intended entry and wrapped row. A larger
+    // panel can display earlier entries or fit the whole entry on one row.
+    fn key(&mut self, key: KeyCode) {
+        self.scroll.key(key);
+        self.anchor = self.scroll.top.and_then(|top| self.position(top));
+    }
+
+    fn position(&self, top: usize) -> Option<(usize, usize)> {
+        let index = self
+            .starts
+            .partition_point(|&start| start <= top)
+            .checked_sub(1)?;
+        Some((self.first + index, top - self.starts[index]))
+    }
+
+    pub fn restore(&mut self) {
+        let Some((entry, offset)) = self.anchor else {
+            return;
+        };
+        self.scroll.top = Some(match entry.checked_sub(self.first) {
+            Some(i) if i < self.starts.len() => {
+                let end = self.starts.get(i + 1).copied().unwrap_or(self.rows.len());
+                (self.starts[i] + offset).min(end - 1)
+            }
+            _ => 0,
+        });
+    }
+}
+
+#[derive(Default)]
+pub struct View {
+    pub resize_warning: bool,
+    pub focus: Focus,
+    pub mode: Mode,
+    pub raw: bool,
+    pub coder: LogView,
+    pub reviewer: LogView,
+    pub details: Scroll,
+    pub workspace: Workspace,
+}
+
+impl View {
+    pub fn role(&self, app: &App) -> AgentRole {
+        match self.focus {
+            Focus::Log(role) => role,
+            Focus::Prompt if app.reviewer.is_running() => AgentRole::Reviewer,
+            Focus::Prompt if app.coder.is_running() => AgentRole::Coder,
+            Focus::Prompt
+                if app.reviewer.state != AgentState::Idle
+                    && app.coder.state != AgentState::Failed =>
+            {
+                AgentRole::Reviewer
+            }
+            _ => AgentRole::Coder,
+        }
+    }
+
+    pub fn log(&mut self, role: AgentRole) -> &mut LogView {
+        match role {
+            AgentRole::Coder => &mut self.coder,
+            AgentRole::Reviewer => &mut self.reviewer,
+        }
+    }
+
+    pub fn fits(width: u16, height: u16) -> bool {
+        width >= 28 && height >= 10
+    }
+
+    pub fn event(&mut self, event: Event, app: &App, size: Size) -> Option<Action> {
+        // A resize can occur between drawing the frame and reading the key.
+        // Require both the last frame and the current terminal to fit.
+        if self.resize_warning || !Self::fits(size.width, size.height) {
+            return match event {
+                Event::Key(key) => keybindings::action(key)
+                    .filter(|action| matches!(action, Action::Quit | Action::CancelOrQuit)),
+                _ => None,
+            };
+        }
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key, app),
+            Event::Paste(text) if self.mode == Mode::Dashboard && self.focus == Focus::Prompt => {
+                let mut paste = text
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .replace('\t', "    ");
+                paste.retain(|c| c == '\n' || !c.is_control());
+                Some(Action::Edit(Edit::Paste(paste)))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn key(&mut self, key: KeyEvent, app: &App) -> Option<Action> {
+        use AgentRole::*;
+        use Focus::*;
+        use KeyCode::*;
+        use Mode::*;
+        let code = key.code;
+        if key.modifiers.contains(KeyModifiers::CONTROL) && code == Char('c') {
+            return keybindings::action(key);
+        }
+        if code == Esc {
+            if self.mode != Dashboard {
+                self.mode = Dashboard;
+            } else if self.focus != Prompt {
+                self.focus = Prompt;
+            } else {
+                return Some(Action::Quit);
+            }
+            return None;
+        }
+        if code == F(1) || (code == Char('?') && (self.focus != Prompt || self.mode != Dashboard)) {
+            self.mode = if self.mode == Help { Dashboard } else { Help };
+            self.details.top = Some(0);
+            return None;
+        }
+        if self.mode == Help {
+            self.details.key(code);
+            return None;
+        }
+        let role = self.role(app);
+        match code {
+            F(2) if !app.busy() => return keybindings::action(key),
+            F(3) if app.can_revise() => return keybindings::action(key),
+            F(6) => {
+                self.mode = if self.mode == Details {
+                    Dashboard
+                } else {
+                    Details
+                };
+                self.details.top = Some(0);
+            }
+            _ if self.mode == Details => self.details.key(code),
+            F(4) => {
+                self.raw = !self.raw;
+                self.coder.key(End);
+                self.reviewer.key(End);
+            }
+            F(5) => {
+                self.mode = if self.mode == Tree { Dashboard } else { Tree };
+                self.focus = Log(role);
+            }
+            Tab | BackTab if self.mode == Dashboard => {
+                self.focus = match (self.focus, code == BackTab) {
+                    (Prompt, false) | (Log(Reviewer), true) => Log(Coder),
+                    (Log(Coder), false) | (Prompt, true) => Log(Reviewer),
+                    _ => Prompt,
+                };
+            }
+            Tab | BackTab | Up | Down if self.mode == Tree || matches!(code, Tab | BackTab) => {
+                self.focus = Log(if role == Coder { Reviewer } else { Coder });
+            }
+            Enter if self.focus != Prompt => {
+                self.mode = if self.mode == Expanded {
+                    Dashboard
+                } else {
+                    Expanded
+                };
+            }
+            Up | Down | PageUp | PageDown | Home | End if self.focus != Prompt => {
+                self.log(role).key(code)
+            }
+            _ if self.focus != Prompt => {}
+            Enter if !app.busy() => {
+                if app.input.text().trim().is_empty() {
+                    return None;
+                }
+                self.coder.key(End);
+                self.reviewer.key(End);
+                return keybindings::action(key);
+            }
+            _ if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return match code {
+                    Left | Right | Up | Down | Home | End | Delete => {
+                        Some(Action::Edit(Edit::Navigate(code)))
+                    }
+                    Char(_) | Backspace => keybindings::action(key),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+        None
+    }
+}

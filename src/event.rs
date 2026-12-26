@@ -4,6 +4,7 @@ use crate::usage::{ProcessUsage, TokenUsage};
 pub enum AgentEvent {
     Started,
     Activity(String),
+    Raw(String),
     Completed,
     Failed(String),
     ThreadStarted(String),

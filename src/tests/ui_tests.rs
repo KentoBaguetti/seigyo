@@ -111,10 +111,13 @@ fn bottom_border_is_plain_without_usage() {
 #[test]
 fn wrapping_respects_wide_characters_and_combining_marks() {
     assert_eq!(
-        wrap_line("a猫b", 2),
-        (vec!["a".into(), "猫".into(), "b".into()], 1)
+        wrap("a猫b", 2, 5),
+        (vec!["a".into(), "猫".into(), "b".into()], 2, 1)
     );
-    assert_eq!(wrap_line("e\u{301}x", 2), (vec!["e\u{301}x".into()], 2));
+    assert_eq!(
+        wrap("e\u{301}x", 2, 4),
+        (vec!["e\u{301}x".into(), "".into()], 1, 0)
+    );
 }
 
 #[test]
@@ -126,8 +129,10 @@ fn full_prompt_row_wraps_the_cursor_to_the_next_line() {
     for _ in 0..28 {
         app.update(Action::Edit(Edit::Insert('x')));
     }
-    terminal.draw(|frame| draw(frame, &app)).unwrap();
-    let area = layout(Rect::new(0, 0, 30, 32), 2).prompt_section;
+    terminal
+        .draw(|frame| draw(frame, &app, &mut View::default()))
+        .unwrap();
+    let area = Rect::new(0, 26, 30, 4);
     assert_eq!(
         terminal.get_cursor_position().unwrap(),
         Position::new(1, area.y + 2)
@@ -137,17 +142,18 @@ fn full_prompt_row_wraps_the_cursor_to_the_next_line() {
 
 #[test]
 fn footer_shows_status_and_revision_budget_at_both_widths() {
-    let mut workflow = Workflow::default();
+    let mut app = App::new();
+    let workflow = &mut app.workflow;
     workflow.status = WorkflowStatus::Revising;
     workflow.revision_count = 1;
     for (width, expected) in [
         (60, "Revising · 1/1 automatic revisions used"),
         (22, "Revising · 1/1"),
     ] {
-        let area = Rect::new(0, 0, width, 3);
+        let area = Rect::new(0, 0, width, 1);
         let mut buffer = Buffer::empty(area);
-        workflow_footer(&workflow, width).render(area, &mut buffer);
-        let line: String = (1..width - 1).map(|x| buffer[(x, 1)].symbol()).collect();
+        workflow_footer(&app, width).render(area, &mut buffer);
+        let line: String = (1..width - 1).map(|x| buffer[(x, 0)].symbol()).collect();
         assert_eq!(line.trim_end(), expected);
     }
 }

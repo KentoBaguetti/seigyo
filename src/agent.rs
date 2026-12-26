@@ -28,7 +28,7 @@ pub async fn run_agent(tx: Events, rx: Receiver<AgentCommand>, request: AgentReq
 async fn run_process(
     mut command: Command,
     tx: Events,
-    rx: Receiver<AgentCommand>,
+    mut rx: Receiver<AgentCommand>,
     role: AgentRole,
 ) {
     command
@@ -55,11 +55,14 @@ async fn run_process(
     // Keep both readers and the sampler scoped to this task. They stop before
     // the terminal event, even if the runtime cancels the whole task.
     let result = tokio::select! {
+        // The child can close stdout before exiting. Keep cancellation available
+        // through the entire wait, including while stderr is draining.
+        Some(AgentCommand::Cancel) = rx.recv() => Err(AgentEvent::Cancelled),
         () = sample_loop(&tx, pid) => return,
         result = async {
             tokio::try_join!(
                 async { child.wait().await.map_err(failed) },
-                read_stdout(stdout, &tx, rx),
+                read_stdout(stdout, &tx),
                 read_stderr(stderr, &tx),
             )
         } => result,
@@ -86,26 +89,20 @@ fn failed(error: io::Error) -> AgentEvent {
     AgentEvent::Failed(error.to_string())
 }
 
-async fn read_stdout(
-    stdout: ChildStdout,
-    tx: &Events,
-    mut rx: Receiver<AgentCommand>,
-) -> Result<codex::Decoder, AgentEvent> {
+async fn read_stdout(stdout: ChildStdout, tx: &Events) -> Result<codex::Decoder, AgentEvent> {
     let mut lines = BufReader::new(stdout).lines();
     let mut decoder = codex::Decoder::default();
-    // As before, cancellation is accepted only while Codex stdout is open.
-    loop {
-        let line = tokio::select! {
-            Some(AgentCommand::Cancel) = rx.recv() => return Err(AgentEvent::Cancelled),
-            line = lines.next_line() => line.map_err(failed)?,
-        };
-        let Some(line) = line else { return Ok(decoder) };
+    while let Some(line) = lines.next_line().await.map_err(failed)? {
+        if tx.send(AgentEvent::Raw(line.clone())).await.is_err() {
+            return Ok(decoder);
+        }
         for event in decoder.decode(&line) {
             if tx.send(event).await.is_err() {
                 return Ok(decoder);
             }
         }
     }
+    Ok(decoder)
 }
 
 async fn read_stderr(stderr: ChildStderr, tx: &Events) -> Result<(), AgentEvent> {

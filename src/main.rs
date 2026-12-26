@@ -9,17 +9,24 @@ mod runtime;
 mod session;
 mod ui;
 mod usage;
+mod view;
 mod workflow;
+mod workspace;
+use view::View;
 
 use crate::app::{Action, App};
 use crate::runtime::Runtime;
-use crossterm::event::Event;
+use crossterm::{
+    event::{DisableBracketedPaste, EnableBracketedPaste},
+    execute,
+};
 use std::{io, time::Duration};
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal);
+    let result = execute!(io::stdout(), EnableBracketedPaste).and_then(|_| run(&mut terminal));
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -27,17 +34,22 @@ async fn main() -> io::Result<()> {
 fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let mut runtime = Runtime::default();
     let mut app = App::new();
+    let mut view = View::default();
+    let mut workspace = workspace::watch();
 
     while !app.should_quit {
         while let Some(action) = runtime.next_action() {
             dispatch(&mut app, &mut runtime, action);
         }
-        terminal.draw(|frame| ui::draw(frame, &app))?;
-
-        if crossterm::event::poll(Duration::from_millis(100))?
-            && let Event::Key(key) = crossterm::event::read()?
-            && let Some(action) = keybindings::action(key)
-        {
+        if let Ok(snapshot) = workspace.try_recv() {
+            view.workspace = snapshot;
+        }
+        terminal.draw(|frame| ui::draw(frame, &app, &mut view))?;
+        if !crossterm::event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        let event = crossterm::event::read()?;
+        if let Some(action) = view.event(event, &app, terminal.size()?) {
             dispatch(&mut app, &mut runtime, action);
         }
     }
