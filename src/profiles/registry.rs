@@ -7,6 +7,12 @@ pub struct Registry {
     diagnostics: Vec<Diagnostic>,
 }
 
+impl Default for Registry {
+    fn default() -> Self {
+        Self::resolve(Sources::builtins())
+    }
+}
+
 impl Registry {
     pub fn load(directory: &Path) -> Self {
         Self::resolve(Sources::load(directory))

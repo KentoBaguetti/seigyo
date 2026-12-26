@@ -29,7 +29,7 @@ pub(super) struct Sources {
 }
 
 impl Sources {
-    pub fn load(directory: &Path) -> Self {
+    pub fn builtins() -> Self {
         let mut sources = Self::default();
         for (id, path, text) in [
             (
@@ -45,6 +45,11 @@ impl Sources {
         ] {
             sources.insert(id.into(), path.into(), parse(text));
         }
+        sources
+    }
+
+    pub fn load(directory: &Path) -> Self {
+        let mut sources = Self::builtins();
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(e) => {

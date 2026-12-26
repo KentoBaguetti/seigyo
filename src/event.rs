@@ -1,4 +1,5 @@
 use crate::usage::{ProcessUsage, TokenUsage};
+pub use seigyo::assignments::AgentRole;
 
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
@@ -12,12 +13,6 @@ pub enum AgentEvent {
     Cancelled,
     TokensUsed(TokenUsage),
     ProcessSampled(ProcessUsage),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentRole {
-    Coder,
-    Reviewer,
 }
 
 #[derive(Debug, Clone)]
