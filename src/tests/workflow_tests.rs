@@ -167,3 +167,52 @@ fn only_successful_reviewer_exits_record_results_and_invalid_responses_have_reas
         assert!(!app.can_revise());
     }
 }
+
+#[test]
+fn manual_revision_sends_only_the_review_fields_visible_in_details() {
+    let raw = r#"{"notes":"HIDDEN_MARKER","findings":"Add \"parser\" test\nCheck input","verdict":"CHANGES_REQUESTED"}"#;
+    for scope in [ReviewScope::Task, ReviewScope::Diff] {
+        let mut app = if scope == ReviewScope::Task {
+            let mut app = coding();
+            let automatic = finish(&mut app, raw).unwrap();
+            assert!(
+                automatic
+                    .prompt
+                    .contains("Add \"parser\" test\nCheck input")
+            );
+            assert!(!automatic.prompt.contains("HIDDEN_MARKER"));
+            send(&mut app, Coder, Completed);
+            app
+        } else {
+            let mut app = App::new();
+            app.input.insert("fix parser");
+            app.update(Action::PromptSubmitted);
+            app.update(Action::BaselineCaptured(Some("abc".into())));
+            send(&mut app, Coder, ThreadStarted("same".into()));
+            send(&mut app, Coder, Failed("Build failed".into()));
+            app.update(Action::ManualReview);
+            app
+        };
+        assert!(finish(&mut app, raw).is_none());
+        let record = app.workflow.history.last().unwrap();
+        assert_eq!(record.scope, scope);
+        let shown = serde_json::to_value(record.result.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            shown,
+            serde_json::json!({
+                "verdict":"CHANGES_REQUESTED", "findings":"Add \"parser\" test\nCheck input"
+            })
+        );
+        let Some(Effect::StartAgent(request)) = app.update(Action::ManualRevision) else {
+            panic!("F3 did not start the coder");
+        };
+        assert_eq!(request.role, Coder);
+        assert!(!request.prompt.contains("HIDDEN_MARKER"));
+        let (_, payload) = request.prompt.split_once("\n\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            shown
+        );
+        assert!(!app.workflow.has_findings());
+    }
+}
