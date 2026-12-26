@@ -26,7 +26,6 @@ pub(super) fn args(role: AgentRole, prompt: String, thread_id: Option<String>) -
     args
 }
 
-/// Each Codex process starts its own cumulative token report, even on resume.
 #[derive(Default)]
 pub(super) struct Decoder {
     reported: TokenUsage,
@@ -66,7 +65,6 @@ impl Decoder {
         events
     }
 
-    /// Publish a verdict only after a successful reviewer exit.
     pub(super) fn review(self, role: AgentRole) -> Option<AgentEvent> {
         match role {
             AgentRole::Reviewer => self.latest_message.map(AgentEvent::ReviewReady),
@@ -75,13 +73,6 @@ impl Decoder {
     }
 }
 
-/// Reads the token usage from a Codex `turn.completed` event. Missing fields count as zero.
-///
-/// Parameters:
-///   - json: &Value, the parsed JSON event
-///
-/// Returns:
-///   - Option<TokenUsage>: the usage, or None when the event has no `usage` object
 fn parse_turn_usage(json: &Value) -> Option<TokenUsage> {
     let usage = json.get("usage")?.as_object()?;
     let field = |name| usage.get(name).and_then(Value::as_u64).unwrap_or(0);

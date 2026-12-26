@@ -81,7 +81,6 @@ fn read() -> Workspace {
     }
 }
 
-/// Keep Git I/O off the terminal loop. One pending update at most.
 pub fn watch() -> tokio::sync::mpsc::Receiver<Workspace> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {

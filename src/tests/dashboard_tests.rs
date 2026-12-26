@@ -313,7 +313,6 @@ fn paused_logs_hold_the_wrapped_row_until_its_entry_expires() {
         for i in 110..130 {
             append(&mut app, i);
         }
-        // The activity summary stays live even when the log is paused.
         let after = screen(&app, &mut view, 80, 24);
         let log = |text: &str| {
             text.lines()

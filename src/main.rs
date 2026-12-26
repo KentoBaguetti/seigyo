@@ -57,7 +57,6 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
 }
 
 fn dispatch(app: &mut App, runtime: &mut Runtime, mut action: Action) {
-    // Finish the baseline lookup before reading another key.
     while let Some(effect) = app.update(action) {
         let Some(next) = runtime.execute(effect) else {
             break;

@@ -273,8 +273,7 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
 
 fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let (lines, row, column) = wrap(&app.input.text, area.width - 2, app.input.cursor);
-    // Grow the diagram one row at a time so making the terminal taller
-    // never consumes existing log rows to cross a layout breakpoint.
+    // A sudden increase in diagram height would take rows away from the log.
     let diagram = if area.width < 56 {
         area.height.saturating_sub(8).min(2)
     } else {
@@ -360,7 +359,6 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     }
 }
 
-// Use terminal cells for wrapping and UTF-8 byte offsets for editing.
 fn wrap(text: &str, width: u16, cursor: usize) -> (Vec<String>, usize, u16) {
     let width = width.max(1);
     let mut lines = vec![String::new()];
@@ -528,7 +526,6 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
         frame.render_widget(Line::from(hint).dark_gray(), inner);
         return;
     }
-    // Idle frames and spinner ticks reuse the wrapped log, including raw JSON.
     if log.width != inner.width
         || log.raw != raw
         || log.first != first
@@ -635,15 +632,6 @@ fn details(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     draw_rows(frame, &rows, inner, &mut view.details);
 }
 
-/// Formats the agent's CPU, memory, and token usage to fit in a given width. Token detail is
-/// dropped before process usage as the width shrinks.
-///
-/// Parameters:
-///   - session: &AgentSession, the agent to summarize
-///   - max_width: u16, the most characters the summary may take
-///
-/// Returns:
-///   - Option<String>: the widest summary that fits, or None when there is no usage or nothing fits
 fn usage_summary(session: &AgentSession, max_width: u16) -> Option<String> {
     let process = session.process.map(|process| {
         let mib = process.rss_kib / 1024;
@@ -684,14 +672,6 @@ fn usage_summary(session: &AgentSession, max_width: u16) -> Option<String> {
     .find(|summary| summary.chars().count() <= usize::from(max_width))
 }
 
-/// Abbreviates a count with a k or M suffix, rounding before choosing the unit so values like
-/// 999,950 show as 1.0M rather than 1000.0k.
-///
-/// Parameters:
-///   - n: u64, the count to format
-///
-/// Returns:
-///   - String: the count as written, or abbreviated to one decimal place
 fn compact(n: u64) -> String {
     let thousands = (n as f64 / 100.0).round() / 10.0;
     if n < 1_000 {

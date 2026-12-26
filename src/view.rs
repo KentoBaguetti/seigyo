@@ -62,8 +62,6 @@ pub struct LogView {
 }
 
 impl LogView {
-    // Only scrolling changes the intended entry and wrapped row. A larger
-    // panel can display earlier entries or fit the whole entry on one row.
     fn key(&mut self, key: KeyCode) {
         self.scroll.key(key);
         self.anchor = self.scroll.top.and_then(|top| self.position(top));
@@ -132,7 +130,6 @@ impl View {
 
     pub fn event(&mut self, event: Event, app: &App, size: Size) -> Option<Action> {
         // A resize can occur between drawing the frame and reading the key.
-        // Require both the last frame and the current terminal to fit.
         if self.resize_warning || !Self::fits(size.width, size.height) {
             return match event {
                 Event::Key(key) => keybindings::action(key)

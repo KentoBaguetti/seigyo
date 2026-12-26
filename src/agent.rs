@@ -52,11 +52,8 @@ async fn run_process(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
-    // Keep both readers and the sampler scoped to this task. They stop before
-    // the terminal event, even if the runtime cancels the whole task.
     let result = tokio::select! {
-        // The child can close stdout before exiting. Keep cancellation available
-        // through the entire wait, including while stderr is draining.
+        // The child can close stdout before exiting.
         Some(AgentCommand::Cancel) = rx.recv() => Err(AgentEvent::Cancelled),
         () = sample_loop(&tx, pid) => return,
         result = async {
@@ -116,7 +113,6 @@ async fn read_stderr(stderr: ChildStderr, tx: &Events) -> Result<(), AgentEvent>
     Ok(())
 }
 
-/// Sample the agent's process tree until the receiver closes or the process ends.
 async fn sample_loop(tx: &Events, pid: u32) {
     let mut sampler = CpuSampler::default();
     let mut ticks = interval(Duration::from_secs(1));
