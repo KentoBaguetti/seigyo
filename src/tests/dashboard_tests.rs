@@ -124,7 +124,11 @@ fn logs_open_independently_under_their_agents_and_preserve_the_draft() {
             both.contains("coder-only") && both.contains("reviewer-only"),
             "{both}"
         );
-        assert!(both.find("coder-only").unwrap() < both.find(" Reviewer  ").unwrap());
+        let reviewer_status = both
+            .lines()
+            .find(|line| line.contains("Reviewer") && line.contains("Running"))
+            .unwrap();
+        assert!(both.find("coder-only").unwrap() < both.find(reviewer_status).unwrap());
         assert!(both.find("reviewer-only").unwrap() > both.find("▾ Reviewer log").unwrap());
         view.key(key(BackTab), &app);
         view.key(key(Left), &app);
@@ -159,6 +163,56 @@ fn hiding_logs_makes_room_for_a_longer_draft_without_losing_it() {
     let open = screen(&app, &mut view, 80, 24);
     assert!(!open.contains("first") && open.contains("eighth"));
     assert_eq!(app.input.text(), draft);
+}
+
+#[test]
+fn outlined_logs_show_at_most_fourteen_rows_and_scroll_independently() {
+    let mut app = App::new();
+    let mut view = View::default();
+    for i in 0..40 {
+        app.coder.log(&format!("code-{i:02}"));
+        app.reviewer.log(&format!("review-{i:02}"));
+    }
+    let check_box = |screen: &str, label: &str, prefix: &str| {
+        let mut lines = screen
+            .lines()
+            .map(|line| line.trim().trim_start_matches('┃').trim_start())
+            .skip_while(|line| !line.contains(label));
+        let title = lines.next().unwrap();
+        assert!(title.starts_with('┌') && title.ends_with('┐'));
+        for _ in 0..14 {
+            let row = lines.next().unwrap();
+            assert!(
+                row.starts_with('│') && row.contains(prefix) && row.ends_with('│'),
+                "{row}"
+            );
+        }
+        let bottom = lines.next().unwrap();
+        assert!(bottom.starts_with('└') && bottom.ends_with('┘'));
+    };
+    view.key(key(Tab), &app);
+    view.key(key(Right), &app);
+    let single = screen(&app, &mut view, 80, 60);
+    check_box(&single, "▾ Coder log", "code-");
+    assert!(single.contains("code-26") && !single.contains("code-25"));
+    view.key(key(Tab), &app);
+    view.key(key(Right), &app);
+    let both = screen(&app, &mut view, 80, 60);
+    check_box(&both, "▾ Coder log", "code-");
+    check_box(&both, "▾ Reviewer log", "review-");
+    view.key(key(Up), &app);
+    let paused = screen(&app, &mut view, 80, 60);
+    assert!(paused.contains("review-25") && !paused.contains("review-39"));
+    assert!(paused.contains("code-39") && !paused.contains("code-25"));
+    view.key(key(PageUp), &app);
+    assert!(screen(&app, &mut view, 80, 60).contains("review-12"));
+    view.key(key(Home), &app);
+    assert!(screen(&app, &mut view, 80, 60).contains("review-00"));
+    view.key(key(End), &app);
+    assert_eq!(screen(&app, &mut view, 80, 60), both);
+    view.key(key(Enter), &app);
+    let full = screen(&app, &mut view, 80, 60);
+    assert!(full.contains("review-00") && full.contains("review-39"));
 }
 
 #[test]

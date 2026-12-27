@@ -23,7 +23,7 @@ Run `cargo run --locked` from a Git checkout with Codex configured. Enter sends 
 | Ctrl+C | Cancel the active agent or quit when idle. |
 | Esc | Return to the dashboard, return focus to the prompt or quit from the prompt. |
 
-Each agent starts with a one-line log summary. From the prompt, press Tab for Coder or Shift+Tab for Reviewer, then Space to show the log. Open both to split the available rows. Press Space again to hide a log. Both agents keep collecting output while their logs are hidden. Esc returns focus to the prompt.
+Each agent starts with a one-line log summary. From the prompt, press Tab for Coder or Shift+Tab for Reviewer, then Space to show the log. Each open log shows up to 14 lines inside its border. Open both to split the available rows. Use ↑ / ↓ or PgUp / PgDn to scroll, End to follow new output, or Enter for the full-screen view. Press Space again to hide a log. Both agents keep collecting output while their logs are hidden. Esc returns focus to the prompt.
 
 The minimum size is 28×10. While the resize warning is visible, Seigyo preserves the draft and ignores input except Ctrl+C and Esc.
 

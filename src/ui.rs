@@ -12,7 +12,7 @@ use ratatui::{
     layout::{Constraint::*, Layout, Margin, Rect},
     style::{Color, Stylize},
     text::{Line, Span},
-    widgets::{Block, Paragraph},
+    widgets::{Block, Borders, Paragraph},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -22,6 +22,7 @@ const WARN: Color = Color::Yellow;
 const WIDE_FOOTER: u16 = 76;
 const DIAGRAM_HEIGHT: u16 = 7;
 const LOG_PREVIEW_ROWS: u16 = 2;
+const MAX_LOG_ROWS: u16 = 14;
 
 fn status(app: &App) -> (&'static str, Color) {
     use WorkflowStatus::*;
@@ -310,18 +311,25 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         .unwrap_or_default();
     let notice = preview.len().min(if area.height < 12 { 1 } else { 2 }) as u16;
     let open = u16::from(view.coder.open) + u16::from(view.reviewer.open);
+    // An open Coder log carries the handoff arrow on its bottom border.
+    let diagram_height = DIAGRAM_HEIGHT - u16::from(view.coder.open);
+    let log_height = 2 + (LOG_PREVIEW_ROWS + 1) * open;
     let prompt = if area.height < 10 {
         1
     } else {
         // Keep both log titles and the prompt borders when the draft grows.
         let room = area
             .height
-            .saturating_sub(notice + DIAGRAM_HEIGHT + 2 + LOG_PREVIEW_ROWS * open + 2);
+            .saturating_sub(notice + diagram_height + log_height + 2);
         2 + (lines.len().min(8) as u16).min(room.max(1))
     };
     let [panels, info, input] =
         Layout::vertical([Min(4), Length(notice), Length(prompt)]).areas(area);
-    diagram_panels(frame, app, view, panels, open);
+    let diagram = panels
+        .height
+        .saturating_sub(log_height)
+        .clamp(2, diagram_height);
+    diagram_panels(frame, app, view, panels, diagram);
     if !preview.is_empty() {
         let prefix = if app.busy() {
             " Findings "
@@ -402,18 +410,14 @@ pub(crate) fn wrap(text: &str, width: u16, cursor: usize) -> (Vec<String>, usize
     (lines, position.0, position.1)
 }
 
-fn diagram_panels(frame: &mut Frame, app: &App, view: &mut View, area: Rect, open: u16) {
+fn diagram_panels(frame: &mut Frame, app: &App, view: &mut View, area: Rect, diagram: u16) {
     let gutter = area.width >= 56;
     let inner = area.inner(Margin {
         horizontal: if gutter { 5 } else { 0 },
         vertical: 0,
     });
-    // Grow the diagram one row at a time so a resize never shrinks an open log.
-    let diagram = inner
-        .height
-        .saturating_sub(2 + LOG_PREVIEW_ROWS * open)
-        .clamp(2, DIAGRAM_HEIGHT);
     let status_height = diagram / 2;
+    // The title uses the top border. Each open log needs one more row for its bottom border.
     let rows = inner.height - diagram - 2;
     let coder_rows = match (view.coder.open, view.reviewer.open) {
         (true, true) => rows / 2,
@@ -425,12 +429,13 @@ fn diagram_panels(frame: &mut Frame, app: &App, view: &mut View, area: Rect, ope
     } else {
         0
     };
+    let log_height = |extra: u16| Length((1 + extra).min(MAX_LOG_ROWS + 2));
     let [coder, coder_log, handoff, reviewer, reviewer_log, _] = Layout::vertical([
         Length(status_height),
-        Length(1 + coder_rows),
+        log_height(coder_rows),
         Length(diagram % 2),
         Length(status_height),
-        Length(1 + reviewer_rows),
+        log_height(reviewer_rows),
         Min(0),
     ])
     .areas(inner);
@@ -457,6 +462,11 @@ fn diagram_panels(frame: &mut Frame, app: &App, view: &mut View, area: Rect, ope
         WARN
     } else {
         MUTED
+    };
+    let handoff = if view.coder.open && coder_log.height >= 3 && handoff.is_empty() {
+        Rect::new(coder_log.x, coder_log.bottom() - 1, coder_log.width, 1)
+    } else {
+        handoff
     };
     frame.render_widget(Line::from("▼").centered().fg(down), handoff);
     if !gutter || status_height < 3 {
@@ -554,7 +564,7 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
         ""
     };
     let color = if focused { ACCENT } else { Color::Reset };
-    let inner = if view.mode == Mode::Dashboard {
+    let title = if view.mode == Mode::Dashboard {
         let arrow = if log.open { "▾" } else { "▸" };
         let mut title = Line::from(vec![
             format!(" {arrow} {} {label}{paused}", name(role)).fg(color),
@@ -568,28 +578,28 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
         {
             title.push_span(format!(" · {warning}").fg(WARN));
         }
-        if !log.open || area.height > 1 {
-            frame.render_widget(title, area);
-        }
         if !log.open {
+            frame.render_widget(title, area);
             return;
         }
-        // At minimum height the only available row shows the latest output.
-        let skip = u16::from(area.height > 1);
-        Rect::new(
-            area.x + 1,
-            area.y + skip,
-            area.width - 2,
-            area.height - skip,
-        )
+        title.push_span(" ");
+        title
     } else {
-        let block = Block::bordered()
-            .title(format!(" {} {label}{paused} ", name(role)).fg(color))
-            .border_style(if focused { ACCENT } else { MUTED });
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        inner
+        Line::from(format!(" {} {label}{paused} ", name(role)).fg(color))
     };
+    // Always leave at least one output row on very short dashboards.
+    let mut block = Block::default().border_style(if focused { ACCENT } else { MUTED });
+    let mut borders = Borders::LEFT | Borders::RIGHT;
+    if area.height >= 2 {
+        borders |= Borders::TOP;
+        block = block.title(title);
+    }
+    if area.height >= 3 {
+        borders |= Borders::BOTTOM;
+    }
+    let block = block.borders(borders);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
     draw_log_rows(frame, view.log_mut(role), session, role, raw, inner);
 }
 
@@ -681,7 +691,7 @@ Workflow
 
 Navigation
   Tab / Shift+Tab   Cycle focus
-  Space       Open or hide log below agent
+  Space       Open or hide log (up to 14 rows)
   ← / →       Close / open focused log
   Enter       Full screen / restore focused log
   ↑ ↓         Scroll focused log or select in tree
