@@ -30,6 +30,7 @@ pub(super) struct Decoder {
     role: AgentRole,
     reported: TokenUsage,
     latest_message: Option<String>,
+    pub turn_incomplete: bool,
 }
 
 impl Decoder {
@@ -38,6 +39,7 @@ impl Decoder {
             role,
             reported: TokenUsage::default(),
             latest_message: None,
+            turn_incomplete: false,
         }
     }
 
@@ -48,11 +50,14 @@ impl Decoder {
         let mut events = Vec::with_capacity(2);
         match json["type"].as_str() {
             Some("thread.started") => {
+                self.turn_incomplete = true;
                 if let Some(id) = json["thread_id"].as_str() {
                     events.push(AgentEvent::ThreadStarted(id.to_owned()));
                 }
             }
+            Some("turn.started" | "turn.failed") => self.turn_incomplete = true,
             Some("turn.completed") => {
+                self.turn_incomplete = false;
                 if let Some(usage) = parse_turn_usage(&json) {
                     events.push(AgentEvent::TokensUsed(new_tokens(
                         &mut self.reported,

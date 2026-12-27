@@ -145,3 +145,24 @@ async fn simulated_codex_receives_the_exact_copy_only_on_a_fresh_thread() {
         }
     }
 }
+
+#[tokio::test]
+async fn incomplete_first_turn_cannot_publish_a_review_even_on_exit_zero() {
+    for last in ["turn.started", "turn.failed"] {
+        let events = reviewer(
+            &format!(
+                r#"echo '{{"type":"thread.started","thread_id":"fresh"}}'
+echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"verdict"}}}}'
+echo '{{"type":"{last}"}}'"#
+            ),
+            false,
+        )
+        .await;
+        assert!(matches!(events.last(), Some(AgentEvent::Failed(_))));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ReviewReady(_) | AgentEvent::Completed))
+        );
+    }
+}

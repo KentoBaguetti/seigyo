@@ -91,6 +91,9 @@ async fn run_process(
     };
 
     let event = match result {
+        Ok((status, decoder, ())) if status.success() && decoder.turn_incomplete => {
+            AgentEvent::Failed("Codex exited before a successful turn".into())
+        }
         Ok((status, decoder, ())) if status.success() => {
             if let Some(review) = decoder.review() {
                 let _ = tx.send(review).await;
