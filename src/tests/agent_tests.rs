@@ -8,6 +8,10 @@ async fn reviewer(script: &str, cancel: bool) -> Vec<AgentEvent> {
 async fn agent(role: AgentRole, script: &str, cancel: bool) -> Vec<AgentEvent> {
     let mut command = Command::new("/bin/sh");
     command.args(["-c", script]);
+    collect_events(command, role, cancel).await
+}
+
+async fn collect_events(command: Command, role: AgentRole, cancel: bool) -> Vec<AgentEvent> {
     let (tx, mut events) = mpsc::channel(10);
     let (commands, rx) = mpsc::channel(1);
     let task = tokio::spawn(run_process(command, tx, rx, role));
@@ -191,5 +195,40 @@ async fn zero_exit_without_a_completed_turn_cannot_advance_either_role() {
                 ))
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn lone_hyphen_is_literal_on_fresh_and_resumed_threads() {
+    for (resume, instructions, prompt, expected) in [
+        (false, "", "-", "-"),
+        (true, "rule", "-", "-"),
+        (false, "rule", "-", ""),
+        (true, "rule", "--help", ""),
+    ] {
+        let profile = crate::launch::LaunchProfile {
+            id: "user.test".into(),
+            instructions: instructions.into(),
+            skills: vec![],
+        };
+        let args = launch_args(
+            AgentRequest {
+                role: AgentRole::Coder,
+                prompt: prompt.into(),
+                thread_id: resume.then(|| "prior".into()),
+            },
+            &profile,
+        );
+        let mut command = Command::new("/bin/sh");
+        let script = r#"
+            test "$(cat; printf x)" = "${0}x" || exit 1
+            echo '{"type":"turn.completed"}'
+        "#;
+        command.args(["-c", script, expected]).args(args);
+        let events = collect_events(command, AgentRole::Coder, false).await;
+        assert!(
+            matches!(events.last(), Some(AgentEvent::Completed)),
+            "{events:?}"
+        );
     }
 }

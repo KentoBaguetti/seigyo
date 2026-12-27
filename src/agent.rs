@@ -5,7 +5,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStderr, ChildStdout, Command},
     sync::mpsc::{Receiver, Sender},
     time::{MissedTickBehavior, interval},
@@ -56,8 +56,17 @@ async fn run_process(
     mut rx: Receiver<AgentCommand>,
     role: AgentRole,
 ) {
+    let lone_hyphen = command
+        .as_std()
+        .get_args()
+        .last()
+        .is_some_and(|arg| arg == "-");
     command
-        .stdin(Stdio::null())
+        .stdin(if lone_hyphen {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -72,6 +81,12 @@ async fn run_process(
         }
     };
 
+    if let Some(mut input) = child.stdin.take()
+        && let Err(error) = input.write_all(b"-").await
+    {
+        let _ = tx.send(failed(error)).await;
+        return;
+    }
     let _ = tx.send(AgentEvent::Started).await;
     let pid = child.id().expect("new child has a process ID");
     let stdout = child.stdout.take().expect("piped stdout");
