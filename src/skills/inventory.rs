@@ -1,6 +1,6 @@
 use super::Skill;
 use serde_json::{Value, json};
-use std::{process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
@@ -8,13 +8,39 @@ use tokio::{
 };
 
 pub(super) async fn discover() -> Result<Vec<Skill>, String> {
-    timeout(Duration::from_secs(15), query(Command::new("codex")))
+    discover_with(Command::new("codex")).await
+}
+
+pub(super) async fn validate(home: &Path, name: &str) -> Result<(), String> {
+    let codex_home = home.join(".codex");
+    std::fs::create_dir(&codex_home).map_err(|e| e.to_string())?;
+    let mut command = Command::new("codex");
+    command
+        .current_dir(home)
+        .env("HOME", home)
+        .env("CODEX_HOME", codex_home);
+    let skills = discover_with(command).await?;
+    let manifest = home.join(".agents/skills").join(name).join("SKILL.md");
+    if !skills
+        .iter()
+        .any(|s| s.enabled && s.name == name && Path::new(&s.path) == manifest)
+    {
+        return Err(format!("Codex did not recognize the staged copy of {name}"));
+    }
+    Ok(())
+}
+
+async fn discover_with(command: Command) -> Result<Vec<Skill>, String> {
+    timeout(Duration::from_secs(15), query(command))
         .await
         .map_err(|_| "Codex skill discovery timed out".to_owned())?
 }
 
 async fn query(mut command: Command) -> Result<Vec<Skill>, String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = match command.as_std().get_current_dir() {
+        Some(path) => path.to_owned(),
+        None => std::env::current_dir().map_err(|e| e.to_string())?,
+    };
     let mut child = command
         .arg("app-server")
         .kill_on_drop(true)

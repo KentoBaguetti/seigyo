@@ -303,6 +303,16 @@ fn changing_just_the_selected_copy_invalidates_the_thread() {
     }
 }
 
+async fn accepted(home: &std::path::Path, name: &str) -> Result<(), String> {
+    assert!(
+        home.join(".agents/skills")
+            .join(name)
+            .join("SKILL.md")
+            .is_file()
+    );
+    Ok(())
+}
+
 fn preview(app: &mut App, git: bool, source: &str) {
     for input in [
         Action::Source(git),
@@ -340,8 +350,8 @@ async fn installs_require_confirmation_and_verified_copies_survive_partial_failu
         panic!()
     };
     assert_eq!(plan.destination, destination.join("alpha"));
-    let path = install::run(plan.clone()).await.unwrap();
-    assert!(install::run(plan).await.is_err());
+    let path = install::run(plan.clone(), accepted).await.unwrap();
+    assert!(install::run(plan, accepted).await.is_err());
     setup(
         &mut app,
         Action::Report(Report {
@@ -354,7 +364,7 @@ async fn installs_require_confirmation_and_verified_copies_survive_partial_failu
     let Some(Effect::Skills(Job::Install(plan))) = setup(&mut app, Action::Confirm) else {
         panic!()
     };
-    let failed = install::run(plan).await;
+    let failed = install::run(plan, accepted).await;
     assert!(failed.is_err());
     setup(
         &mut app,
@@ -420,7 +430,7 @@ async fn git_install_reads_the_selected_directory_without_repository_metadata() 
     let Some(Effect::Skills(Job::Install(mut plan))) = setup(&mut app, Action::Confirm) else {
         panic!()
     };
-    let path = install::run(plan.clone()).await.unwrap();
+    let path = install::run(plan.clone(), accepted).await.unwrap();
     assert!(fs::read_to_string(&path).unwrap().ends_with("From Git"));
     assert!(!plan.destination.join(".git").exists());
     setup(
@@ -432,7 +442,7 @@ async fn git_install_reads_the_selected_directory_without_repository_metadata() 
     );
     assert!(!app.skills.open());
     plan.source = format!("{}#../outside", repo.display());
-    assert!(install::run(plan).await.is_err());
+    assert!(install::run(plan, accepted).await.is_err());
 }
 
 #[test]
@@ -524,12 +534,15 @@ async fn local_install_rejects_links_and_cleans_up_failed_copies() {
     .unwrap();
     std::os::unix::fs::symlink(dir.0.join("unrelated"), source.join("link")).unwrap();
     let destination = dir.0.join("skills/demo");
-    let result = install::run(Install {
-        name: "demo".into(),
-        git: false,
-        source: source.to_string_lossy().into_owned(),
-        destination: destination.clone(),
-    })
+    let result = install::run(
+        Install {
+            name: "demo".into(),
+            git: false,
+            source: source.to_string_lossy().into_owned(),
+            destination: destination.clone(),
+        },
+        accepted,
+    )
     .await;
     assert!(result.is_err());
     assert!(!destination.exists());
@@ -594,5 +607,71 @@ fn install_refresh_reopens_stale_paths_but_keeps_valid_choices_and_omissions() {
             assert_eq!(app.skills.choices["a"], None);
         }
         assert!(!app.skills.open());
+    }
+}
+
+#[tokio::test]
+async fn rejected_stage_leaves_no_install_and_a_retry_publishes_only_validated_files() {
+    let dir = Temp::new();
+    let source = dir.0.join("source");
+    fs::create_dir(&source).unwrap();
+    let manifest = source.join("SKILL.md");
+    let invalid = "---\nname: demo\n---\nMissing description";
+    fs::write(&manifest, invalid).unwrap();
+    let plan = Install {
+        name: "demo".into(),
+        git: false,
+        source: source.to_string_lossy().into_owned(),
+        destination: dir.0.join("skills/demo"),
+    };
+    let mut staged_home = PathBuf::new();
+    let rejected = install::run(plan.clone(), async |home, name| {
+        staged_home = home.to_owned();
+        let copy = home.join(".agents/skills").join(name).join("SKILL.md");
+        assert_eq!(fs::read_to_string(copy).unwrap(), invalid);
+        assert!(!plan.destination.exists());
+        Err("missing description".into())
+    })
+    .await;
+    assert_eq!(rejected.unwrap_err(), "missing description");
+    assert!(!staged_home.exists());
+    assert!(!plan.destination.exists());
+
+    let valid = "---\nname: demo\ndescription: valid\n---\nValidated";
+    fs::write(&manifest, valid).unwrap();
+    let path = install::run(plan.clone(), async |home, name| {
+        accepted(home, name).await?;
+        assert!(!plan.destination.exists());
+        fs::write(&manifest, invalid).unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), valid);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_directory_link_is_rejected_before_canonicalization() {
+    let dir = Temp::new();
+    let source = dir.0.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: demo\ndescription: test\n---\nTest",
+    )
+    .unwrap();
+    let alias = dir.0.join("alias");
+    std::os::unix::fs::symlink(source, &alias).unwrap();
+    for suffix in ["", "/", "/."] {
+        let plan = Install {
+            name: "demo".into(),
+            git: false,
+            source: format!("{}{suffix}", alias.display()),
+            destination: dir.0.join("skills/demo"),
+        };
+        let error = install::run(plan.clone(), accepted).await.unwrap_err();
+        assert!(error.contains("links are not supported"));
+        assert!(!plan.destination.exists());
     }
 }

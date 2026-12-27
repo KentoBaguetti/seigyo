@@ -51,7 +51,7 @@ impl Report {
 
 pub async fn execute(job: Job) -> Report {
     let installation = match job {
-        Job::Install(plan) => Some(install::run(plan).await),
+        Job::Install(plan) => Some(install::run(plan, inventory::validate).await),
         Job::Discover => None,
         Job::Cancel => unreachable!(),
     };
