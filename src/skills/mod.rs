@@ -100,7 +100,7 @@ struct Row {
 pub struct Setup {
     pub choices: Choices,
     pub directory: Option<PathBuf>,
-    unavailable: BTreeMap<String, String>,
+    expected_paths: BTreeMap<String, String>,
     skip_all: bool,
     screen: Screen,
     rows: Vec<Row>,
@@ -156,6 +156,17 @@ impl Setup {
     }
 
     fn receive(&mut self, report: Report, assignments: &Assignments) {
+        if let Screen::Installing(plan) = &self.screen {
+            let path = match &report.installation {
+                Some(Ok(path)) => path.clone(),
+                _ => plan
+                    .destination
+                    .join("SKILL.md")
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+            self.expected_paths.insert(plan.name.clone(), path);
+        }
         let mut skills = match report.inventory {
             Err(error) => {
                 let error = match report.installation {
@@ -176,7 +187,7 @@ impl Setup {
             {
                 return true;
             }
-            self.unavailable.insert(name.clone(), path.clone());
+            self.expected_paths.insert(name.clone(), path.clone());
             false
         });
         self.rows = self.unresolved(assignments);
@@ -195,49 +206,38 @@ impl Setup {
         }
         skills.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
         skills.dedup_by(|a, b| a.name == b.name && a.path == b.path && a.enabled == b.enabled);
-        if let Screen::Installing(plan) = &self.screen {
-            match report.installation {
-                Some(Ok(path))
-                    if skills
-                        .iter()
-                        .any(|s| s.name == plan.name && s.path == path && s.enabled) =>
-                {
-                    self.choices.insert(plan.name.clone(), Some(path));
-                }
-                Some(Err(error)) => self.message = format!("{}: {error}", plan.name),
-                _ => {
-                    self.message = format!(
-                        "{} was copied but Codex did not enable that copy. Check the destination and retry.",
-                        plan.name
-                    )
-                }
-            }
-        }
         for row in &mut self.rows {
             row.copies = skills
                 .iter()
                 .filter(|s| s.name == row.name)
                 .cloned()
                 .collect();
-            if matches!(&self.screen, Screen::Installing(plan) if plan.name == row.name) {
+            let installing =
+                matches!(&self.screen, Screen::Installing(plan) if plan.name == row.name);
+            if installing && let Some(Err(error)) = &report.installation {
+                self.message = format!("{}: {error}", row.name);
                 continue;
             }
             let mut enabled = row.copies.iter().filter(|s| s.enabled);
-            if let (Some(skill), None) = (enabled.next(), enabled.next())
-                && self
-                    .unavailable
-                    .get(&row.name)
-                    .is_none_or(|old| old == &skill.path)
-            {
+            let selected = match self.expected_paths.get(&row.name) {
+                Some(path) => enabled.find(|s| s.path == *path),
+                None => enabled.next().filter(|_| enabled.next().is_none()),
+            };
+            if let Some(skill) = selected {
                 self.choices
                     .insert(row.name.clone(), Some(skill.path.clone()));
+            } else if installing {
+                self.message = format!(
+                    "{} was copied but Codex did not enable that copy. Check the destination and retry.",
+                    row.name
+                );
             }
         }
         self.advance();
     }
 
     fn advance(&mut self) {
-        self.unavailable
+        self.expected_paths
             .retain(|name, _| !self.choices.contains_key(name));
         self.rows
             .retain(|row| !self.choices.contains_key(&row.name));

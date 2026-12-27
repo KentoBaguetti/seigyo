@@ -675,3 +675,62 @@ async fn selected_directory_link_is_rejected_before_canonicalization() {
         assert!(!plan.destination.exists());
     }
 }
+
+#[test]
+fn unverified_install_requires_consent_for_a_replacement_after_retry_or_resubmission() {
+    let dir = Temp::new();
+    let confirmed = "/user/demo/SKILL.md";
+    let other = "/repo/demo/SKILL.md";
+    for outcome in ["disabled", "offline", "interrupted"] {
+        for cancel in [false, true] {
+            for restored in [false, true] {
+                let mut app = App::with_assignments(dir.assignments(&["demo"], "rule"));
+                app.skills.directory = Some("/user".into());
+                app.input.insert("draft");
+                setup(&mut app, Action::Check);
+                setup(&mut app, inventory(vec![]));
+                preview(&mut app, false, "/source");
+                setup(&mut app, Action::Confirm);
+                let mut original = skill("demo", confirmed);
+                original.enabled = false;
+                setup(
+                    &mut app,
+                    Action::Report(match outcome {
+                        "interrupted" => Report::interrupted(),
+                        "offline" => Report {
+                            installation: Some(Ok(confirmed.into())),
+                            inventory: Err("offline".into()),
+                        },
+                        _ => Report {
+                            installation: Some(Ok(confirmed.into())),
+                            inventory: Ok(vec![original.clone()]),
+                        },
+                    }),
+                );
+                assert!(app.skills.open());
+                assert!(app.skills.choices.is_empty());
+                let effect = if cancel {
+                    setup(&mut app, Action::Cancel);
+                    app.update(AppAction::PromptSubmitted)
+                } else {
+                    setup(&mut app, Action::Retry)
+                };
+                assert_eq!(effect, Some(Effect::Skills(Job::Discover)));
+                original.enabled = restored;
+                setup(&mut app, inventory(vec![original, skill("demo", other)]));
+                if !restored {
+                    assert!(matches!(app.skills.screen, Screen::Choose));
+                    assert!(app.skills.choices.is_empty());
+                    assert_eq!(app.update(AppAction::PromptSubmitted), None);
+                    setup(&mut app, Action::Select);
+                }
+                assert!(!app.skills.open());
+                assert_eq!(
+                    app.skills.choices["demo"].as_deref(),
+                    Some(if restored { confirmed } else { other })
+                );
+                assert_eq!(app.input.text(), "draft");
+            }
+        }
+    }
+}
