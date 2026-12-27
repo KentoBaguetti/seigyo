@@ -34,3 +34,24 @@ Press F6 to see the review history for the current request. Use the arrow keys o
 Git counts refresh about every four seconds. Tracked line totals compare the working tree with HEAD and include pre-existing edits. New untracked files count separately. Session tokens include input and output across requests. Cached input is already part of input. Agent totals reset for each new request. Timers count active time.
 
 Prompt history and each agent's readable and raw logs stay in memory, with up to 100 entries each. Raw lines are clipped at 16 KiB.
+
+## Profiles and skill setup
+
+Seigyo loads personal profiles from `~/.config/seigyo/agents/` and reads project defaults from `~/.config/seigyo/projects/`. Without settings, it uses the built-in Coder and Reviewer. Profile selection controls and editing are planned for later releases.
+
+Each Markdown file can contain up to 32 KiB, including its JSON header. Resolved instructions can contain up to 64 KiB, including the two newlines between nonempty parent and child rules. Seigyo counts UTF-8 bytes. A NUL byte or an exceeded limit makes that profile and its descendants unavailable. Seigyo reports the error and keeps unrelated profiles available.
+
+At startup, Seigyo checks the selected profiles with the local Codex app server. It skips discovery when neither role names a skill. A single enabled copy needs no user input. For other cases, use the setup screen.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓, Enter | Select an exact copy from the listed paths. PgUp and PgDn scroll long details. |
+| L / G | Supply a local skill directory or a Git repository for the selected missing skill. |
+| Enter, then Y | Preview the source and destination, then confirm installation for your user account. |
+| R | Check availability again after a failure or after enabling a skill in Codex. |
+| C | Continue without the listed unavailable skills for this session. Resolve duplicate names first. If discovery failed, this skips all profile skill references. |
+| Esc | Back out of the install preview or cancel setup. The draft stays intact. Submit again to reopen setup. |
+
+Install only trusted skills. A local directory must contain a `SKILL.md` with a matching `name:` field. For Git, enter an HTTPS URL or an absolute repository path. Append `#path/to/skill` to select a subdirectory. Seigyo copies the selected directory to `~/.agents/skills/<name>/`, excludes Git metadata, rejects links and special files, and never replaces an existing directory. It checks the installed copy with Codex before using it. Canceling setup does not remove confirmed installations.
+
+Each task keeps the same profiles and exact skill paths through review, revision and manual retries. Seigyo sends the instructions and links when a thread starts. Resumed turns rely on the existing conversation. A failed or cancelled first turn requires a fresh thread on the next attempt. Selecting a skill requests its use. Codex decides whether to run it.
