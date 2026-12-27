@@ -22,6 +22,9 @@ pub(super) fn args(role: AgentRole, prompt: String, thread_id: Option<String>) -
     if let Some(id) = thread_id {
         args.extend(["resume".into(), id]);
     }
+    if prompt.starts_with('-') {
+        args.push("--".into());
+    }
     args.push(prompt);
     args
 }
@@ -30,7 +33,7 @@ pub(super) struct Decoder {
     role: AgentRole,
     reported: TokenUsage,
     latest_message: Option<String>,
-    pub turn_incomplete: bool,
+    pub turn_completed: bool,
 }
 
 impl Decoder {
@@ -39,7 +42,7 @@ impl Decoder {
             role,
             reported: TokenUsage::default(),
             latest_message: None,
-            turn_incomplete: false,
+            turn_completed: false,
         }
     }
 
@@ -50,14 +53,14 @@ impl Decoder {
         let mut events = Vec::with_capacity(2);
         match json["type"].as_str() {
             Some("thread.started") => {
-                self.turn_incomplete = true;
+                self.turn_completed = false;
                 if let Some(id) = json["thread_id"].as_str() {
                     events.push(AgentEvent::ThreadStarted(id.to_owned()));
                 }
             }
-            Some("turn.started" | "turn.failed") => self.turn_incomplete = true,
+            Some("turn.started" | "turn.failed") => self.turn_completed = false,
             Some("turn.completed") => {
-                self.turn_incomplete = false;
+                self.turn_completed = true;
                 if let Some(usage) = parse_turn_usage(&json) {
                     events.push(AgentEvent::TokensUsed(new_tokens(
                         &mut self.reported,

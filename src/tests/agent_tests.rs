@@ -2,11 +2,15 @@ use super::*;
 use tokio::{sync::mpsc, time::timeout};
 
 async fn reviewer(script: &str, cancel: bool) -> Vec<AgentEvent> {
+    agent(AgentRole::Reviewer, script, cancel).await
+}
+
+async fn agent(role: AgentRole, script: &str, cancel: bool) -> Vec<AgentEvent> {
     let mut command = Command::new("/bin/sh");
     command.args(["-c", script]);
     let (tx, mut events) = mpsc::channel(10);
     let (commands, rx) = mpsc::channel(1);
-    let task = tokio::spawn(run_process(command, tx, rx, AgentRole::Reviewer));
+    let task = tokio::spawn(run_process(command, tx, rx, role));
     timeout(Duration::from_secs(5), async {
         let mut received = Vec::new();
         // A detached sampler or stderr reader retaining a sender would keep this loop alive.
@@ -28,13 +32,15 @@ async fn reviewer(script: &str, cancel: bool) -> Vec<AgentEvent> {
 #[tokio::test]
 async fn successful_reviewer_publishes_message_before_completion() {
     let events = reviewer(
-        r#"echo '{"type":"item.completed","item":{"type":"agent_message","text":"verdict"}}'"#,
+        r#"echo '{"type":"item.completed","item":{"type":"agent_message","text":"verdict"}}'
+        echo '{"type":"turn.completed"}'"#,
         false,
     )
     .await;
     assert!(matches!(events.as_slice(), [
-        AgentEvent::Started, AgentEvent::Raw(line), AgentEvent::Activity(_), AgentEvent::ReviewReady(message), AgentEvent::Completed
-    ] if line.contains("agent_message") && message == "verdict"));
+        AgentEvent::Started, AgentEvent::Raw(line), AgentEvent::Activity(_),
+        AgentEvent::Raw(done), AgentEvent::Activity(_), AgentEvent::ReviewReady(message), AgentEvent::Completed
+    ] if line.contains("agent_message") && done.contains("turn.completed") && message == "verdict"));
 }
 
 #[tokio::test]
@@ -164,5 +170,26 @@ echo '{{"type":"{last}"}}'"#
                 .iter()
                 .any(|e| matches!(e, AgentEvent::ReviewReady(_) | AgentEvent::Completed))
         );
+    }
+}
+
+#[tokio::test]
+async fn zero_exit_without_a_completed_turn_cannot_advance_either_role() {
+    for role in [AgentRole::Coder, AgentRole::Reviewer] {
+        for script in [
+            "exit 0",
+            "echo 'Usage: codex exec'",
+            r#"echo '{"type":"item.completed","item":{"type":"agent_message","text":"PASS"}}'"#,
+            r#"echo '{"type":"turn.completed"}'; echo '{"type":"turn.started"}'"#,
+        ] {
+            let events = agent(role, script, false).await;
+            assert!(matches!(events.last(), Some(AgentEvent::Failed(_))));
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::ReviewReady(_) | AgentEvent::Completed
+                ))
+            );
+        }
     }
 }

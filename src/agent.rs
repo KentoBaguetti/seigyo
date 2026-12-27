@@ -91,7 +91,7 @@ async fn run_process(
     };
 
     let event = match result {
-        Ok((status, decoder, ())) if status.success() && decoder.turn_incomplete => {
+        Ok((status, decoder, ())) if status.success() && !decoder.turn_completed => {
             AgentEvent::Failed("Codex exited before a successful turn".into())
         }
         Ok((status, decoder, ())) if status.success() => {

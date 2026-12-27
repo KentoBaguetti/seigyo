@@ -118,3 +118,13 @@ fn malformed_final_message_cannot_reuse_a_previous_result() {
     decoder.decode(r#"{"type":"item.completed","item":{"type":"agent_message","text":null}}"#);
     assert!(decoder.review().is_none());
 }
+
+#[test]
+fn option_like_prompts_are_literal_on_fresh_and_resumed_threads() {
+    for thread in [None, Some("thread".into())] {
+        for prompt in ["--help", "-V", "--sandbox danger-full-access"] {
+            let argv = args(AgentRole::Coder, prompt.into(), thread.clone());
+            assert!(argv.ends_with(&["--".into(), prompt.into()]));
+        }
+    }
+}
