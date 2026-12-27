@@ -298,3 +298,19 @@ fn cancellation_waits_for_confirmation_and_failures_stop_both_roles() {
         }
     }
 }
+
+#[test]
+fn startup_warns_the_affected_role_and_keeps_the_unavailable_id() {
+    let app = App::with_assignments(Assignments::new(
+        Default::default(),
+        Some("builtin.coder".into()),
+        Some("user.gone".into()),
+    ));
+    assert!(app.coder.logs.is_empty());
+    assert!(matches!(&app.reviewer.logs[..], [LogEntry::Text(message)]
+        if message.contains("user.gone") && message.contains("builtin.reviewer")));
+    assert_eq!(
+        app.assignments.role(AgentRole::Reviewer).project_default(),
+        Some("user.gone")
+    );
+}

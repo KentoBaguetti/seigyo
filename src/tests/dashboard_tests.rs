@@ -667,3 +667,25 @@ fn reviewer_prose_stays_unconfirmed_after_a_failed_exit() {
     view.key(key(F(6)), &app);
     assert!(!screen(&app, &mut view, 100, 28).contains("Review history"));
 }
+
+#[test]
+fn narrow_startup_shows_reviewer_fallback_without_hiding_the_coder_log() {
+    let mut app = App::with_assignments(seigyo::assignments::Assignments::new(
+        Default::default(),
+        Some("builtin.coder".into()),
+        Some("user.missing".into()),
+    ));
+    let mut view = View::default();
+    let narrow = screen(&app, &mut view, 60, 19);
+    assert!(narrow.contains("Coder log"));
+    assert!(narrow.contains("Reviewer profile unavailable"));
+    assert!(screen(&app, &mut view, 28, 10).contains("Reviewer fallback"));
+    let wide = screen(&app, &mut view, 80, 24);
+    assert!(wide.contains("user.missing"));
+    assert!(!wide.contains("Reviewer profile unavailable"));
+    assert!(!screen(&App::new(), &mut view, 60, 19).contains("Reviewer profile unavailable"));
+    submit(&mut app, "task".into(), None);
+    let active = screen(&app, &mut view, 60, 19);
+    assert!(active.contains("Coding"));
+    assert!(!active.contains("Reviewer profile unavailable"));
+}
