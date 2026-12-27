@@ -5,7 +5,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStderr, ChildStdout, Command},
     sync::mpsc::{Receiver, Sender},
     time::{MissedTickBehavior, interval},
@@ -19,10 +19,35 @@ use crate::{
 
 type Events = Sender<AgentEvent>;
 
-pub async fn run_agent(tx: Events, rx: Receiver<AgentCommand>, request: AgentRequest) {
+fn launch_args(request: AgentRequest, profile: &crate::launch::LaunchProfile) -> Vec<String> {
+    let mut prompt = String::new();
+    if request.thread_id.is_none() {
+        if !profile.instructions.is_empty() {
+            prompt.push_str("Profile instructions:\n");
+            prompt.push_str(&profile.instructions);
+            prompt.push_str("\n\n");
+        }
+        for (name, path) in &profile.skills {
+            prompt.push_str(&format!("Use [${name}]({path}).\n"));
+        }
+        if !prompt.is_empty() {
+            prompt.push_str("Request:\n");
+        }
+    }
+    prompt.push_str(&request.prompt);
+    codex::args(request.role, prompt, request.thread_id)
+}
+
+pub async fn run_agent(
+    tx: Events,
+    rx: Receiver<AgentCommand>,
+    request: AgentRequest,
+    profile: std::sync::Arc<crate::launch::LaunchProfile>,
+) {
     let mut command = Command::new("codex");
-    command.args(codex::args(request.role, request.prompt, request.thread_id));
-    run_process(command, tx, rx, request.role).await;
+    let role = request.role;
+    command.args(launch_args(request, &profile));
+    run_process(command, tx, rx, role).await;
 }
 
 async fn run_process(
@@ -31,8 +56,17 @@ async fn run_process(
     mut rx: Receiver<AgentCommand>,
     role: AgentRole,
 ) {
+    let lone_hyphen = command
+        .as_std()
+        .get_args()
+        .last()
+        .is_some_and(|arg| arg == "-");
     command
-        .stdin(Stdio::null())
+        .stdin(if lone_hyphen {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -47,6 +81,12 @@ async fn run_process(
         }
     };
 
+    if let Some(mut input) = child.stdin.take()
+        && let Err(error) = input.write_all(b"-").await
+    {
+        let _ = tx.send(failed(error)).await;
+        return;
+    }
     let _ = tx.send(AgentEvent::Started).await;
     let pid = child.id().expect("new child has a process ID");
     let stdout = child.stdout.take().expect("piped stdout");
@@ -66,6 +106,9 @@ async fn run_process(
     };
 
     let event = match result {
+        Ok((status, decoder, ())) if status.success() && !decoder.turn_completed => {
+            AgentEvent::Failed("Codex exited before a successful turn".into())
+        }
         Ok((status, decoder, ())) if status.success() => {
             if let Some(review) = decoder.review() {
                 let _ = tx.send(review).await;

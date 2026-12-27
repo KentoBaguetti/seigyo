@@ -1,5 +1,7 @@
+use crate::launch::LaunchProfile;
 use std::{
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -52,6 +54,8 @@ pub enum LogEntry {
 pub struct AgentSession {
     pub state: AgentState,
     pub thread_id: Option<String>,
+    profile: Option<Arc<LaunchProfile>>,
+    fresh: bool,
     pub activity: String,
     pub timer: Timer,
     pub raw: Vec<String>,
@@ -67,6 +71,8 @@ impl AgentSession {
         Self {
             state: AgentState::Idle,
             thread_id: None,
+            profile: None,
+            fresh: false,
             activity: "Waiting for a task".to_string(),
             timer: Timer::default(),
             raw: vec![],
@@ -76,6 +82,20 @@ impl AgentSession {
             tokens: TokenUsage::default(),
             process: None,
         }
+    }
+
+    pub fn select_profile(&mut self, profile: Arc<LaunchProfile>) {
+        if self.profile.as_ref().is_some_and(|old| old != &profile) {
+            self.thread_id = None;
+        }
+        self.profile = Some(profile);
+    }
+
+    pub fn begin_turn(&mut self) {
+        self.fresh = self.thread_id.is_none();
+        self.timer.start();
+        self.activity = "Starting Codex…".into();
+        self.state = AgentState::Running;
     }
 
     pub fn is_running(&self) -> bool {
@@ -111,6 +131,9 @@ impl AgentSession {
     }
 
     pub fn handle_event(&mut self, event: AgentEvent) {
+        if self.fresh && matches!(event, AgentEvent::Failed(_) | AgentEvent::Cancelled) {
+            self.thread_id = None;
+        }
         match event {
             AgentEvent::Started => {
                 self.state = AgentState::Running;
@@ -134,6 +157,7 @@ impl AgentSession {
             }
 
             AgentEvent::Completed => {
+                self.fresh = false;
                 self.state = AgentState::Completed;
                 self.process = None;
                 if self.activity == "Codex started" {

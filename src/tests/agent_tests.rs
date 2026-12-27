@@ -2,11 +2,19 @@ use super::*;
 use tokio::{sync::mpsc, time::timeout};
 
 async fn reviewer(script: &str, cancel: bool) -> Vec<AgentEvent> {
+    agent(AgentRole::Reviewer, script, cancel).await
+}
+
+async fn agent(role: AgentRole, script: &str, cancel: bool) -> Vec<AgentEvent> {
     let mut command = Command::new("/bin/sh");
     command.args(["-c", script]);
+    collect_events(command, role, cancel).await
+}
+
+async fn collect_events(command: Command, role: AgentRole, cancel: bool) -> Vec<AgentEvent> {
     let (tx, mut events) = mpsc::channel(10);
     let (commands, rx) = mpsc::channel(1);
-    let task = tokio::spawn(run_process(command, tx, rx, AgentRole::Reviewer));
+    let task = tokio::spawn(run_process(command, tx, rx, role));
     timeout(Duration::from_secs(5), async {
         let mut received = Vec::new();
         // A detached sampler or stderr reader retaining a sender would keep this loop alive.
@@ -28,13 +36,15 @@ async fn reviewer(script: &str, cancel: bool) -> Vec<AgentEvent> {
 #[tokio::test]
 async fn successful_reviewer_publishes_message_before_completion() {
     let events = reviewer(
-        r#"echo '{"type":"item.completed","item":{"type":"agent_message","text":"verdict"}}'"#,
+        r#"echo '{"type":"item.completed","item":{"type":"agent_message","text":"verdict"}}'
+        echo '{"type":"turn.completed"}'"#,
         false,
     )
     .await;
     assert!(matches!(events.as_slice(), [
-        AgentEvent::Started, AgentEvent::Raw(line), AgentEvent::Activity(_), AgentEvent::ReviewReady(message), AgentEvent::Completed
-    ] if line.contains("agent_message") && message == "verdict"));
+        AgentEvent::Started, AgentEvent::Raw(line), AgentEvent::Activity(_),
+        AgentEvent::Raw(done), AgentEvent::Activity(_), AgentEvent::ReviewReady(message), AgentEvent::Completed
+    ] if line.contains("agent_message") && done.contains("turn.completed") && message == "verdict"));
 }
 
 #[tokio::test]
@@ -102,4 +112,123 @@ async fn cancellation_remains_available_after_stdout_closes() {
     })
     .await
     .expect("agent kept running after cancellation");
+}
+
+#[tokio::test]
+async fn simulated_codex_receives_the_exact_copy_only_on_a_fresh_thread() {
+    for (role, sandbox) in [
+        (AgentRole::Coder, "workspace-write"),
+        (AgentRole::Reviewer, "read-only"),
+    ] {
+        for path in ["/one/SKILL.md", "/two copies/SKILL.md"] {
+            for resume in [false, true] {
+                let profile = crate::launch::LaunchProfile {
+                    id: "user.test".into(),
+                    instructions: "MY RULE".into(),
+                    skills: vec![("test".into(), path.into())],
+                };
+                let args = launch_args(
+                    AgentRequest {
+                        role,
+                        prompt: "original task".into(),
+                        thread_id: resume.then(|| "prior".into()),
+                    },
+                    &profile,
+                );
+                let output = Command::new("/bin/sh")
+                    .args(["-c", r#"printf '%s\n' "$@""#, "codex"])
+                    .args(args)
+                    .output()
+                    .await
+                    .unwrap();
+                let text = String::from_utf8(output.stdout).unwrap();
+                assert!(text.contains(&format!("--sandbox\n{sandbox}\n")));
+                assert_eq!(text.contains("resume\nprior\n"), resume);
+                assert!(text.ends_with("original task\n"));
+                assert_eq!(text.matches("MY RULE").count(), usize::from(!resume));
+                assert_eq!(
+                    text.matches(&format!("[$test]({path})")).count(),
+                    usize::from(!resume)
+                );
+                assert_eq!(text.matches("SKILL.md").count(), usize::from(!resume));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn incomplete_first_turn_cannot_publish_a_review_even_on_exit_zero() {
+    for last in ["turn.started", "turn.failed"] {
+        let events = reviewer(
+            &format!(
+                r#"echo '{{"type":"thread.started","thread_id":"fresh"}}'
+echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"verdict"}}}}'
+echo '{{"type":"{last}"}}'"#
+            ),
+            false,
+        )
+        .await;
+        assert!(matches!(events.last(), Some(AgentEvent::Failed(_))));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ReviewReady(_) | AgentEvent::Completed))
+        );
+    }
+}
+
+#[tokio::test]
+async fn zero_exit_without_a_completed_turn_cannot_advance_either_role() {
+    for role in [AgentRole::Coder, AgentRole::Reviewer] {
+        for script in [
+            "exit 0",
+            "echo 'Usage: codex exec'",
+            r#"echo '{"type":"item.completed","item":{"type":"agent_message","text":"PASS"}}'"#,
+            r#"echo '{"type":"turn.completed"}'; echo '{"type":"turn.started"}'"#,
+        ] {
+            let events = agent(role, script, false).await;
+            assert!(matches!(events.last(), Some(AgentEvent::Failed(_))));
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::ReviewReady(_) | AgentEvent::Completed
+                ))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn lone_hyphen_is_literal_on_fresh_and_resumed_threads() {
+    for (resume, instructions, prompt, expected) in [
+        (false, "", "-", "-"),
+        (true, "rule", "-", "-"),
+        (false, "rule", "-", ""),
+        (true, "rule", "--help", ""),
+    ] {
+        let profile = crate::launch::LaunchProfile {
+            id: "user.test".into(),
+            instructions: instructions.into(),
+            skills: vec![],
+        };
+        let args = launch_args(
+            AgentRequest {
+                role: AgentRole::Coder,
+                prompt: prompt.into(),
+                thread_id: resume.then(|| "prior".into()),
+            },
+            &profile,
+        );
+        let mut command = Command::new("/bin/sh");
+        let script = r#"
+            test "$(cat; printf x)" = "${0}x" || exit 1
+            echo '{"type":"turn.completed"}'
+        "#;
+        command.args(["-c", script, expected]).args(args);
+        let events = collect_events(command, AgentRole::Coder, false).await;
+        assert!(
+            matches!(events.last(), Some(AgentEvent::Completed)),
+            "{events:?}"
+        );
+    }
 }

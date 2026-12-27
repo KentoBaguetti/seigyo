@@ -1,15 +1,18 @@
+use crate::launch::{Choices, LaunchProfile, TaskProfiles};
 use seigyo::assignments::Assignments;
+use std::sync::Arc;
 
 use crate::{
     event::{AgentEvent, AgentRequest, AgentRole},
     input::{Edit, Input},
-    session::{AgentSession, AgentState, LogEntry, Timer},
+    session::{AgentSession, LogEntry, Timer},
     usage::TokenUsage,
     workflow::{ReviewScope, Workflow},
 };
 
 #[derive(Debug)]
 pub enum Action {
+    Skills(crate::skills::Action),
     Edit(Edit),
     Agent(AgentRole, AgentEvent),
     PromptSubmitted,
@@ -22,13 +25,19 @@ pub enum Action {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
+    Skills(crate::skills::Job),
     CaptureBaseline,
-    StartAgent(AgentRequest),
+    StartAgent {
+        request: AgentRequest,
+        profile: Arc<LaunchProfile>,
+    },
     CancelAgent,
 }
 
 pub struct App {
     pub assignments: Assignments,
+    profiles: TaskProfiles,
+    pub skills: crate::skills::Setup,
     pub coder: AgentSession,
     pub reviewer: AgentSession,
     pub input: Input,
@@ -46,6 +55,8 @@ impl App {
 
     pub fn with_assignments(assignments: Assignments) -> Self {
         let mut app = Self {
+            profiles: TaskProfiles::capture(&assignments, &Choices::new()),
+            skills: Default::default(),
             assignments,
             coder: AgentSession::new(),
             reviewer: AgentSession::new(),
@@ -90,6 +101,17 @@ impl App {
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         let busy = self.busy();
         let (role, prompt) = match action {
+            Action::Skills(_) if busy => return None,
+            Action::Skills(crate::skills::Action::Check) => {
+                return self.skills.check(&self.assignments).map(Effect::Skills);
+            }
+            Action::Skills(input) => {
+                return self
+                    .skills
+                    .update(input, &self.assignments)
+                    .map(Effect::Skills);
+            }
+            _ if self.skills.open() => return None,
             Action::Edit(edit) => {
                 self.input.update(edit);
                 return None;
@@ -113,24 +135,47 @@ impl App {
                 return None;
             }
             Action::PromptSubmitted => {
+                if !self.input.text().trim().is_empty()
+                    && let Some(job) = self.skills.check(&self.assignments)
+                {
+                    return Some(Effect::Skills(job));
+                }
                 if !self.workflow.submit(&mut self.input) {
                     return None;
                 }
+                self.profiles = TaskProfiles::capture(&self.assignments, &self.skills.choices);
+                self.coder
+                    .select_profile(self.profiles.get(AgentRole::Coder));
+                self.reviewer
+                    .select_profile(self.profiles.get(AgentRole::Reviewer));
                 self.timer = Timer::default();
                 self.coder.reset_request();
                 self.reviewer.reset_request();
                 return Some(Effect::CaptureBaseline);
             }
-            Action::ManualReview => (
-                AgentRole::Reviewer,
-                self.workflow.manual_review(&self.coder),
-            ),
+            Action::ManualReview => {
+                if self.workflow.request.is_none() {
+                    if let Some(job) = self.skills.check(&self.assignments) {
+                        return Some(Effect::Skills(job));
+                    }
+                    self.profiles = TaskProfiles::capture(&self.assignments, &self.skills.choices);
+                    self.reviewer
+                        .select_profile(self.profiles.get(AgentRole::Reviewer));
+                }
+                (
+                    AgentRole::Reviewer,
+                    self.workflow.manual_review(&self.coder),
+                )
+            }
             Action::ManualRevision => (
                 AgentRole::Coder,
                 self.workflow.manual_revision(&self.coder)?,
             ),
         };
-        Some(Effect::StartAgent(self.prepare(role, prompt)))
+        Some(Effect::StartAgent {
+            request: self.prepare(role, prompt),
+            profile: self.profiles.get(role),
+        })
     }
 
     fn agent_event(&mut self, role: AgentRole, event: AgentEvent) -> Option<(AgentRole, String)> {
@@ -197,9 +242,7 @@ impl App {
     fn prepare(&mut self, role: AgentRole, prompt: String) -> AgentRequest {
         self.timer.start();
         let session = self.session(role);
-        session.timer.start();
-        session.activity = "Starting Codex…".into();
-        session.state = AgentState::Running;
+        session.begin_turn();
         AgentRequest {
             role,
             prompt,

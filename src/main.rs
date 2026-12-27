@@ -5,8 +5,10 @@ mod consts;
 mod event;
 mod input;
 mod keybindings;
+mod launch;
 mod runtime;
 mod session;
+mod skills;
 mod ui;
 mod usage;
 mod view;
@@ -49,6 +51,7 @@ fn startup(home: Option<&Path>, cwd: &Path) -> App {
         ),
     };
     let mut app = App::with_assignments(assignments);
+    app.skills.directory = Some(home.join(".agents/skills"));
     if let Some(message) = warning {
         app.coder
             .log(&format!("! Cannot load project defaults: {message}"));
@@ -62,6 +65,11 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let mut view = View::default();
     let mut workspace = workspace::watch();
 
+    dispatch(
+        &mut app,
+        &mut runtime,
+        Action::Skills(skills::Action::Check),
+    );
     while !app.should_quit {
         while let Some(action) = runtime.next_action() {
             dispatch(&mut app, &mut runtime, action);

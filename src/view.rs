@@ -129,6 +129,14 @@ impl View {
     }
 
     pub fn event(&mut self, event: Event, app: &App, size: Size) -> Option<Action> {
+        if app.skills.open() {
+            if (self.resize_warning || !Self::fits(size.width, size.height))
+                && !matches!(event, Event::Key(k) if k.code == KeyCode::Esc || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)))
+            {
+                return None;
+            }
+            return crate::skills::screen::input(&app.skills, event).map(Action::Skills);
+        }
         // A resize can occur between drawing the frame and reading the key.
         if self.resize_warning || !Self::fits(size.width, size.height) {
             return match event {
