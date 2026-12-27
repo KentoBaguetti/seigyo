@@ -103,3 +103,45 @@ async fn cancellation_remains_available_after_stdout_closes() {
     .await
     .expect("agent kept running after cancellation");
 }
+
+#[tokio::test]
+async fn simulated_codex_receives_the_exact_copy_only_on_a_fresh_thread() {
+    for (role, sandbox) in [
+        (AgentRole::Coder, "workspace-write"),
+        (AgentRole::Reviewer, "read-only"),
+    ] {
+        for path in ["/one/SKILL.md", "/two copies/SKILL.md"] {
+            for resume in [false, true] {
+                let profile = crate::launch::LaunchProfile {
+                    id: "user.test".into(),
+                    instructions: "MY RULE".into(),
+                    skills: vec![("test".into(), path.into())],
+                };
+                let args = launch_args(
+                    AgentRequest {
+                        role,
+                        prompt: "original task".into(),
+                        thread_id: resume.then(|| "prior".into()),
+                    },
+                    &profile,
+                );
+                let output = Command::new("/bin/sh")
+                    .args(["-c", r#"printf '%s\n' "$@""#, "codex"])
+                    .args(args)
+                    .output()
+                    .await
+                    .unwrap();
+                let text = String::from_utf8(output.stdout).unwrap();
+                assert!(text.contains(&format!("--sandbox\n{sandbox}\n")));
+                assert_eq!(text.contains("resume\nprior\n"), resume);
+                assert!(text.ends_with("original task\n"));
+                assert_eq!(text.matches("MY RULE").count(), usize::from(!resume));
+                assert_eq!(
+                    text.matches(&format!("[$test]({path})")).count(),
+                    usize::from(!resume)
+                );
+                assert_eq!(text.matches("SKILL.md").count(), usize::from(!resume));
+            }
+        }
+    }
+}

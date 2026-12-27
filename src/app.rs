@@ -1,9 +1,11 @@
+use crate::launch::{Choices, LaunchProfile, TaskProfiles};
 use seigyo::assignments::Assignments;
+use std::sync::Arc;
 
 use crate::{
     event::{AgentEvent, AgentRequest, AgentRole},
     input::{Edit, Input},
-    session::{AgentSession, AgentState, LogEntry, Timer},
+    session::{AgentSession, LogEntry, Timer},
     usage::TokenUsage,
     workflow::{ReviewScope, Workflow},
 };
@@ -23,12 +25,17 @@ pub enum Action {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
     CaptureBaseline,
-    StartAgent(AgentRequest),
+    StartAgent {
+        request: AgentRequest,
+        profile: Arc<LaunchProfile>,
+    },
     CancelAgent,
 }
 
 pub struct App {
     pub assignments: Assignments,
+    profiles: TaskProfiles,
+    choices: Choices,
     pub coder: AgentSession,
     pub reviewer: AgentSession,
     pub input: Input,
@@ -46,6 +53,8 @@ impl App {
 
     pub fn with_assignments(assignments: Assignments) -> Self {
         let mut app = Self {
+            profiles: TaskProfiles::capture(&assignments, &Choices::new()),
+            choices: Choices::new(),
             assignments,
             coder: AgentSession::new(),
             reviewer: AgentSession::new(),
@@ -116,21 +125,36 @@ impl App {
                 if !self.workflow.submit(&mut self.input) {
                     return None;
                 }
+                self.profiles = TaskProfiles::capture(&self.assignments, &self.choices);
+                self.coder
+                    .select_profile(self.profiles.get(AgentRole::Coder));
+                self.reviewer
+                    .select_profile(self.profiles.get(AgentRole::Reviewer));
                 self.timer = Timer::default();
                 self.coder.reset_request();
                 self.reviewer.reset_request();
                 return Some(Effect::CaptureBaseline);
             }
-            Action::ManualReview => (
-                AgentRole::Reviewer,
-                self.workflow.manual_review(&self.coder),
-            ),
+            Action::ManualReview => {
+                if self.workflow.request.is_none() {
+                    self.profiles = TaskProfiles::capture(&self.assignments, &self.choices);
+                    self.reviewer
+                        .select_profile(self.profiles.get(AgentRole::Reviewer));
+                }
+                (
+                    AgentRole::Reviewer,
+                    self.workflow.manual_review(&self.coder),
+                )
+            }
             Action::ManualRevision => (
                 AgentRole::Coder,
                 self.workflow.manual_revision(&self.coder)?,
             ),
         };
-        Some(Effect::StartAgent(self.prepare(role, prompt)))
+        Some(Effect::StartAgent {
+            request: self.prepare(role, prompt),
+            profile: self.profiles.get(role),
+        })
     }
 
     fn agent_event(&mut self, role: AgentRole, event: AgentEvent) -> Option<(AgentRole, String)> {
@@ -197,9 +221,7 @@ impl App {
     fn prepare(&mut self, role: AgentRole, prompt: String) -> AgentRequest {
         self.timer.start();
         let session = self.session(role);
-        session.timer.start();
-        session.activity = "Starting Codex…".into();
-        session.state = AgentState::Running;
+        session.begin_turn();
         AgentRequest {
             role,
             prompt,

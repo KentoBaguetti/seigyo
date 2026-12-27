@@ -74,7 +74,7 @@ fn one_automatic_revision_then_manual_revision_and_pass() {
 
 fn send(app: &mut App, role: AgentRole, event: AgentEvent) -> Option<AgentRequest> {
     match app.update(Action::Agent(role, event)) {
-        Some(Effect::StartAgent(req)) => Some(req),
+        Some(Effect::StartAgent { request: req, .. }) => Some(req),
         None => None,
         other => panic!("unexpected {other:?}"),
     }
@@ -85,7 +85,8 @@ fn f2_retries_unusable_task_reviews_with_the_original_scope() {
     let mut app = coding();
     for response in ["not JSON", r#"{"verdict":"UNKNOWN","findings":""}"#] {
         assert!(finish(&mut app, response).is_none());
-        let Some(Effect::StartAgent(retry)) = app.update(Action::ManualReview) else {
+        let Some(Effect::StartAgent { request: retry, .. }) = app.update(Action::ManualReview)
+        else {
             panic!("expected a reviewer")
         };
         assert_eq!(retry.role, Reviewer);
@@ -104,13 +105,14 @@ fn diff_review_cannot_approve_or_automatically_resume_an_unreviewable_task() {
         app.update(Action::PromptSubmitted);
         app.update(Action::BaselineCaptured(None));
         send(&mut app, Coder, ThreadStarted("coder".into()));
+        let reusable = matches!(event, Completed);
         send(&mut app, Coder, event);
         for result in [PASS, CHANGES] {
             app.update(Action::ManualReview);
             assert!(finish(&mut app, result).is_none());
             assert_ne!(app.workflow.status, WorkflowStatus::Passed);
             assert_eq!(app.workflow.revision_count, 0);
-            assert_eq!(app.can_revise(), result == CHANGES);
+            assert_eq!(app.can_revise(), reusable && result == CHANGES);
         }
     }
 }
@@ -184,7 +186,8 @@ fn manual_revision_sends_only_the_review_fields_visible_in_details() {
             send(&mut app, Coder, Completed);
             app
         } else {
-            let mut app = App::new();
+            let mut app = coding();
+            finish(&mut app, PASS);
             app.input.insert("fix parser");
             app.update(Action::PromptSubmitted);
             app.update(Action::BaselineCaptured(Some("abc".into())));
@@ -203,7 +206,7 @@ fn manual_revision_sends_only_the_review_fields_visible_in_details() {
                 "verdict":"CHANGES_REQUESTED", "findings":"Add \"parser\" test\nCheck input"
             })
         );
-        let Some(Effect::StartAgent(request)) = app.update(Action::ManualRevision) else {
+        let Some(Effect::StartAgent { request, .. }) = app.update(Action::ManualRevision) else {
             panic!("F3 did not start the coder");
         };
         assert_eq!(request.role, Coder);

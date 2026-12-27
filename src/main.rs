@@ -5,6 +5,7 @@ mod consts;
 mod event;
 mod input;
 mod keybindings;
+mod launch;
 mod runtime;
 mod session;
 mod ui;

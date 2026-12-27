@@ -29,11 +29,14 @@ fn type_text(app: &mut App, text: &str) {
 }
 
 fn launch(role: AgentRole, prompt: &str, thread: Option<&str>) -> Option<Effect> {
-    Some(Effect::StartAgent(AgentRequest {
-        role,
-        prompt: prompt.into(),
-        thread_id: thread.map(str::to_owned),
-    }))
+    Some(Effect::StartAgent {
+        profile: App::new().profiles.get(role),
+        request: AgentRequest {
+            role,
+            prompt: prompt.into(),
+            thread_id: thread.map(str::to_owned),
+        },
+    })
 }
 
 fn manual_review_prompt() -> String {
@@ -161,7 +164,7 @@ fn first_pass_waits_for_successful_exit_and_keeps_threads_for_next_request() {
     submit(&mut app, Some("c"));
     assert_eq!(app.update(Action::ManualRevision), None);
     assert!(
-        matches!(finish(&mut app, Coder), Some(Effect::StartAgent(req)) if req.role == Reviewer && req.thread_id.as_deref() == Some("r"))
+        matches!(finish(&mut app, Coder), Some(Effect::StartAgent{request:req,..}) if req.role == Reviewer && req.thread_id.as_deref() == Some("r"))
     );
     assert_eq!(finish(&mut app, Reviewer), None);
     assert_eq!(app.workflow.status, NeedsManualAttention);
@@ -175,7 +178,7 @@ fn one_revision_uses_original_baseline_and_stops_at_the_second_verdict() {
         type_text(&mut app, "next");
         let review = finish(&mut app, Coder);
         assert!(
-            matches!(&review, Some(Effect::StartAgent(req)) if req.role == Reviewer
+            matches!(&review, Some(Effect::StartAgent{request:req,..}) if req.role == Reviewer
             && req.thread_id.is_none() && req.prompt.contains("Original coding request: fix")
             && req.prompt.contains("Baseline git commit hash: abc"))
         );
@@ -294,7 +297,7 @@ fn cancellation_waits_for_confirmation_and_failures_stop_both_roles() {
             } else if role == Coder {
                 assert_eq!(app.workflow.status, Idle);
             }
-            submit(&mut app, Some("c"));
+            submit(&mut app, (role == Reviewer).then_some("c"));
         }
     }
 }
@@ -313,4 +316,46 @@ fn startup_warns_the_affected_role_and_keeps_the_unavailable_id() {
         app.assignments.role(AgentRole::Reviewer).project_default(),
         Some("user.gone")
     );
+}
+
+#[test]
+fn only_successful_first_turns_allow_thread_reuse() {
+    for role in [Coder, Reviewer] {
+        for failure in [AgentEvent::Cancelled, AgentEvent::Failed("failed".into())] {
+            for reported in [false, true] {
+                let mut app = App::new();
+                let launch = |app: &mut App| {
+                    let effect = if role == Coder {
+                        app.input.insert("new task");
+                        assert_eq!(
+                            app.update(Action::PromptSubmitted),
+                            Some(Effect::CaptureBaseline)
+                        );
+                        app.update(Action::BaselineCaptured(None))
+                    } else {
+                        app.update(Action::ManualReview)
+                    };
+                    let Some(Effect::StartAgent { request, .. }) = effect else {
+                        panic!()
+                    };
+                    request.thread_id
+                };
+                assert_eq!(launch(&mut app), None);
+                if reported {
+                    app.update(Action::Agent(role, AgentEvent::ThreadStarted("bad".into())));
+                }
+                assert_eq!(app.update(Action::Agent(role, failure.clone())), None);
+                assert!(app.agent(role).thread_id.is_none());
+                assert_eq!(launch(&mut app), None);
+                app.update(Action::Agent(
+                    role,
+                    AgentEvent::ThreadStarted("good".into()),
+                ));
+                finish(&mut app, role);
+                assert_eq!(launch(&mut app).as_deref(), Some("good"));
+                app.update(Action::Agent(role, failure.clone()));
+                assert_eq!(launch(&mut app).as_deref(), Some("good"));
+            }
+        }
+    }
 }

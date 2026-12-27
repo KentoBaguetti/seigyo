@@ -28,18 +28,22 @@ impl Runtime {
     pub fn execute(&mut self, effect: Effect) -> Option<Action> {
         match effect {
             Effect::CaptureBaseline => return Some(Action::BaselineCaptured(git_head())),
-            Effect::StartAgent(request) => self.start(request),
+            Effect::StartAgent { request, profile } => self.start(request, profile),
             Effect::CancelAgent => self.cancel(),
         }
         None
     }
 
-    fn start(&mut self, request: AgentRequest) {
+    fn start(
+        &mut self,
+        request: AgentRequest,
+        profile: std::sync::Arc<crate::launch::LaunchProfile>,
+    ) {
         debug_assert!(self.active.is_none());
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
         let role = request.role;
-        let task = tokio::spawn(agent::run_agent(tx, rx, request));
+        let task = tokio::spawn(agent::run_agent(tx, rx, request, profile));
         self.active = Some(ActiveAgent {
             role,
             commands,

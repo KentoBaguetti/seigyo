@@ -19,10 +19,35 @@ use crate::{
 
 type Events = Sender<AgentEvent>;
 
-pub async fn run_agent(tx: Events, rx: Receiver<AgentCommand>, request: AgentRequest) {
+fn launch_args(request: AgentRequest, profile: &crate::launch::LaunchProfile) -> Vec<String> {
+    let mut prompt = String::new();
+    if request.thread_id.is_none() {
+        if !profile.instructions.is_empty() {
+            prompt.push_str("Profile instructions:\n");
+            prompt.push_str(&profile.instructions);
+            prompt.push_str("\n\n");
+        }
+        for (name, path) in &profile.skills {
+            prompt.push_str(&format!("Use [${name}]({path}).\n"));
+        }
+        if !prompt.is_empty() {
+            prompt.push_str("Request:\n");
+        }
+    }
+    prompt.push_str(&request.prompt);
+    codex::args(request.role, prompt, request.thread_id)
+}
+
+pub async fn run_agent(
+    tx: Events,
+    rx: Receiver<AgentCommand>,
+    request: AgentRequest,
+    profile: std::sync::Arc<crate::launch::LaunchProfile>,
+) {
     let mut command = Command::new("codex");
-    command.args(codex::args(request.role, request.prompt, request.thread_id));
-    run_process(command, tx, rx, request.role).await;
+    let role = request.role;
+    command.args(launch_args(request, &profile));
+    run_process(command, tx, rx, role).await;
 }
 
 async fn run_process(
