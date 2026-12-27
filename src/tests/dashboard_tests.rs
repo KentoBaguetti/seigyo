@@ -853,3 +853,48 @@ fn narrow_startup_shows_reviewer_fallback_without_hiding_the_coder_log() {
     assert!(active.contains("Coding"));
     assert!(!active.contains("Reviewer profile unavailable"));
 }
+
+#[test]
+fn collapsed_logs_identify_each_missing_profile_before_launch() {
+    for (coder, reviewer) in [(true, false), (false, true), (true, true)] {
+        let app = App::with_assignments(seigyo::assignments::Assignments::new(
+            Default::default(),
+            coder.then(|| "user.backend-engineer".into()),
+            reviewer.then(|| "user.repo-reviewer".into()),
+        ));
+        let mut view = View::default();
+        for (width, height) in [(28, 10), (60, 19), (76, 24), (100, 24)] {
+            let dashboard = screen(&app, &mut view, width, height);
+            for (role, missing) in [(Coder, coder), (Reviewer, reviewer)] {
+                let label = format!("▸ {} log", name(role));
+                let row = dashboard
+                    .lines()
+                    .find(|line| line.contains(&label))
+                    .unwrap();
+                assert_eq!(row.contains("fallback"), missing, "{row}");
+                if missing {
+                    assert_eq!(row.contains("user."), width == 100, "{row}");
+                    let warning = row.find("fallback").unwrap();
+                    for detail in ["(", "user."] {
+                        if let Some(pos) = row.find(detail) {
+                            assert!(pos > warning, "{row}");
+                        }
+                    }
+                    if width >= 60 {
+                        assert!(row.contains("built-in"), "{row}");
+                    }
+                }
+            }
+        }
+        view.coder.open = true;
+        view.reviewer.open = true;
+        let expanded = screen(&app, &mut view, 120, 40);
+        for (missing, id, builtin) in [
+            (coder, "user.backend-engineer", "builtin.coder"),
+            (reviewer, "user.repo-reviewer", "builtin.reviewer"),
+        ] {
+            let warning = format!("Saved profile {id:?} is unavailable. Using {builtin}.");
+            assert_eq!(expanded.contains(&warning), missing, "{expanded}");
+        }
+    }
+}

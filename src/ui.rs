@@ -14,6 +14,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use seigyo::assignments::Source;
 use unicode_segmentation::UnicodeSegmentation;
 
 const ACCENT: Color = Color::Cyan;
@@ -566,13 +567,38 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
     let color = if focused { ACCENT } else { Color::Reset };
     let title = if view.mode == Mode::Dashboard {
         let arrow = if log.open { "▾" } else { "▸" };
-        let mut title = Line::from(vec![
-            format!(" {arrow} {} {label}{paused}", name(role)).fg(color),
-            format!(" ({count})").fg(MUTED),
-        ]);
-        if !log.open
+        let mut title = Line::from(format!(" {arrow} {} {label}", name(role)).fg(color));
+        let startup = !log.open
             && app.workflow.status == WorkflowStatus::Idle
-            && app.workflow.request.is_none()
+            && app.workflow.request.is_none();
+        let missing = if startup {
+            app.missing_default(role)
+        } else {
+            None
+        };
+        if missing.is_some() {
+            // Reserve the warning before the count and the potentially long saved ID.
+            let builtin = " ! built-in fallback";
+            let warning = if title.width() + builtin.len() <= area.width as usize
+                && app.assignments.selected(role).1 == Source::Builtin
+            {
+                builtin
+            } else {
+                " ! fallback"
+            };
+            title.push_span(warning.fg(WARN).bold());
+        }
+        title.push_span(paused.fg(color));
+        let entries = format!(" ({count})");
+        if title.width() + entries.len() <= area.width as usize {
+            title.push_span(entries.fg(MUTED));
+        }
+        if let Some(id) = missing {
+            let detail = format!(" · missing {id:?}").fg(WARN);
+            if title.width() + detail.width() <= area.width as usize {
+                title.push_span(detail);
+            }
+        } else if startup
             && let Some(LogEntry::Text(warning)) = session.logs.last()
             && warning.starts_with("! ")
         {
