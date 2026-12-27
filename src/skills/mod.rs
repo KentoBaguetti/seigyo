@@ -1,0 +1,341 @@
+mod install;
+mod inventory;
+pub mod screen;
+
+use crate::launch::Choices;
+use seigyo::assignments::{
+    AgentRole::{Coder, Reviewer},
+    Assignments,
+};
+use std::{collections::BTreeMap, path::PathBuf};
+
+#[derive(serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Skill {
+    pub name: String,
+    pub path: String,
+    pub scope: String,
+    pub enabled: bool,
+    #[serde(rename = "pluginId")]
+    pub plugin: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Install {
+    name: String,
+    git: bool,
+    source: String,
+    destination: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Job {
+    Discover,
+    Install(Install),
+    Cancel,
+}
+
+#[derive(Debug)]
+pub struct Report {
+    inventory: Result<Vec<Skill>, String>,
+    installation: Option<Result<String, String>>,
+}
+
+impl Report {
+    pub fn interrupted() -> Self {
+        Self {
+            inventory: Err("Skill check stopped without a result".into()),
+            installation: None,
+        }
+    }
+}
+
+pub async fn execute(job: Job) -> Report {
+    let installation = match job {
+        Job::Install(plan) => Some(install::run(plan).await),
+        Job::Discover => None,
+        Job::Cancel => unreachable!(),
+    };
+    Report {
+        inventory: inventory::discover().await,
+        installation,
+    }
+}
+
+#[derive(Debug)]
+pub enum Action {
+    Check,
+    Report(Report),
+    Cancel,
+    Retry,
+    Continue,
+    Select,
+    Move(bool),
+    Scroll(bool),
+    Source(bool),
+    Type(String),
+    Backspace,
+    Confirm,
+}
+
+#[derive(Default, Debug)]
+enum Screen {
+    #[default]
+    Closed,
+    Checking,
+    Failed(String),
+    Choose,
+    Source(Install),
+    Confirm(Install),
+    Installing(Install),
+}
+
+#[derive(Debug)]
+struct Row {
+    name: String,
+    roles: &'static str,
+    copies: Vec<Skill>,
+}
+
+#[derive(Default)]
+pub struct Setup {
+    pub choices: Choices,
+    pub directory: Option<PathBuf>,
+    skip_all: bool,
+    screen: Screen,
+    rows: Vec<Row>,
+    selected: usize,
+    copy: usize,
+    scroll: usize,
+    message: String,
+}
+
+impl Setup {
+    pub fn open(&self) -> bool {
+        !matches!(self.screen, Screen::Closed)
+    }
+
+    pub fn check(&mut self, assignments: &Assignments) -> Option<Job> {
+        if self.skip_all || self.open() {
+            return None;
+        }
+        let mut names = BTreeMap::new();
+        for role in [Coder, Reviewer] {
+            for name in &assignments.selected(role).0.skills {
+                if !self.choices.contains_key(name) {
+                    names
+                        .entry(name.clone())
+                        .and_modify(|r| *r = "Coder + Reviewer")
+                        .or_insert(if role == Coder { "Coder" } else { "Reviewer" });
+                }
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+        self.rows = names
+            .into_iter()
+            .map(|(name, roles)| Row {
+                name,
+                roles,
+                copies: vec![],
+            })
+            .collect();
+        self.refresh()
+    }
+
+    fn refresh(&mut self) -> Option<Job> {
+        self.screen = Screen::Checking;
+        self.message.clear();
+        self.scroll = 0;
+        Some(Job::Discover)
+    }
+
+    fn receive(&mut self, report: Report) {
+        let mut skills = match report.inventory {
+            Err(error) => {
+                let error = match report.installation {
+                    Some(Err(reason)) => format!("Install failed ({reason}). {error}"),
+                    Some(Ok(_)) => format!("Copied the skill but could not verify it. {error}"),
+                    None => error,
+                };
+                self.screen = Screen::Failed(error);
+                return;
+            }
+            Ok(skills) => skills,
+        };
+        skills.retain(|skill| self.rows.iter().any(|row| row.name == skill.name));
+        if let Some(skill) = skills.iter().find(|s| {
+            s.enabled
+                && (!std::path::Path::new(&s.path).is_absolute()
+                    || s.path.contains(['(', ')'])
+                    || s.path.chars().any(char::is_control))
+        }) {
+            self.screen = Screen::Failed(format!(
+                "Cannot address the exact path for {} in a Codex skill link.",
+                skill.name
+            ));
+            return;
+        }
+        skills.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
+        skills.dedup_by(|a, b| a.name == b.name && a.path == b.path && a.enabled == b.enabled);
+        if let Screen::Installing(plan) = &self.screen {
+            match report.installation {
+                Some(Ok(path))
+                    if skills
+                        .iter()
+                        .any(|s| s.name == plan.name && s.path == path && s.enabled) =>
+                {
+                    self.choices.insert(plan.name.clone(), Some(path));
+                }
+                Some(Err(error)) => self.message = format!("{}: {error}", plan.name),
+                _ => {
+                    self.message = format!(
+                        "{} was copied but Codex did not enable that copy. Check the destination and retry.",
+                        plan.name
+                    )
+                }
+            }
+        }
+        for row in &mut self.rows {
+            row.copies = skills
+                .iter()
+                .filter(|s| s.name == row.name)
+                .cloned()
+                .collect();
+            if matches!(&self.screen, Screen::Installing(plan) if plan.name == row.name) {
+                continue;
+            }
+            let mut enabled = row.copies.iter().filter(|s| s.enabled);
+            if let (Some(skill), None) = (enabled.next(), enabled.next()) {
+                self.choices
+                    .insert(row.name.clone(), Some(skill.path.clone()));
+            }
+        }
+        self.advance();
+    }
+
+    fn advance(&mut self) {
+        self.rows
+            .retain(|row| !self.choices.contains_key(&row.name));
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.copy = 0;
+        self.scroll = 0;
+        self.screen = if self.rows.is_empty() {
+            Screen::Closed
+        } else {
+            Screen::Choose
+        };
+    }
+
+    pub fn update(&mut self, action: Action) -> Option<Job> {
+        use Action::*;
+        match (&mut self.screen, action) {
+            (Screen::Checking | Screen::Installing(_), Report(report)) => self.receive(report),
+            (Screen::Installing(_), _) => {}
+            (Screen::Source(_) | Screen::Confirm(_), Cancel) => {
+                self.screen = Screen::Choose;
+                self.scroll = 0;
+            }
+            (_, Cancel) => {
+                let checking = matches!(self.screen, Screen::Checking);
+                self.screen = Screen::Closed;
+                return checking.then_some(Job::Cancel);
+            }
+            (Screen::Choose | Screen::Failed(_), Retry) => return self.refresh(),
+            (Screen::Failed(_), Continue) => {
+                self.skip_all = true;
+                self.choices.clear();
+                self.screen = Screen::Closed;
+            }
+            (Screen::Choose, Continue) => {
+                if self.rows.iter().any(|r| r.copies.iter().any(|s| s.enabled)) {
+                    self.message = "Choose each ambiguous skill before continuing.".into();
+                } else {
+                    for row in &self.rows {
+                        self.choices.insert(row.name.clone(), None);
+                    }
+                    self.advance();
+                }
+            }
+            (Screen::Choose, Move(down)) => {
+                let count = |i: usize| {
+                    self.rows[i]
+                        .copies
+                        .iter()
+                        .filter(|s| s.enabled)
+                        .count()
+                        .max(1)
+                };
+                if down {
+                    self.copy += 1;
+                    if self.copy >= count(self.selected) {
+                        self.selected = (self.selected + 1) % self.rows.len();
+                        self.copy = 0;
+                    }
+                } else if self.copy > 0 {
+                    self.copy -= 1;
+                } else {
+                    self.selected = (self.selected + self.rows.len() - 1) % self.rows.len();
+                    self.copy = count(self.selected) - 1;
+                }
+                self.scroll = 0;
+                self.message.clear();
+            }
+            (Screen::Choose, Select) => {
+                let row = &self.rows[self.selected];
+                if let Some(skill) = row.copies.iter().filter(|s| s.enabled).nth(self.copy) {
+                    self.choices
+                        .insert(row.name.clone(), Some(skill.path.clone()));
+                    self.message.clear();
+                    self.advance();
+                }
+            }
+            (Screen::Choose, Source(git)) => {
+                let row = &self.rows[self.selected];
+                if !row.copies.is_empty() {
+                    self.message = "Enable a disabled skill in Codex, then retry.".into();
+                } else if let Some(dir) = &self.directory {
+                    self.screen = Screen::Source(Install {
+                        name: row.name.clone(),
+                        git,
+                        source: String::new(),
+                        destination: dir.join(&row.name),
+                    });
+                    self.scroll = 0;
+                    self.message.clear();
+                } else {
+                    self.message = "Cannot locate your home directory.".into();
+                }
+            }
+            (Screen::Source(plan), Type(text)) => {
+                plan.source.extend(text.chars().filter(|c| !c.is_control()))
+            }
+            (Screen::Source(plan), Backspace) => {
+                plan.source.pop();
+            }
+            (Screen::Source(plan), Select) if !plan.source.trim().is_empty() => {
+                self.screen = Screen::Confirm(plan.clone());
+                self.scroll = 0;
+            }
+            (Screen::Confirm(plan), Confirm) => {
+                let job = Job::Install(plan.clone());
+                self.screen = Screen::Installing(plan.clone());
+                self.message.clear();
+                return Some(job);
+            }
+            (_, Scroll(down)) => {
+                self.scroll = if down {
+                    self.scroll.saturating_add(1)
+                } else {
+                    self.scroll.saturating_sub(1)
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/skill_tests.rs"]
+mod tests;

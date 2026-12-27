@@ -16,7 +16,14 @@ fn active(
         events,
         task,
     });
-    (Runtime { active }, tx, rx)
+    (
+        Runtime {
+            active,
+            setup: None,
+        },
+        tx,
+        rx,
+    )
 }
 
 #[tokio::test]

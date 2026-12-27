@@ -9,6 +9,10 @@ use crate::{
 #[derive(Default)]
 pub struct Runtime {
     active: Option<ActiveAgent>,
+    setup: Option<(
+        tokio::sync::oneshot::Receiver<crate::skills::Report>,
+        JoinHandle<()>,
+    )>,
 }
 
 struct ActiveAgent {
@@ -27,6 +31,18 @@ impl Drop for ActiveAgent {
 impl Runtime {
     pub fn execute(&mut self, effect: Effect) -> Option<Action> {
         match effect {
+            Effect::Skills(job) => {
+                if let Some((_, task)) = self.setup.take() {
+                    task.abort();
+                }
+                if job != crate::skills::Job::Cancel {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let task = tokio::spawn(async move {
+                        let _ = tx.send(crate::skills::execute(job).await);
+                    });
+                    self.setup = Some((rx, task));
+                }
+            }
             Effect::CaptureBaseline => return Some(Action::BaselineCaptured(git_head())),
             Effect::StartAgent { request, profile } => self.start(request, profile),
             Effect::CancelAgent => self.cancel(),
@@ -60,6 +76,16 @@ impl Runtime {
     }
 
     pub fn next_action(&mut self) -> Option<Action> {
+        if let Some((rx, _)) = &mut self.setup {
+            use tokio::sync::oneshot::error::TryRecvError;
+            let result = match rx.try_recv() {
+                Ok(report) => report,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Closed) => crate::skills::Report::interrupted(),
+            };
+            self.setup = None;
+            return Some(Action::Skills(crate::skills::Action::Report(result)));
+        }
         let active = self.active.as_mut()?;
         let role = active.role;
         let event = match active.events.try_recv() {

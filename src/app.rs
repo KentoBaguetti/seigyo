@@ -12,6 +12,7 @@ use crate::{
 
 #[derive(Debug)]
 pub enum Action {
+    Skills(crate::skills::Action),
     Edit(Edit),
     Agent(AgentRole, AgentEvent),
     PromptSubmitted,
@@ -24,6 +25,7 @@ pub enum Action {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
+    Skills(crate::skills::Job),
     CaptureBaseline,
     StartAgent {
         request: AgentRequest,
@@ -35,7 +37,7 @@ pub enum Effect {
 pub struct App {
     pub assignments: Assignments,
     profiles: TaskProfiles,
-    choices: Choices,
+    pub skills: crate::skills::Setup,
     pub coder: AgentSession,
     pub reviewer: AgentSession,
     pub input: Input,
@@ -54,7 +56,7 @@ impl App {
     pub fn with_assignments(assignments: Assignments) -> Self {
         let mut app = Self {
             profiles: TaskProfiles::capture(&assignments, &Choices::new()),
-            choices: Choices::new(),
+            skills: Default::default(),
             assignments,
             coder: AgentSession::new(),
             reviewer: AgentSession::new(),
@@ -99,6 +101,12 @@ impl App {
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         let busy = self.busy();
         let (role, prompt) = match action {
+            Action::Skills(_) if busy => return None,
+            Action::Skills(crate::skills::Action::Check) => {
+                return self.skills.check(&self.assignments).map(Effect::Skills);
+            }
+            Action::Skills(input) => return self.skills.update(input).map(Effect::Skills),
+            _ if self.skills.open() => return None,
             Action::Edit(edit) => {
                 self.input.update(edit);
                 return None;
@@ -122,10 +130,15 @@ impl App {
                 return None;
             }
             Action::PromptSubmitted => {
+                if !self.input.text().trim().is_empty()
+                    && let Some(job) = self.skills.check(&self.assignments)
+                {
+                    return Some(Effect::Skills(job));
+                }
                 if !self.workflow.submit(&mut self.input) {
                     return None;
                 }
-                self.profiles = TaskProfiles::capture(&self.assignments, &self.choices);
+                self.profiles = TaskProfiles::capture(&self.assignments, &self.skills.choices);
                 self.coder
                     .select_profile(self.profiles.get(AgentRole::Coder));
                 self.reviewer
@@ -137,7 +150,10 @@ impl App {
             }
             Action::ManualReview => {
                 if self.workflow.request.is_none() {
-                    self.profiles = TaskProfiles::capture(&self.assignments, &self.choices);
+                    if let Some(job) = self.skills.check(&self.assignments) {
+                        return Some(Effect::Skills(job));
+                    }
+                    self.profiles = TaskProfiles::capture(&self.assignments, &self.skills.choices);
                     self.reviewer
                         .select_profile(self.profiles.get(AgentRole::Reviewer));
                 }
