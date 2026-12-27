@@ -100,6 +100,7 @@ struct Row {
 pub struct Setup {
     pub choices: Choices,
     pub directory: Option<PathBuf>,
+    unavailable: BTreeMap<String, String>,
     skip_all: bool,
     screen: Screen,
     rows: Vec<Row>,
@@ -118,6 +119,14 @@ impl Setup {
         if self.skip_all || self.open() {
             return None;
         }
+        self.rows = self.unresolved(assignments);
+        if self.rows.is_empty() {
+            return None;
+        }
+        self.refresh()
+    }
+
+    fn unresolved(&self, assignments: &Assignments) -> Vec<Row> {
         let mut names = BTreeMap::new();
         for role in [Coder, Reviewer] {
             for name in &assignments.selected(role).0.skills {
@@ -129,18 +138,14 @@ impl Setup {
                 }
             }
         }
-        if names.is_empty() {
-            return None;
-        }
-        self.rows = names
+        names
             .into_iter()
             .map(|(name, roles)| Row {
                 name,
                 roles,
                 copies: vec![],
             })
-            .collect();
-        self.refresh()
+            .collect()
     }
 
     fn refresh(&mut self) -> Option<Job> {
@@ -150,7 +155,7 @@ impl Setup {
         Some(Job::Discover)
     }
 
-    fn receive(&mut self, report: Report) {
+    fn receive(&mut self, report: Report, assignments: &Assignments) {
         let mut skills = match report.inventory {
             Err(error) => {
                 let error = match report.installation {
@@ -163,6 +168,18 @@ impl Setup {
             }
             Ok(skills) => skills,
         };
+        self.choices.retain(|name, choice| {
+            let Some(path) = choice else { return true };
+            if skills
+                .iter()
+                .any(|s| s.enabled && s.name == *name && s.path == *path)
+            {
+                return true;
+            }
+            self.unavailable.insert(name.clone(), path.clone());
+            false
+        });
+        self.rows = self.unresolved(assignments);
         skills.retain(|skill| self.rows.iter().any(|row| row.name == skill.name));
         if let Some(skill) = skills.iter().find(|s| {
             s.enabled
@@ -206,7 +223,12 @@ impl Setup {
                 continue;
             }
             let mut enabled = row.copies.iter().filter(|s| s.enabled);
-            if let (Some(skill), None) = (enabled.next(), enabled.next()) {
+            if let (Some(skill), None) = (enabled.next(), enabled.next())
+                && self
+                    .unavailable
+                    .get(&row.name)
+                    .is_none_or(|old| old == &skill.path)
+            {
                 self.choices
                     .insert(row.name.clone(), Some(skill.path.clone()));
             }
@@ -215,6 +237,8 @@ impl Setup {
     }
 
     fn advance(&mut self) {
+        self.unavailable
+            .retain(|name, _| !self.choices.contains_key(name));
         self.rows
             .retain(|row| !self.choices.contains_key(&row.name));
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
@@ -227,10 +251,12 @@ impl Setup {
         };
     }
 
-    pub fn update(&mut self, action: Action) -> Option<Job> {
+    pub fn update(&mut self, action: Action, assignments: &Assignments) -> Option<Job> {
         use Action::*;
         match (&mut self.screen, action) {
-            (Screen::Checking | Screen::Installing(_), Report(report)) => self.receive(report),
+            (Screen::Checking | Screen::Installing(_), Report(report)) => {
+                self.receive(report, assignments)
+            }
             (Screen::Installing(_), _) => {}
             (Screen::Source(_) | Screen::Confirm(_), Cancel) => {
                 self.screen = Screen::Choose;
@@ -249,7 +275,8 @@ impl Setup {
             }
             (Screen::Choose, Continue) => {
                 if self.rows.iter().any(|r| r.copies.iter().any(|s| s.enabled)) {
-                    self.message = "Choose each ambiguous skill before continuing.".into();
+                    self.message =
+                        "Choose a copy for each available skill before continuing.".into();
                 } else {
                     for row in &self.rows {
                         self.choices.insert(row.name.clone(), None);

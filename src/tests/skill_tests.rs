@@ -534,3 +534,65 @@ async fn local_install_rejects_links_and_cleans_up_failed_copies() {
     assert!(result.is_err());
     assert!(!destination.exists());
 }
+
+#[test]
+fn install_refresh_reopens_stale_paths_but_keeps_valid_choices_and_omissions() {
+    let dir = Temp::new();
+    for state in ["removed", "disabled", "replaced"] {
+        let mut app = App::with_assignments(dir.assignments(&["a", "b", "keep", "omit"], "rule"));
+        app.skills.directory = Some(dir.0.join("skills"));
+        app.skills.choices.insert("omit".into(), None);
+        setup(&mut app, Action::Check);
+        setup(
+            &mut app,
+            inventory(vec![skill("a", "/old"), skill("keep", "/chosen")]),
+        );
+        let frozen = TaskProfiles::capture(&app.assignments, &app.skills.choices);
+        preview(&mut app, false, "/source");
+        assert!(matches!(
+            setup(&mut app, Action::Confirm),
+            Some(Effect::Skills(Job::Install(_)))
+        ));
+        let mut items = vec![
+            skill("b", "/installed"),
+            skill("keep", "/chosen"),
+            skill("keep", "/other"),
+            skill("omit", "/new"),
+        ];
+        match state {
+            "disabled" => items.push(Skill {
+                enabled: false,
+                ..skill("a", "/old")
+            }),
+            "replaced" => items.push(skill("a", "/replacement")),
+            _ => items.push(skill("renamed", "/old")),
+        }
+        setup(
+            &mut app,
+            Action::Report(Report {
+                inventory: Ok(items.clone()),
+                installation: Some(Ok("/installed".into())),
+            }),
+        );
+        assert!(matches!(app.skills.screen, Screen::Choose));
+        assert_eq!(app.skills.rows.len(), 1);
+        assert_eq!(app.skills.rows[0].name, "a");
+        assert_eq!(app.skills.rows[0].roles, "Coder + Reviewer");
+        assert!(!app.skills.choices.contains_key("a"));
+        assert_eq!(app.skills.choices["b"].as_deref(), Some("/installed"));
+        assert_eq!(app.skills.choices["keep"].as_deref(), Some("/chosen"));
+        assert_eq!(app.skills.choices["omit"], None);
+        assert_eq!(frozen.get(AgentRole::Coder).skills[0].1, "/old");
+        setup(&mut app, Action::Retry);
+        setup(&mut app, inventory(items));
+        assert!(app.skills.open());
+        if state == "replaced" {
+            setup(&mut app, Action::Select);
+            assert_eq!(app.skills.choices["a"].as_deref(), Some("/replacement"));
+        } else {
+            setup(&mut app, Action::Continue);
+            assert_eq!(app.skills.choices["a"], None);
+        }
+        assert!(!app.skills.open());
+    }
+}

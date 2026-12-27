@@ -105,7 +105,12 @@ impl App {
             Action::Skills(crate::skills::Action::Check) => {
                 return self.skills.check(&self.assignments).map(Effect::Skills);
             }
-            Action::Skills(input) => return self.skills.update(input).map(Effect::Skills),
+            Action::Skills(input) => {
+                return self
+                    .skills
+                    .update(input, &self.assignments)
+                    .map(Effect::Skills);
+            }
             _ if self.skills.open() => return None,
             Action::Edit(edit) => {
                 self.input.update(edit);
