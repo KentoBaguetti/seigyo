@@ -305,3 +305,86 @@ fn invalid_parent_reports_each_dependent_without_affecting_other_families() {
     );
     assert!(registry.get("user.child").is_none());
 }
+
+#[test]
+fn nul_and_large_sources_exclude_descendants_only() {
+    let dir = Directory::new();
+    let header = r#"{"name":"A"}"#;
+    for (name, size) in [
+        ("below", MAX_SOURCE_BYTES - 1),
+        ("at", MAX_SOURCE_BYTES),
+        ("over", MAX_SOURCE_BYTES + 1),
+    ] {
+        dir.add(
+            &format!("{name}.md"),
+            header,
+            &"a".repeat(size - header.len() - 10),
+        );
+    }
+    dir.add("bad.md", header, "bad\0body");
+    dir.add("child.md", r#"{"name":"Child","extends":"user.bad"}"#, "");
+    dir.add("big.md", header, &"a".repeat(256 * 1024));
+    for i in 0..256 {
+        dir.add(
+            &format!("small{i}.md"),
+            r#"{"name":"Small","extends":"user.big"}"#,
+            "ok",
+        );
+    }
+    let r = dir.load();
+    assert!(r.get("user.at").is_some() && r.get("user.below").is_some());
+    assert_eq!(r.profiles().count(), 4);
+    assert_eq!(r.diagnostics().len(), 260);
+    for name in ["bad", "child"] {
+        assert!(
+            r.diagnostics()
+                .iter()
+                .any(|d| d.path.ends_with(format!("{name}.md"))
+                    && d.message.contains("NUL")
+                    && d.chain.last().unwrap() == "user.bad")
+        );
+    }
+    assert!(
+        r.diagnostics()
+            .iter()
+            .any(|d| d.path.ends_with("over.md") && d.message.contains("source bytes"))
+    );
+}
+
+#[test]
+fn inherited_limit_counts_separators_and_utf8_bytes() {
+    let dir = Directory::new();
+    dir.add("root.md", r#"{"name":"Root"}"#, &"é".repeat(12000));
+    dir.add(
+        "middle.md",
+        r#"{"name":"Mid","extends":"user.root"}"#,
+        &"b".repeat(24000),
+    );
+    for (name, len) in [
+        ("below", MAX_INSTRUCTION_BYTES - 1),
+        ("at", MAX_INSTRUCTION_BYTES),
+        ("over", MAX_INSTRUCTION_BYTES + 1),
+    ] {
+        dir.add(
+            &format!("{name}.md"),
+            r#"{"name":"Child","extends":"user.middle"}"#,
+            &"c".repeat(len - 48004),
+        );
+    }
+    dir.add("child.md", r#"{"name":"Child","extends":"user.over"}"#, "");
+    let r = dir.load();
+    assert_eq!(
+        r.get("user.at").unwrap().instructions.len(),
+        MAX_INSTRUCTION_BYTES
+    );
+    assert_eq!(
+        r.get("user.below").unwrap().instructions.len(),
+        MAX_INSTRUCTION_BYTES - 1
+    );
+    assert!(r.get("user.over").is_none() && r.get("user.child").is_none());
+    assert!(
+        r.diagnostics()
+            .iter()
+            .all(|d| d.message.contains("resolved instructions"))
+    );
+}

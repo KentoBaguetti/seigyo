@@ -1,12 +1,13 @@
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
 
-use super::{CODER, Definition, Diagnostic, REVIEWER};
+use super::{CODER, Definition, Diagnostic, MAX_SOURCE_BYTES, REVIEWER};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,9 +110,19 @@ impl Sources {
             return;
         };
         let id = format!("user.{}", stem.to_ascii_lowercase());
-        let definition = fs::read_to_string(&path)
+        let mut bytes = Vec::new();
+        let definition = fs::File::open(&path)
+            .and_then(|file| {
+                file.take(MAX_SOURCE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+            })
             .map_err(|e| e.to_string())
-            .and_then(|text| parse(&text));
+            .and_then(|len| {
+                if len > MAX_SOURCE_BYTES {
+                    return Err(format!("profile exceeds {MAX_SOURCE_BYTES} source bytes"));
+                }
+                parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
+            });
         self.insert(id, path, definition);
     }
 
@@ -147,6 +158,9 @@ fn valid_slug(s: &str) -> bool {
 }
 
 fn parse(text: &str) -> Result<Definition, String> {
+    if text.contains('\0') {
+        return Err("profile contains a NUL byte".into());
+    }
     let text = text.replace("\r\n", "\n");
     let mut lines = text.split_inclusive('\n');
     if lines.next() != Some("---\n") {
