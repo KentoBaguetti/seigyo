@@ -52,6 +52,7 @@ impl Scroll {
 
 #[derive(Default)]
 pub struct LogView {
+    pub open: bool,
     pub scroll: Scroll,
     pub width: u16,
     pub raw: bool,
@@ -117,7 +118,14 @@ impl View {
         }
     }
 
-    pub fn log(&mut self, role: AgentRole) -> &mut LogView {
+    pub fn log(&self, role: AgentRole) -> &LogView {
+        match role {
+            AgentRole::Coder => &self.coder,
+            AgentRole::Reviewer => &self.reviewer,
+        }
+    }
+
+    pub fn log_mut(&mut self, role: AgentRole) -> &mut LogView {
         match role {
             AgentRole::Coder => &mut self.coder,
             AgentRole::Reviewer => &mut self.reviewer,
@@ -225,6 +233,14 @@ impl View {
             Tab | BackTab | Up | Down if self.mode == Tree || matches!(code, Tab | BackTab) => {
                 self.focus = Log(if role == Coder { Reviewer } else { Coder });
             }
+            Char(' ') | Left | Right if self.mode == Dashboard && self.focus != Prompt => {
+                let log = self.log_mut(role);
+                log.open = match code {
+                    Left => false,
+                    Right => true,
+                    _ => !log.open,
+                };
+            }
             Enter if self.focus != Prompt => {
                 self.mode = if self.mode == Expanded {
                     Dashboard
@@ -233,7 +249,9 @@ impl View {
                 };
             }
             Up | Down | PageUp | PageDown | Home | End if self.focus != Prompt => {
-                self.log(role).key(code)
+                if self.mode != Dashboard || self.log(role).open {
+                    self.log_mut(role).key(code);
+                }
             }
             _ if self.focus != Prompt => {}
             Enter if !app.busy() => {
