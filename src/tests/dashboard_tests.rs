@@ -96,6 +96,149 @@ fn active_and_stopped_states_have_distinct_shortcuts_and_pinned_findings() {
 }
 
 #[test]
+fn logs_open_independently_under_their_agents_and_preserve_the_draft() {
+    for (w, h) in [(60, 19), (80, 24), (120, 40)] {
+        let (mut app, mut view) = sample();
+        app.coder.log("coder-only");
+        app.reviewer.log("reviewer-only");
+        for code in [Char('a'), Char('b'), Left, Char(' '), Right] {
+            app.update(view.key(key(code), &app).unwrap());
+        }
+        let closed = screen(&app, &mut view, w, h);
+        assert!(closed.contains("Tab Logs"));
+        assert!(!closed.contains("coder-only") && !closed.contains("reviewer-only"));
+        let pos = |text| closed.lines().position(|line| line.contains(text)).unwrap();
+        assert_eq!(pos(" Coder  ") + 3, pos("▸ Coder log"));
+        assert_eq!(pos(" Reviewer  ") + 3, pos("▸ Reviewer log"));
+
+        view.key(key(Tab), &app);
+        assert!(screen(&app, &mut view, w, h).contains("Space Open"));
+        view.key(key(Char(' ')), &app);
+        let coder = screen(&app, &mut view, w, h);
+        assert!(coder.contains("coder-only") && !coder.contains("reviewer-only"));
+        assert!(coder.contains("Space Hide"));
+        view.key(key(Tab), &app);
+        view.key(key(Right), &app);
+        let both = screen(&app, &mut view, w, h);
+        assert!(
+            both.contains("coder-only") && both.contains("reviewer-only"),
+            "{both}"
+        );
+        let reviewer_status = both
+            .lines()
+            .find(|line| line.contains("Reviewer") && line.contains("Running"))
+            .unwrap();
+        assert!(both.find("coder-only").unwrap() < both.find(reviewer_status).unwrap());
+        assert!(both.find("reviewer-only").unwrap() > both.find("▾ Reviewer log").unwrap());
+        view.key(key(BackTab), &app);
+        view.key(key(Left), &app);
+        view.key(key(Enter), &app);
+        assert!(screen(&app, &mut view, w, h).contains("coder-only"));
+        view.key(key(Esc), &app);
+        let reviewer = screen(&app, &mut view, w, h);
+        assert!(!reviewer.contains("coder-only") && reviewer.contains("reviewer-only"));
+        view.key(key(Tab), &app);
+        view.key(key(Char(' ')), &app);
+        view.key(key(Esc), &app);
+        assert_eq!(app.input.text(), "a b");
+        let restored = screen(&app, &mut view, w, h);
+        assert!(restored.contains("▸ Coder log") && restored.contains("▸ Reviewer log"));
+        assert!(!restored.contains("coder-only") && !restored.contains("reviewer-only"));
+        assert_eq!(view.focus, Focus::Prompt);
+    }
+}
+
+#[test]
+fn hiding_logs_makes_room_for_a_longer_draft_without_losing_it() {
+    let mut app = App::new();
+    let mut view = View::default();
+    let draft = "first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh\neighth";
+    app.input.insert(draft);
+    let closed = screen(&app, &mut view, 80, 24);
+    assert!(closed.contains("first") && closed.contains("eighth"));
+    for _ in 0..2 {
+        view.key(key(Tab), &app);
+        view.key(key(Char(' ')), &app);
+    }
+    let open = screen(&app, &mut view, 80, 24);
+    assert!(!open.contains("first") && open.contains("eighth"));
+    assert_eq!(app.input.text(), draft);
+}
+
+#[test]
+fn outlined_logs_show_at_most_fourteen_rows_and_scroll_independently() {
+    let mut app = App::new();
+    let mut view = View::default();
+    for i in 0..40 {
+        app.coder.log(&format!("code-{i:02}"));
+        app.reviewer.log(&format!("review-{i:02}"));
+    }
+    let check_box = |screen: &str, label: &str, prefix: &str| {
+        let mut lines = screen
+            .lines()
+            .map(|line| line.trim().trim_start_matches('┃').trim_start())
+            .skip_while(|line| !line.contains(label));
+        let title = lines.next().unwrap();
+        assert!(title.starts_with('┌') && title.ends_with('┐'));
+        for _ in 0..14 {
+            let row = lines.next().unwrap();
+            assert!(
+                row.starts_with('│') && row.contains(prefix) && row.ends_with('│'),
+                "{row}"
+            );
+        }
+        let bottom = lines.next().unwrap();
+        assert!(bottom.starts_with('└') && bottom.ends_with('┘'));
+    };
+    view.key(key(Tab), &app);
+    view.key(key(Right), &app);
+    let single = screen(&app, &mut view, 80, 60);
+    check_box(&single, "▾ Coder log", "code-");
+    assert!(single.contains("code-26") && !single.contains("code-25"));
+    view.key(key(Tab), &app);
+    view.key(key(Right), &app);
+    let both = screen(&app, &mut view, 80, 60);
+    check_box(&both, "▾ Coder log", "code-");
+    check_box(&both, "▾ Reviewer log", "review-");
+    view.key(key(Up), &app);
+    let paused = screen(&app, &mut view, 80, 60);
+    assert!(paused.contains("review-25") && !paused.contains("review-39"));
+    assert!(paused.contains("code-39") && !paused.contains("code-25"));
+    view.key(key(PageUp), &app);
+    assert!(screen(&app, &mut view, 80, 60).contains("review-12"));
+    view.key(key(Home), &app);
+    assert!(screen(&app, &mut view, 80, 60).contains("review-00"));
+    view.key(key(End), &app);
+    assert_eq!(screen(&app, &mut view, 80, 60), both);
+    view.key(key(Enter), &app);
+    let full = screen(&app, &mut view, 80, 60);
+    assert!(full.contains("review-00") && full.contains("review-39"));
+}
+
+#[test]
+fn minimum_dashboard_keeps_both_open_logs_and_findings_visible() {
+    let (mut app, mut view) = sample();
+    app.workflow.notice = Some("Check tests".into());
+    app.coder.log("coder-only");
+    app.reviewer.log("reviewer-only");
+    for _ in 0..2 {
+        view.key(key(Tab), &app);
+        view.key(key(Char(' ')), &app);
+    }
+    let tiny = screen(&app, &mut view, 28, 10);
+    for text in [
+        "Coder",
+        "Reviewer",
+        "coder-only",
+        "reviewer-only",
+        "Check tests",
+        "Space Hide",
+    ] {
+        assert!(tiny.contains(text), "{text}\n{tiny}");
+    }
+}
+
+#[test]
 fn scroll_expand_switch_raw_tree_help_and_return() {
     let (mut app, mut view) = sample();
     for i in 0..40 {
@@ -103,6 +246,7 @@ fn scroll_expand_switch_raw_tree_help_and_return() {
     }
     send(&mut app, Coder, Raw("raw record".into()));
     view.key(key(Tab), &app);
+    view.key(key(Char(' ')), &app);
     assert!(screen(&app, &mut view, 80, 24).contains("event 39"));
     view.key(key(Home), &app);
     assert!(!screen(&app, &mut view, 80, 24).contains("event 39"));
@@ -146,6 +290,7 @@ fn prompt_wraps_wide_cells_and_keeps_full_row_cursor_visible() {
 fn extra_height_keeps_log_rows_and_tiny_terminals_recover() {
     let (app, mut view) = sample();
     view.focus = Focus::Log(Coder);
+    view.coder.open = true;
     for (w, h) in [
         (1, 1),
         (28, 10),
@@ -168,6 +313,7 @@ fn extra_height_keeps_log_rows_and_tiny_terminals_recover() {
 #[test]
 fn log_height_does_not_shrink_at_breakpoints() {
     let (mut app, mut view) = sample();
+    view.coder.open = true;
     app.workflow.notice = Some("Missing coverage. ".repeat(10));
     let mut last = 0;
     for height in 18..=32 {
@@ -280,9 +426,18 @@ fn narrow_dashboard_follows_running_reviewer_unless_a_log_is_selected() {
     app.update(Action::ManualReview);
     send(&mut app, Reviewer, Activity("Checking diff now".into()));
     let active = screen(&app, &mut view, 60, 19);
-    assert!(active.contains("Reviewer log") && !active.contains("Coder log"));
+    assert!(active.contains("▸ Reviewer log") && active.contains("▸ Coder log"));
+    view.key(key(F(5)), &app);
+    let tree = screen(&app, &mut view, 60, 19);
+    assert!(tree.contains("Reviewer log") && !tree.contains("Coder log"));
+    view.key(key(Esc), &app);
+    view.key(key(Esc), &app);
     view.key(key(Tab), &app);
     send(&mut app, Reviewer, Activity("Still checking".into()));
+    view.key(key(Right), &app);
+    let dashboard = screen(&app, &mut view, 60, 19);
+    assert!(dashboard.contains("▾ Coder log") && dashboard.contains("▸ Reviewer log"));
+    view.key(key(F(5)), &app);
     let selected = screen(&app, &mut view, 60, 19);
     assert!(selected.contains("Coder log") && !selected.contains("Reviewer log"));
 }
@@ -296,6 +451,7 @@ fn paused_logs_hold_the_wrapped_row_until_its_entry_expires() {
             focus: Focus::Log(Coder),
             ..View::default()
         };
+        view.key(key(Char(' ')), &app);
         let append = |app: &mut App, i| {
             let text = format!("entry-{i:03}{}continued-{i:03}", " ".repeat(29));
             send(app, Coder, if raw { Raw(text) } else { Activity(text) });
@@ -303,17 +459,21 @@ fn paused_logs_hold_the_wrapped_row_until_its_entry_expires() {
         for i in 0..110 {
             append(&mut app, i);
         }
-        screen(&app, &mut view, 80, 24);
+        screen(&app, &mut view, 40, 24);
         view.key(key(Home), &app);
         for _ in 0..71 {
             view.key(key(Down), &app);
         }
-        let before = screen(&app, &mut view, 80, 24);
+        let before = screen(&app, &mut view, 40, 24);
         assert!(before.contains("continued-045") && !before.contains("entry-045"));
+        view.key(key(Left), &app);
+        let hidden = screen(&app, &mut view, 40, 24);
+        assert!(hidden.contains("paused") && !hidden.contains("continued-045"));
         for i in 110..130 {
             append(&mut app, i);
         }
-        let after = screen(&app, &mut view, 80, 24);
+        view.key(key(Right), &app);
+        let after = screen(&app, &mut view, 40, 24);
         let log = |text: &str| {
             text.lines()
                 .skip_while(|line| !line.contains("paused"))
@@ -328,11 +488,11 @@ fn paused_logs_hold_the_wrapped_row_until_its_entry_expires() {
         for i in 130..150 {
             append(&mut app, i);
         }
-        let expired = screen(&app, &mut view, 80, 24);
+        let expired = screen(&app, &mut view, 40, 24);
         assert!(expired.contains("entry-050") && expired.contains("paused"));
         view.key(key(End), &app);
         append(&mut app, 150);
-        let live = screen(&app, &mut view, 80, 24);
+        let live = screen(&app, &mut view, 40, 24);
         assert!(live.contains("continued-150") && !live.contains("paused"));
     }
 }
@@ -449,10 +609,11 @@ fn expanding_a_paused_log_preserves_the_entry_and_wrapped_row() {
                     if raw { Raw(text) } else { Activity(text) },
                 );
             }
-            screen(&app, &mut view, 80, 24);
             view.key(key(Tab), &app);
+            view.key(key(Char(' ')), &app);
+            screen(&app, &mut view, 40, 24);
             view.key(key(Up), &app);
-            let before = screen(&app, &mut view, 80, 24);
+            let before = screen(&app, &mut view, 40, 24);
             let first = if wrapped {
                 "continued-105"
             } else {
@@ -466,7 +627,7 @@ fn expanding_a_paused_log_preserves_the_entry_and_wrapped_row() {
             let expanded = screen(&app, &mut view, 80, 24);
             assert!(expanded.contains("paused") && expanded.contains("entry-109"));
             view.key(key(Enter), &app);
-            let after = screen(&app, &mut view, 80, 24);
+            let after = screen(&app, &mut view, 40, 24);
             assert_eq!(after, before, "raw={raw} wrapped={wrapped}");
         }
     }
@@ -503,6 +664,7 @@ fn details_keep_both_task_reviews_after_automatic_revision() {
 #[test]
 fn clean_log_publishes_one_final_result_after_exit_and_raw_output_stays_unchanged() {
     let (mut app, mut view) = sample();
+    view.reviewer.open = true;
     let message = r#"{"verdict":"CHANGES_REQUESTED","findings":"Fix parser"}"#;
     let raw =
         serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":message}})
@@ -537,6 +699,7 @@ fn clean_log_publishes_one_final_result_after_exit_and_raw_output_stays_unchange
 fn diff_review_is_labelled_and_invalid_retry_does_not_publish_a_pass() {
     let mut app = App::new();
     let mut view = View::default();
+    view.reviewer.open = true;
     app.update(Action::ManualReview);
     send(
         &mut app,
@@ -652,6 +815,7 @@ fn f4_from_details_opens_raw_reviewer_output_even_if_raw_mode_was_on() {
 #[test]
 fn reviewer_prose_stays_unconfirmed_after_a_failed_exit() {
     let (mut app, mut view) = sample();
+    view.reviewer.open = true;
     let mut decoder = crate::codex::Decoder::new(Reviewer);
     let line =
         r#"{"type":"item.completed","item":{"type":"agent_message","text":"Verdict: PASS"}}"#;
@@ -688,4 +852,93 @@ fn narrow_startup_shows_reviewer_fallback_without_hiding_the_coder_log() {
     let active = screen(&app, &mut view, 60, 19);
     assert!(active.contains("Coding"));
     assert!(!active.contains("Reviewer profile unavailable"));
+}
+
+#[test]
+fn collapsed_logs_identify_each_missing_profile_before_launch() {
+    for (coder, reviewer) in [(true, false), (false, true), (true, true)] {
+        let app = App::with_assignments(seigyo::assignments::Assignments::new(
+            Default::default(),
+            coder.then(|| "user.backend-engineer".into()),
+            reviewer.then(|| "user.repo-reviewer".into()),
+        ));
+        let mut view = View::default();
+        for (width, height) in [(28, 10), (60, 19), (76, 24), (100, 24)] {
+            let dashboard = screen(&app, &mut view, width, height);
+            for (role, missing) in [(Coder, coder), (Reviewer, reviewer)] {
+                let label = format!("▸ {} log", name(role));
+                let row = dashboard
+                    .lines()
+                    .find(|line| line.contains(&label))
+                    .unwrap();
+                assert_eq!(row.contains("fallback"), missing, "{row}");
+                if missing {
+                    assert_eq!(row.contains("user."), width == 100, "{row}");
+                    let warning = row.find("fallback").unwrap();
+                    for detail in ["(", "user."] {
+                        if let Some(pos) = row.find(detail) {
+                            assert!(pos > warning, "{row}");
+                        }
+                    }
+                    if width >= 60 {
+                        assert!(row.contains("built-in"), "{row}");
+                    }
+                }
+            }
+        }
+        view.coder.open = true;
+        view.reviewer.open = true;
+        let expanded = screen(&app, &mut view, 120, 40);
+        for (missing, id, builtin) in [
+            (coder, "user.backend-engineer", "builtin.coder"),
+            (reviewer, "user.repo-reviewer", "builtin.reviewer"),
+        ] {
+            let warning = format!("Saved profile {id:?} is unavailable. Using {builtin}.");
+            assert_eq!(expanded.contains(&warning), missing, "{expanded}");
+        }
+    }
+}
+
+#[test]
+fn one_row_logs_keep_raw_and_pause_visible_beside_each_agent() {
+    let (mut app, mut view) = sample();
+    app.workflow.notice = Some("Check tests".into());
+    for role in [Coder, Reviewer] {
+        for i in 0..3 {
+            send(&mut app, role, Raw(format!("event-{i}")));
+        }
+        view.key(key(Tab), &app);
+        view.key(key(Right), &app);
+    }
+    view.key(key(BackTab), &app);
+    screen(&app, &mut view, 28, 10);
+    view.key(key(Home), &app);
+    let paused = screen(&app, &mut view, 28, 10);
+    let status = |text: &str, role| {
+        text.lines()
+            .find(|line| line.contains(name(role)))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(status(&paused, Coder).contains("paused"), "{paused}");
+    assert!(!status(&paused, Reviewer).contains("paused"));
+
+    view.key(key(F(4)), &app);
+    let raw = screen(&app, &mut view, 28, 10);
+    for role in [Coder, Reviewer] {
+        assert!(status(&raw, role).contains("raw"), "{raw}");
+    }
+    assert!(!raw.contains("paused"));
+    assert_eq!(raw.matches("event-2").count(), 2);
+    view.key(key(Tab), &app);
+    view.key(key(Home), &app);
+    let held = screen(&app, &mut view, 28, 10);
+    assert!(status(&held, Reviewer).contains("raw paused"), "{held}");
+    assert!(held.contains("event-0") && held.contains("event-2"));
+    view.key(key(End), &app);
+    let live = screen(&app, &mut view, 28, 10);
+    assert!(!live.contains("paused") && live.matches("event-2").count() == 2);
+    view.key(key(F(4)), &app);
+    let clean = screen(&app, &mut view, 28, 10);
+    assert!(!status(&clean, Coder).contains("raw") && !status(&clean, Reviewer).contains("raw"));
 }

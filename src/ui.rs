@@ -4,7 +4,7 @@ use crate::{
     event::AgentRole::{self, *},
     session::{AgentSession, AgentState, LogEntry},
     usage::TokenUsage,
-    view::{Focus, Mode, Scroll, View},
+    view::{Focus, LogView, Mode, Scroll, View},
     workflow::{DiffReview, ReviewRecord, ReviewScope, WorkflowStatus},
 };
 use ratatui::{
@@ -12,14 +12,18 @@ use ratatui::{
     layout::{Constraint::*, Layout, Margin, Rect},
     style::{Color, Stylize},
     text::{Line, Span},
-    widgets::{Block, Paragraph},
+    widgets::{Block, Borders, Paragraph},
 };
+use seigyo::assignments::Source;
 use unicode_segmentation::UnicodeSegmentation;
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
 const WARN: Color = Color::Yellow;
-const TWO_LOG_WIDTH: u16 = 76;
+const WIDE_FOOTER: u16 = 76;
+const DIAGRAM_HEIGHT: u16 = 7;
+const LOG_PREVIEW_ROWS: u16 = 2;
+const MAX_LOG_ROWS: u16 = 14;
 
 fn status(app: &App) -> (&'static str, Color) {
     use WorkflowStatus::*;
@@ -188,7 +192,7 @@ fn workflow_footer(app: &App, width: u16) -> Line<'static> {
     let mut spans = vec![format!(" {label}").fg(color).bold()];
     if let Some(result) = diff_label(app) {
         spans.push(format!(" · {result}").into());
-    } else if width < TWO_LOG_WIDTH
+    } else if width < WIDE_FOOTER
         && app.workflow.status == WorkflowStatus::Idle
         && app.workflow.request.is_none()
         && app.missing_default(Reviewer).is_some()
@@ -236,6 +240,21 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         }
         actions.extend(["↑↓ Scroll", "PgUp/Dn Page"]);
     } else {
+        if let Focus::Log(role) = view.focus {
+            match view.mode {
+                Mode::Dashboard => {
+                    let open = view.log(role).open;
+                    actions.push(if open { "Space Hide" } else { "Space Open" });
+                    actions.push("Enter Full");
+                    if open {
+                        actions.push("↑↓ Scroll");
+                    }
+                }
+                Mode::Expanded => actions.extend(["Enter Back", "↑↓ Scroll"]),
+                Mode::Tree => actions.extend(["Enter Expand", "↑↓ Select"]),
+                _ => unreachable!(),
+            }
+        }
         if app.can_revise() {
             actions.push("F3 Revise");
         }
@@ -245,18 +264,11 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         if view.focus == Focus::Prompt && !app.busy() {
             actions.push("Enter Run");
         }
-        if view.focus != Focus::Prompt {
-            actions.push(if view.mode == Mode::Expanded {
-                "Enter Back"
-            } else {
-                "Enter Expand"
-            });
-            actions.push(if view.mode == Mode::Tree {
-                "↑↓ Select"
-            } else {
-                "↑↓ Scroll"
-            });
-        }
+        actions.push(if view.focus == Focus::Prompt {
+            "Tab Logs"
+        } else {
+            "Tab Focus"
+        });
         if !app.busy() {
             actions.push(if app.workflow.can_review_task(&app.coder) {
                 "F2 Review task"
@@ -264,7 +276,6 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
                 "F2 Review diff"
             });
         }
-        actions.push("Tab Focus");
         actions.push("F1 Help");
         if view.focus != Focus::Prompt {
             actions.push("Esc Back");
@@ -274,9 +285,9 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         actions.push(if view.raw { "F4 Readable" } else { "F4 Raw" });
         actions.push("F5 Tree");
     }
-    if area.width < 55 && matches!(view.mode, Mode::Dashboard | Mode::Expanded | Mode::Tree) {
+    if area.width < 55 && view.focus == Focus::Prompt && view.mode == Mode::Dashboard {
         actions.retain(|&action| action != "F1 Help");
-        actions.insert(1.min(actions.len()), "F1 Help");
+        actions.insert(2.min(actions.len()), "F1 Help");
     }
     let mut spans = vec![];
     let mut room = area.width as usize;
@@ -294,44 +305,32 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
 
 fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let (lines, row, column) = wrap(&app.input.text, area.width - 2, app.input.cursor);
-    // A sudden increase in diagram height would take rows away from the log.
-    let diagram = if area.width < 56 {
-        area.height.saturating_sub(8).min(2)
-    } else {
-        area.height.saturating_sub(12).clamp(2, 7)
-    };
     let preview = app
         .workflow
         .visible_notice()
         .map(|msg| wrap(msg, area.width - 13, usize::MAX).0)
         .unwrap_or_default();
     let notice = preview.len().min(if area.height < 12 { 1 } else { 2 }) as u16;
-    let diagram = diagram.min(area.height.saturating_sub(8 + notice));
+    let open = u16::from(view.coder.open) + u16::from(view.reviewer.open);
+    // An open Coder log carries the handoff arrow on its bottom border.
+    let diagram_height = DIAGRAM_HEIGHT - u16::from(view.coder.open);
+    let log_height = 2 + (LOG_PREVIEW_ROWS + 1) * open;
     let prompt = if area.height < 10 {
         1
     } else {
-        2 + (lines.len().min(4) as u16).min(area.height.saturating_sub(diagram + notice + 5).max(1))
+        // Keep both log titles and the prompt borders when the draft grows.
+        let room = area
+            .height
+            .saturating_sub(notice + diagram_height + log_height + 2);
+        2 + (lines.len().min(8) as u16).min(room.max(1))
     };
-    let [agents, logs, info, input] =
-        Layout::vertical([Length(diagram), Min(2), Length(notice), Length(prompt)]).areas(area);
-    if !agents.is_empty() {
-        if diagram < 7 {
-            if diagram == 1 {
-                frame.render_widget(Line::from(" Coder → Reviewer").cyan(), agents);
-            } else {
-                small_agents(frame, app, agents, None);
-            }
-        } else {
-            diagram_panels(frame, app, agents);
-        }
-    }
-    if area.width >= TWO_LOG_WIDTH {
-        let [left, right] = Layout::horizontal([Ratio(1, 2), Ratio(1, 2)]).areas(logs);
-        log_panel(frame, app, view, Coder, left);
-        log_panel(frame, app, view, Reviewer, right);
-    } else {
-        log_panel(frame, app, view, view.role(app), logs);
-    }
+    let [panels, info, input] =
+        Layout::vertical([Min(4), Length(notice), Length(prompt)]).areas(area);
+    let diagram = panels
+        .height
+        .saturating_sub(log_height)
+        .clamp(2, diagram_height);
+    diagram_panels(frame, app, view, panels, diagram);
     if !preview.is_empty() {
         let prefix = if app.busy() {
             " Findings "
@@ -412,15 +411,66 @@ pub(crate) fn wrap(text: &str, width: u16, cursor: usize) -> (Vec<String>, usize
     (lines, position.0, position.1)
 }
 
-fn diagram_panels(frame: &mut Frame, app: &App, area: Rect) {
+fn diagram_panels(frame: &mut Frame, app: &App, view: &mut View, area: Rect, diagram: u16) {
+    let gutter = area.width >= 56;
     let inner = area.inner(Margin {
-        horizontal: 5,
+        horizontal: if gutter { 5 } else { 0 },
         vertical: 0,
     });
-    let [coder, handoff, reviewer] =
-        Layout::vertical([Length(3), Length(1), Length(3)]).areas(inner);
-    frame.render_widget(agent_panel("Coder", &app.coder, coder), coder);
-    frame.render_widget(agent_panel("Reviewer", &app.reviewer, reviewer), reviewer);
+    let status_height = diagram / 2;
+    // The title uses the top border. Each open log needs one more row for its bottom border.
+    let rows = inner.height - diagram - 2;
+    let coder_rows = match (view.coder.open, view.reviewer.open) {
+        (true, true) => rows / 2,
+        (true, false) => rows,
+        _ => 0,
+    };
+    let reviewer_rows = if view.reviewer.open {
+        rows - coder_rows
+    } else {
+        0
+    };
+    let log_height = |extra: u16| Length((1 + extra).min(MAX_LOG_ROWS + 2));
+    let [coder, coder_log, handoff, reviewer, reviewer_log, _] = Layout::vertical([
+        Length(status_height),
+        log_height(coder_rows),
+        Length(diagram % 2),
+        Length(status_height),
+        log_height(reviewer_rows),
+        Min(0),
+    ])
+    .areas(inner);
+    for (role, panel, log) in [
+        (Coder, coder, coder_log),
+        (Reviewer, reviewer, reviewer_log),
+    ] {
+        let session = app.agent(role);
+        if panel.height == 3 {
+            frame.render_widget(agent_panel(name(role), session, panel), panel);
+        } else {
+            // A one-row log uses its only row for output, so move its indicators here.
+            let state = view.log(role);
+            let indicators = if state.open && log.height == 1 {
+                match (view.raw, state.scroll.top.is_some()) {
+                    (true, true) => " raw paused",
+                    (true, false) => " raw",
+                    (false, true) => " paused",
+                    (false, false) => "",
+                }
+            } else {
+                ""
+            };
+            small_agent(
+                frame,
+                session,
+                role,
+                panel,
+                view.focus == Focus::Log(role),
+                indicators,
+            );
+        }
+        log_panel(frame, app, view, role, log);
+    }
     let down = if app.reviewer.state == AgentState::Running {
         ACCENT
     } else {
@@ -433,7 +483,15 @@ fn diagram_panels(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         MUTED
     };
+    let handoff = if view.coder.open && coder_log.height >= 3 && handoff.is_empty() {
+        Rect::new(coder_log.x, coder_log.bottom() - 1, coder_log.width, 1)
+    } else {
+        handoff
+    };
     frame.render_widget(Line::from("▼").centered().fg(down), handoff);
+    if !gutter || status_height < 3 {
+        return;
+    }
     let buf = frame.buffer_mut();
     let x = area.x + 1;
     buf.set_string(x, coder.y + 1, "┏━━▶", back);
@@ -465,39 +523,37 @@ fn agent_panel(title: &str, session: &AgentSession, area: Rect) -> Paragraph<'st
     .block(block)
 }
 
-fn small_agents(frame: &mut Frame, app: &App, area: Rect, selected: Option<AgentRole>) {
-    for (i, role) in [Coder, Reviewer].into_iter().enumerate() {
-        let session = app.agent(role);
-        let (label, color) = state(session);
-        let branch = if role == Coder { "├" } else { "└" };
-        let marker = if selected == Some(role) { "▶" } else { " " };
-        let step = area.height / 2;
-        let y = area.y + i as u16 * step;
-        let detail = if step == 1 && area.width > 35 {
-            format!("  {}", session.activity)
-        } else {
-            String::new()
-        };
-        let line = Line::from(vec![
-            format!("{marker}{branch} {:8} ", name(role)).bold(),
-            label.fg(color),
-            format!("  {}{detail}", session.timer.label()).into(),
-        ]);
-        frame.render_widget(line, Rect::new(area.x, y, area.width, 1));
-        if step >= 2 {
-            frame.render_widget(
-                Line::from(format!("   {}", clip(&session.activity, area.width - 3))),
-                Rect::new(area.x, y + 1, area.width, 1),
-            );
-        }
-        if step >= 3
-            && let Some(usage) = usage_summary(session, area.width - 3)
-        {
-            frame.render_widget(
-                Line::from(format!("  {usage}")).gray(),
-                Rect::new(area.x, y + 2, area.width, 1),
-            );
-        }
+fn small_agent(
+    frame: &mut Frame,
+    session: &AgentSession,
+    role: AgentRole,
+    area: Rect,
+    selected: bool,
+    indicators: &str,
+) {
+    let (label, color) = state(session);
+    let branch = if role == Coder { "├" } else { "└" };
+    let marker = if selected { "▶" } else { " " };
+    let mut line = Line::from(format!("{marker}{branch} {:8} ", name(role)).bold());
+    let mut status = label.as_str();
+    if line.width() + Span::raw(status).width() + indicators.len() > area.width as usize {
+        status = status.split_whitespace().next().unwrap_or(status);
+    }
+    line.push_span(status.fg(color));
+    line.push_span(indicators.fg(WARN).bold());
+    let timer = format!("  {}", session.timer.label());
+    if line.width() + timer.len() <= area.width as usize {
+        line.push_span(timer);
+    }
+    if area.height == 1 && area.width > 35 {
+        line.push_span(format!("  {}", session.activity));
+    }
+    frame.render_widget(line, area);
+    if area.height >= 2 {
+        frame.render_widget(
+            Line::from(format!("   {}", clip(&session.activity, area.width - 3))),
+            Rect::new(area.x, area.y + 1, area.width, 1),
+        );
     }
 }
 
@@ -513,17 +569,26 @@ fn tree(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         Line::from(format!(" ▼ {}", status(app).0)).cyan().bold(),
         title,
     );
-    small_agents(frame, app, agents, Some(role));
+    let [coder, reviewer] = Layout::vertical([Length(1), Length(1)]).areas(agents);
+    small_agent(frame, &app.coder, Coder, coder, role == Coder, "");
+    small_agent(
+        frame,
+        &app.reviewer,
+        Reviewer,
+        reviewer,
+        role == Reviewer,
+        "",
+    );
     log_panel(frame, app, view, role, log);
 }
 
 fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, area: Rect) {
     let session = app.agent(role);
     let focused = view.focus == Focus::Log(role);
-    let (label, count, first) = if view.raw {
-        ("raw", session.raw.len(), session.first_raw)
+    let (label, count) = if view.raw {
+        ("raw", session.raw.len())
     } else {
-        ("log", session.logs.len(), session.first_log)
+        ("log", session.logs.len())
     };
     let raw = view.raw;
     let log = view.log(role);
@@ -532,12 +597,84 @@ fn log_panel(frame: &mut Frame, app: &App, view: &mut View, role: AgentRole, are
     } else {
         ""
     };
-    let title = format!(" {} {label}{paused} ", name(role));
-    let block = Block::bordered()
-        .title(title.fg(if focused { ACCENT } else { Color::Reset }))
-        .border_style(if focused { ACCENT } else { MUTED });
+    let color = if focused { ACCENT } else { Color::Reset };
+    let title = if view.mode == Mode::Dashboard {
+        let arrow = if log.open { "▾" } else { "▸" };
+        let mut title = Line::from(format!(" {arrow} {} {label}", name(role)).fg(color));
+        let startup = !log.open
+            && app.workflow.status == WorkflowStatus::Idle
+            && app.workflow.request.is_none();
+        let missing = if startup {
+            app.missing_default(role)
+        } else {
+            None
+        };
+        if missing.is_some() {
+            // Reserve the warning before the count and the potentially long saved ID.
+            let builtin = " ! built-in fallback";
+            let warning = if title.width() + builtin.len() <= area.width as usize
+                && app.assignments.selected(role).1 == Source::Builtin
+            {
+                builtin
+            } else {
+                " ! fallback"
+            };
+            title.push_span(warning.fg(WARN).bold());
+        }
+        title.push_span(paused.fg(color));
+        let entries = format!(" ({count})");
+        if title.width() + entries.len() <= area.width as usize {
+            title.push_span(entries.fg(MUTED));
+        }
+        if let Some(id) = missing {
+            let detail = format!(" · missing {id:?}").fg(WARN);
+            if title.width() + detail.width() <= area.width as usize {
+                title.push_span(detail);
+            }
+        } else if startup
+            && let Some(LogEntry::Text(warning)) = session.logs.last()
+            && warning.starts_with("! ")
+        {
+            title.push_span(format!(" · {warning}").fg(WARN));
+        }
+        if !log.open {
+            frame.render_widget(title, area);
+            return;
+        }
+        title.push_span(" ");
+        title
+    } else {
+        Line::from(format!(" {} {label}{paused} ", name(role)).fg(color))
+    };
+    // Always leave at least one output row on very short dashboards.
+    let mut block = Block::default().border_style(if focused { ACCENT } else { MUTED });
+    let mut borders = Borders::LEFT | Borders::RIGHT;
+    if area.height >= 2 {
+        borders |= Borders::TOP;
+        block = block.title(title);
+    }
+    if area.height >= 3 {
+        borders |= Borders::BOTTOM;
+    }
+    let block = block.borders(borders);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    draw_log_rows(frame, view.log_mut(role), session, role, raw, inner);
+}
+
+fn draw_log_rows(
+    frame: &mut Frame,
+    log: &mut LogView,
+    session: &AgentSession,
+    role: AgentRole,
+    raw: bool,
+    inner: Rect,
+) {
+    let (count, first) = if raw {
+        (session.raw.len(), session.first_raw)
+    } else {
+        (session.logs.len(), session.first_log)
+    };
     if count == 0 {
         let hint = if role == Coder {
             "Waiting for a request"
@@ -613,7 +750,9 @@ Workflow
 
 Navigation
   Tab / Shift+Tab   Cycle focus
-  Enter       Expand or restore focused log
+  Space       Open or hide log (up to 14 rows)
+  ← / →       Close / open focused log
+  Enter       Full screen / restore focused log
   ↑ ↓         Scroll focused log or select in tree
   PgUp / PgDn Scroll a page
   Home / End  Oldest / follow latest

@@ -8,10 +8,12 @@ Run `cargo run --locked` from a Git checkout with Codex configured. Enter sends 
 | Key | Action |
 | --- | --- |
 | F1 | Show shortcuts. Outside the prompt, `?` also opens help. |
-| Enter | Submit a prompt when idle or expand the focused log. |
+| Enter | Submit a prompt when idle or toggle full screen for the focused log. |
 | ← / →, Home / End, Backspace / Delete | Edit the draft. Bracketed paste supports multiple lines. |
 | ↑ / ↓ | Recall prompts, scroll a focused log or select an agent in the tree. |
 | Tab / Shift+Tab | Move focus between the prompt and logs. |
+| Space | Open or hide the focused log below its agent. In the prompt, Space inserts a space. |
+| ← / → | Close or open the focused log on the dashboard. |
 | PgUp / PgDn, Home / End | Page through a log or jump to the start or live tail. |
 | F2 | Recheck a completed coding task against its original request and Git baseline. Otherwise, review only the current diff. A diff check cannot approve the task or start an automatic revision. |
 | F3 | Send the accepted verdict and findings shown in F6 to a resumable coder. |
@@ -21,7 +23,9 @@ Run `cargo run --locked` from a Git checkout with Codex configured. Enter sends 
 | Ctrl+C | Cancel the active agent or quit when idle. |
 | Esc | Return to the dashboard, return focus to the prompt or quit from the prompt. |
 
-The dashboard shows both logs from 76 columns up. Narrow terminals show the selected log. Use Tab to switch agents. The minimum size is 28×10. While the resize warning is visible, Seigyo preserves the draft and ignores input except Ctrl+C and Esc.
+Each agent starts with a one-line log summary. From the prompt, press Tab for Coder or Shift+Tab for Reviewer, then Space to show the log. Each open log shows up to 14 lines inside its border. Open both to split the available rows. Use ↑ / ↓ or PgUp / PgDn to scroll, End to follow new output, or Enter for the full-screen view. Press Space again to hide a log. Both agents keep collecting output while their logs are hidden. Esc returns focus to the prompt.
+
+The minimum size is 28×10. While the resize warning is visible, Seigyo preserves the draft and ignores input except Ctrl+C and Esc.
 
 ## Review results
 
