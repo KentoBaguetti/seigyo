@@ -898,3 +898,47 @@ fn collapsed_logs_identify_each_missing_profile_before_launch() {
         }
     }
 }
+
+#[test]
+fn one_row_logs_keep_raw_and_pause_visible_beside_each_agent() {
+    let (mut app, mut view) = sample();
+    app.workflow.notice = Some("Check tests".into());
+    for role in [Coder, Reviewer] {
+        for i in 0..3 {
+            send(&mut app, role, Raw(format!("event-{i}")));
+        }
+        view.key(key(Tab), &app);
+        view.key(key(Right), &app);
+    }
+    view.key(key(BackTab), &app);
+    screen(&app, &mut view, 28, 10);
+    view.key(key(Home), &app);
+    let paused = screen(&app, &mut view, 28, 10);
+    let status = |text: &str, role| {
+        text.lines()
+            .find(|line| line.contains(name(role)))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(status(&paused, Coder).contains("paused"), "{paused}");
+    assert!(!status(&paused, Reviewer).contains("paused"));
+
+    view.key(key(F(4)), &app);
+    let raw = screen(&app, &mut view, 28, 10);
+    for role in [Coder, Reviewer] {
+        assert!(status(&raw, role).contains("raw"), "{raw}");
+    }
+    assert!(!raw.contains("paused"));
+    assert_eq!(raw.matches("event-2").count(), 2);
+    view.key(key(Tab), &app);
+    view.key(key(Home), &app);
+    let held = screen(&app, &mut view, 28, 10);
+    assert!(status(&held, Reviewer).contains("raw paused"), "{held}");
+    assert!(held.contains("event-0") && held.contains("event-2"));
+    view.key(key(End), &app);
+    let live = screen(&app, &mut view, 28, 10);
+    assert!(!live.contains("paused") && live.matches("event-2").count() == 2);
+    view.key(key(F(4)), &app);
+    let clean = screen(&app, &mut view, 28, 10);
+    assert!(!status(&clean, Coder).contains("raw") && !status(&clean, Reviewer).contains("raw"));
+}

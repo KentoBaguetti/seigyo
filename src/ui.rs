@@ -448,7 +448,26 @@ fn diagram_panels(frame: &mut Frame, app: &App, view: &mut View, area: Rect, dia
         if panel.height == 3 {
             frame.render_widget(agent_panel(name(role), session, panel), panel);
         } else {
-            small_agent(frame, session, role, panel, view.focus == Focus::Log(role));
+            // A one-row log uses its only row for output, so move its indicators here.
+            let state = view.log(role);
+            let indicators = if state.open && log.height == 1 {
+                match (view.raw, state.scroll.top.is_some()) {
+                    (true, true) => " raw paused",
+                    (true, false) => " raw",
+                    (false, true) => " paused",
+                    (false, false) => "",
+                }
+            } else {
+                ""
+            };
+            small_agent(
+                frame,
+                session,
+                role,
+                panel,
+                view.focus == Focus::Log(role),
+                indicators,
+            );
         }
         log_panel(frame, app, view, role, log);
     }
@@ -510,15 +529,22 @@ fn small_agent(
     role: AgentRole,
     area: Rect,
     selected: bool,
+    indicators: &str,
 ) {
     let (label, color) = state(session);
     let branch = if role == Coder { "├" } else { "└" };
     let marker = if selected { "▶" } else { " " };
-    let mut line = Line::from(vec![
-        format!("{marker}{branch} {:8} ", name(role)).bold(),
-        label.fg(color),
-        format!("  {}", session.timer.label()).into(),
-    ]);
+    let mut line = Line::from(format!("{marker}{branch} {:8} ", name(role)).bold());
+    let mut status = label.as_str();
+    if line.width() + Span::raw(status).width() + indicators.len() > area.width as usize {
+        status = status.split_whitespace().next().unwrap_or(status);
+    }
+    line.push_span(status.fg(color));
+    line.push_span(indicators.fg(WARN).bold());
+    let timer = format!("  {}", session.timer.label());
+    if line.width() + timer.len() <= area.width as usize {
+        line.push_span(timer);
+    }
     if area.height == 1 && area.width > 35 {
         line.push_span(format!("  {}", session.activity));
     }
@@ -544,8 +570,15 @@ fn tree(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         title,
     );
     let [coder, reviewer] = Layout::vertical([Length(1), Length(1)]).areas(agents);
-    small_agent(frame, &app.coder, Coder, coder, role == Coder);
-    small_agent(frame, &app.reviewer, Reviewer, reviewer, role == Reviewer);
+    small_agent(frame, &app.coder, Coder, coder, role == Coder, "");
+    small_agent(
+        frame,
+        &app.reviewer,
+        Reviewer,
+        reviewer,
+        role == Reviewer,
+        "",
+    );
     log_panel(frame, app, view, role, log);
 }
 
