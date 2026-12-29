@@ -104,9 +104,12 @@ impl App {
         }
     }
     pub fn task_profile_id(&self, role: AgentRole) -> Option<&str> {
-        let has_profile = self.workflow.request.is_some()
-            || (role == AgentRole::Reviewer && self.workflow.diff.is_some());
-        has_profile.then(|| self.profiles.id(role))
+        if self.workflow.request.is_some() {
+            return Some(self.profiles.id(role));
+        }
+        // A standalone F2 review has no request. Its Reviewer keeps the captured profile.
+        let agent = self.agent(role);
+        agent.is_running().then(|| agent.profile_id()).flatten()
     }
 
     fn assign_profile(&mut self, role: AgentRole, action: crate::picker::Assignment) {

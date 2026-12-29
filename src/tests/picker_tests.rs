@@ -202,3 +202,23 @@ fn uppercase_use_save_and_clear_keys_match_the_footer() {
         Some("user.expert")
     );
 }
+
+#[test]
+fn standalone_review_shows_the_running_reviewer_profile() {
+    let fixture = Fixture::new();
+    let mut app = fixture.start();
+    let mut view = View::default();
+    assert!(matches!(
+        app.update(Action::ManualReview),
+        Some(Effect::StartAgent { .. })
+    ));
+    key(&mut app, &mut view, F(7));
+    let text = screen(&app, &mut view, 80, 24);
+    assert!(
+        text.contains("Profiles · Reviewer") && text.contains("Current: Reviewer"),
+        "{text}"
+    );
+    assert_eq!(app.task_profile_id(Coder), None);
+    app.update(Action::Agent(Reviewer, AgentEvent::Cancelled));
+    assert!(screen(&app, &mut view, 80, 24).contains("Current: —"));
+}
