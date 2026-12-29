@@ -20,6 +20,7 @@ Run `cargo run --locked` from a Git checkout with Codex configured. Enter sends 
 | F4 | Toggle readable activity and raw Codex stdout. From F6, open the raw reviewer log. Raw events can include sensitive workspace data. |
 | F5 | Switch between the handoff diagram and the two-agent task tree. |
 | F6 | Read the request, review history, Git summary and token totals. |
+| F7 | Open the profile picker. |
 | Ctrl+C | Cancel the active agent or quit when idle. |
 | Esc | Return to the dashboard, return focus to the prompt or quit from the prompt. |
 
@@ -41,7 +42,9 @@ Prompt history and each agent's readable and raw logs stay in memory, with up to
 
 ## Profiles and skill setup
 
-Seigyo loads personal profiles from `~/.config/seigyo/agents/` and reads project defaults from `~/.config/seigyo/projects/`. Without settings, it uses the built-in Coder and Reviewer. Profile selection controls and editing are planned for later releases.
+Seigyo loads personal profiles from `~/.config/seigyo/agents/` and reads project defaults from `~/.config/seigyo/projects/`. Without settings, it uses the built-in Coder and Reviewer. Press F7 to see the current and next profiles and the saved default. Use Tab to switch roles. Browse with the arrow keys and press Enter to preview the inherited and local rules and skills. Press U in the preview to use the profile for this session, or S to save it as the project default. Press C to clear a session choice. Esc restores the previous screen and draft.
+
+A successful save clears the temporary choice for that role. A failed save preserves it. Assignment changes apply to future tasks. The current task keeps its profiles through review and revision.
 
 Each Markdown file can contain up to 32 KiB, including its JSON header. Resolved instructions can contain up to 64 KiB, including the two newlines between nonempty parent and child rules. Seigyo counts UTF-8 bytes. A NUL byte or an exceeded limit makes that profile and its descendants unavailable. Seigyo reports the error and keeps unrelated profiles available.
 

@@ -76,8 +76,27 @@ impl ProjectSettings {
     }
 
     pub fn save(&self, assignments: &mut Assignments, role: AgentRole, id: &str) -> io::Result<()> {
+        self.save_default(assignments, role, id, false)
+    }
+
+    pub fn try_save(
+        &self,
+        assignments: &mut Assignments,
+        role: AgentRole,
+        id: &str,
+    ) -> io::Result<()> {
+        self.save_default(assignments, role, id, true)
+    }
+
+    fn save_default(
+        &self,
+        assignments: &mut Assignments,
+        role: AgentRole,
+        id: &str,
+        nonblocking: bool,
+    ) -> io::Result<()> {
         assignments.set_project_default(role, id, |role, id| {
-            update_file(&self.file, || {
+            update_file(&self.file, nonblocking, || {
                 let mut defaults = self.read()?;
                 match role {
                     AgentRole::Coder => defaults.coder = Some(id.to_owned()),
@@ -175,7 +194,11 @@ fn project_directory(cwd: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other(message.trim().to_owned()))
 }
 
-fn update_file(path: &Path, update: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<()> {
+fn update_file(
+    path: &Path,
+    nonblocking: bool,
+    update: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
     let lock = File::options()
@@ -184,7 +207,17 @@ fn update_file(path: &Path, update: impl FnOnce() -> io::Result<Vec<u8>>) -> io:
         .create(true)
         .truncate(false)
         .open(path.with_added_extension("lock"))?;
-    lock.lock()?;
+    if nonblocking {
+        lock.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Another save is in progress. Try again.",
+            ),
+            fs::TryLockError::Error(error) => error,
+        })?;
+    } else {
+        lock.lock()?;
+    }
     let contents = update()?;
     let temporary = path.with_added_extension(format!("{}.tmp", std::process::id()));
     let mut options = OpenOptions::new();

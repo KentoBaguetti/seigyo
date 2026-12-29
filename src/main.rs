@@ -6,6 +6,7 @@ mod event;
 mod input;
 mod keybindings;
 mod launch;
+mod picker;
 mod runtime;
 mod session;
 mod skills;
@@ -43,14 +44,19 @@ fn startup(home: Option<&Path>, cwd: &Path) -> App {
     };
     let config = home.join(".config/seigyo");
     let registry = Registry::load(&config.join("agents"));
-    let (assignments, warning) = match ProjectSettings::discover(&config, cwd) {
-        Ok(settings) => settings.load(registry),
+    let (assignments, settings, warning) = match ProjectSettings::discover(&config, cwd) {
+        Ok(settings) => {
+            let (assignments, warning) = settings.load(registry);
+            (assignments, Some(settings), warning)
+        }
         Err(error) => (
             Assignments::new(registry, None, None),
+            None,
             Some(error.to_string()),
         ),
     };
     let mut app = App::with_assignments(assignments);
+    app.project_settings = settings;
     app.skills.directory = Some(home.join(".agents/skills"));
     if let Some(message) = warning {
         app.coder
