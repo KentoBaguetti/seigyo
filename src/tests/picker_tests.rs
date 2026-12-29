@@ -222,3 +222,21 @@ fn standalone_review_shows_the_running_reviewer_profile() {
     app.update(Action::Agent(Reviewer, AgentEvent::Cancelled));
     assert!(screen(&app, &mut view, 80, 24).contains("Current: —"));
 }
+
+#[test]
+fn resize_warning_blocks_picker_assignments_until_redrawn() {
+    let fixture = Fixture::new();
+    let mut app = fixture.start();
+    let mut view = View::default();
+    for code in [F(7), Down, Down, Down, Enter] {
+        key(&mut app, &mut view, code);
+    }
+    screen(&app, &mut view, 20, 6);
+    assert!(view.resize_warning);
+    // The terminal grew back before the next draw, but the warning is still shown.
+    assert_eq!(key(&mut app, &mut view, Char('u')), None);
+    assert_eq!(app.assignments.selected(Coder).0.id, CODER);
+    screen(&app, &mut view, 80, 24);
+    key(&mut app, &mut view, Char('u'));
+    assert_eq!(app.assignments.selected(Coder).0.id, "user.expert");
+}

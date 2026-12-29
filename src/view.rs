@@ -150,7 +150,7 @@ impl View {
             return match event {
                 Event::Key(key)
                     if key.kind == KeyEventKind::Press
-                        && (Self::fits(size.width, size.height)
+                        && ((!self.resize_warning && Self::fits(size.width, size.height))
                             || matches!(key.code, KeyCode::Esc | KeyCode::F(7))
                             || (key.code == KeyCode::Char('c')
                                 && key.modifiers.contains(KeyModifiers::CONTROL))) =>
