@@ -753,7 +753,7 @@ Workflow
               Otherwise review only the current diff
   F3          Send pending findings back to coder
   F6          Task, review history and workspace totals
-  F7          Browse profiles and change assignments
+  F7          Browse, edit and assign profiles
 
 Navigation
   Tab / Shift+Tab   Cycle focus

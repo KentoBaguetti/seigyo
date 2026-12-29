@@ -7,7 +7,7 @@ Seigyo owns the terminal interface and the coder–reviewer workflow. The local 
 ## From input to agent events
 
 1. The terminal loop reads Crossterm events and refreshes the Ratatui view. `View` maps input to actions based on which panel has focus.
-2. `App::update` applies an action to session and workflow state. It returns effects for operations such as reading Git HEAD, starting or cancelling an agent, and checking skills.
+2. `App::update` applies an action to session and workflow state. It returns effects for operations such as reading Git HEAD, starting or cancelling an agent, checking skills, and saving profiles or project defaults.
 3. `Runtime` executes effects. For each turn it launches `codex exec --json`, using `resume` when that role already has a usable thread. Seigyo selects the model in [`src/codex.rs`](../src/codex.rs).
 4. The process runner reads stdout and stderr. The JSON decoder extracts thread IDs, activity, token usage, and the reviewer's latest completed message. The terminal loop drains those events into `App` and redraws the dashboard. The Git workspace watcher updates the workspace summary independently.
 
@@ -25,6 +25,8 @@ F2 uses the original task context when the coder completed and the baseline is a
 
 The next task resolves each role's profile in order of precedence: session choice, saved project default, then built-in profile. Seigyo loads personal Markdown definitions and resolves their inheritance at startup. Saved defaults are keyed by the canonical Git common directory, so branches and linked worktrees share them. Outside Git, Seigyo keys settings by the canonical launch directory.
 
+The editor validates a draft against the registry before it requests a save. The runtime takes a nonblocking file lock and publishes the changed file atomically. It rejects new IDs that collide on disk and edits whose source bytes have changed since load. After a successful save, the app updates the saved profile and its descendants in the registry.
+
 The skill setup uses `codex app-server` to discover installed copies when a selected profile names a skill. Before a task starts, Seigyo captures the resolved profile instructions and exact skill paths for both roles. Reviews, revisions, and manual retries for that task use the snapshot. If a role's profile ID, resolved instructions, or skill paths change, Seigyo starts a fresh thread for that role on the next task. A failed or cancelled first turn also clears its thread ID.
 
 Seigyo keeps prompt history, review history, and dashboard logs in memory. Saved project defaults and confirmed skill installations persist on disk. See [profiles and skills](profiles-and-skills.md) for configuration and setup.
@@ -33,7 +35,7 @@ Seigyo keeps prompt history, review history, and dashboard logs in memory. Saved
 
 | Area | Files and responsibilities |
 | --- | --- |
-| Terminal interface | [`main.rs`](../src/main.rs) runs the event loop. [`view.rs`](../src/view.rs) handles focus and input routing. [`ui.rs`](../src/ui.rs) draws the interface. |
+| Terminal interface | [`main.rs`](../src/main.rs) runs the event loop. [`view.rs`](../src/view.rs) handles focus and input routing. [`ui.rs`](../src/ui.rs) draws the interface. [`picker.rs`](../src/picker.rs) and [`editor.rs`](../src/editor.rs) handle profile browsing and editing. |
 | Task state | [`app.rs`](../src/app.rs) applies actions and coordinates handoffs. [`workflow.rs`](../src/workflow.rs) tracks the task baseline, verdicts, and revision budget. [`session.rs`](../src/session.rs) holds per-role state and logs. |
 | Agent execution | [`runtime.rs`](../src/runtime.rs) runs effects and routes events. [`agent.rs`](../src/agent.rs) manages the Codex subprocess. [`codex.rs`](../src/codex.rs) builds CLI arguments and decodes events. |
 | Configuration | [`profiles/`](../src/profiles/) loads and resolves profiles. [`assignments.rs`](../src/assignments.rs) selects a profile per role. [`settings.rs`](../src/settings.rs) saves project defaults. [`skills/`](../src/skills/) handles discovery and installation. [`launch.rs`](../src/launch.rs) captures task profiles. |

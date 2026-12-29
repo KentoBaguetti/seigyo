@@ -43,6 +43,11 @@ impl Runtime {
                     self.setup = Some((rx, task));
                 }
             }
+            Effect::SaveProjectDefault(settings, role, id) => {
+                let result = settings.try_write_default(role, &id);
+                return Some(Action::ProjectDefaultSaved(role, id, result));
+            }
+            Effect::SaveProfile(save) => return Some(Action::ProfileSaved(save.write())),
             Effect::CaptureBaseline => return Some(Action::BaselineCaptured(git_head())),
             Effect::StartAgent { request, profile } => self.start(request, profile),
             Effect::CancelAgent => self.cancel(),

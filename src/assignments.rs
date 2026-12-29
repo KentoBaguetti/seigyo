@@ -57,6 +57,10 @@ impl Assignments {
         &self.registry
     }
 
+    pub fn registry_mut(&mut self) -> &mut Registry {
+        &mut self.registry
+    }
+
     pub fn role(&self, role: AgentRole) -> &RoleAssignment {
         match role {
             AgentRole::Coder => &self.coder,
@@ -109,11 +113,15 @@ impl Assignments {
     ) -> io::Result<()> {
         self.validate(id).map_err(io::Error::other)?;
         save(role, id)?;
+        self.apply_saved_default(role, id.to_owned());
+        Ok(())
+    }
+
+    pub fn apply_saved_default(&mut self, role: AgentRole, id: String) {
         *self.role_mut(role) = RoleAssignment {
-            project_default: Some(id.to_owned()),
+            project_default: Some(id),
             session_override: None,
         };
-        Ok(())
     }
 
     fn validate(&self, id: &str) -> Result<(), String> {

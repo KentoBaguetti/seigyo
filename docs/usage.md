@@ -19,7 +19,7 @@ Start with the [quick start](../README.md#quick-start). Use this page for shortc
 | F4 | Toggle readable activity and raw Codex stdout. From F6, open the raw reviewer log. Raw events can include sensitive workspace data. |
 | F5 | Switch between the handoff diagram and the two-agent task tree. |
 | F6 | Read the request, review history, Git summary and token totals. |
-| F7 | Open the profile picker. |
+| F7 | Open the profile picker and editor. |
 | Ctrl+C | Cancel the active agent or quit when idle. |
 | Esc | Return to the dashboard, return focus to the prompt or quit from the prompt. |
 

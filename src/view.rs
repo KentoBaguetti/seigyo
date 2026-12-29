@@ -146,8 +146,14 @@ impl View {
             }
             return crate::skills::screen::input(&app.skills, event).map(Action::Skills);
         }
-        if self.picker.is_some() {
+        if let Some(picker) = &mut self.picker {
             return match event {
+                Event::Paste(text)
+                    if !self.resize_warning && Self::fits(size.width, size.height) =>
+                {
+                    picker.paste(text, app);
+                    None
+                }
                 Event::Key(key)
                     if key.kind == KeyEventKind::Press
                         && ((!self.resize_warning && Self::fits(size.width, size.height))
@@ -193,7 +199,9 @@ impl View {
         }
         if let Some(picker) = &mut self.picker {
             if matches!(code, Esc | F(7)) {
-                self.picker = None;
+                if picker.close(key, app) {
+                    self.picker = None;
+                }
                 return None;
             }
             return picker.key(key, app);
