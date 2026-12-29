@@ -9,7 +9,10 @@ use ratatui::{
 use seigyo::profiles::{Definition, PreparedSave, Profile, Registry, valid_skill_reference};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{input::Input, view::Scroll};
+use crate::{
+    input::{Input, terminal_text},
+    view::Scroll,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Field {
@@ -346,7 +349,7 @@ impl Editor {
         if !matches!(self.dialog, Dialog::Form) {
             return;
         }
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = terminal_text(&text);
         if self.field == Field::Instructions {
             self.instructions.insert(&text);
             return;
@@ -404,10 +407,10 @@ impl Editor {
                 let [top, body, bottom] =
                     Layout::vertical([Length(1), Min(1), Length(1)]).areas(area);
                 frame.render_widget(Paragraph::new(" Profile save or input error").yellow(), top);
-                let rows = crate::ui::wrap(message, body.width, usize::MAX).0;
+                let rows = crate::ui::wrap(&terminal_text(message), body.width, usize::MAX).0;
                 scroll.page = body.height as usize;
                 scroll.max = rows.len().saturating_sub(scroll.page);
-                let start = scroll.top.unwrap_or(0).min(scroll.max);
+                let start = scroll.top.unwrap_or(scroll.max).min(scroll.max);
                 frame.render_widget(
                     Paragraph::new(
                         rows.into_iter()

@@ -578,3 +578,111 @@ fn editing_a_parent_mid_task_preserves_both_snapshots_through_review_and_retries
         if request.thread_id.is_none() && profile.instructions == "Old parent\nNew parent rule\n\nLocal rule")
     );
 }
+
+#[test]
+fn long_save_error_can_scroll_to_its_last_line_at_minimum_size() {
+    let fixture = Fixture::new();
+    let mut app = fixture.start();
+    let mut view = View::default();
+    for code in [F(7), Char('n')] {
+        key(&mut app, &mut view, code);
+    }
+    let name = format!("{} last-line", "r".repeat(220));
+    paste(&app, &mut view, &name);
+    let effect = ctrl_s(&mut app, &mut view);
+    let path = fixture
+        .0
+        .join(".config/seigyo/agents")
+        .join(format!("{}.md", name.replace(' ', "-")));
+    fs::write(&path, "created externally").unwrap();
+    run_profile_save(&mut app, effect);
+
+    let top = screen(&app, &mut view, 28, 10);
+    assert!(top.contains("Cannot save"));
+    assert!(!top.contains("last-line.md"));
+    key(&mut app, &mut view, End);
+    let bottom = screen(&app, &mut view, 28, 10);
+    assert!(
+        bottom
+            .split_whitespace()
+            .collect::<String>()
+            .contains("last-line.md"),
+        "{bottom}"
+    );
+    key(&mut app, &mut view, Home);
+    assert_eq!(screen(&app, &mut view, 28, 10), top);
+}
+
+#[test]
+fn resize_preserves_the_editor_form_and_visible_discard_confirmation() {
+    let fixture = Fixture::new();
+    let mut app = fixture.start();
+    let mut view = View::default();
+    for code in [F(7), Char('n')] {
+        key(&mut app, &mut view, code);
+    }
+    paste(&app, &mut view, "Unfinished");
+    let small = Size::new(25, 9);
+    assert!(
+        view.event(
+            Event::Key(KeyEvent::new(Esc, KeyModifiers::NONE)),
+            &app,
+            small
+        )
+        .is_none()
+    );
+    assert!(screen(&app, &mut view, small.width, small.height).contains("Resize to edit profile"));
+    key(&mut app, &mut view, F(7));
+    let form = screen(&app, &mut view, 28, 10);
+    assert!(
+        form.contains("Name Unfinished") && !form.contains("Discard unsaved changes?"),
+        "{form}"
+    );
+
+    key(&mut app, &mut view, Esc);
+    let dialog = screen(&app, &mut view, 28, 10);
+    assert!(dialog.contains("Discard unsaved changes?"));
+    screen(&app, &mut view, small.width, small.height);
+    for code in [Esc, F(7), Char('y')] {
+        key(&mut app, &mut view, code);
+    }
+    assert_eq!(screen(&app, &mut view, 28, 10), dialog);
+    key(&mut app, &mut view, Esc);
+    assert!(screen(&app, &mut view, 28, 10).contains("Name Unfinished"));
+}
+
+#[test]
+fn paste_sanitizes_profile_fields_and_preview_sanitizes_existing_files() {
+    let fixture = Fixture::new();
+    let external = fixture.0.join(".config/seigyo/agents/expert.md");
+    fs::write(
+        &external,
+        "---\n{\"name\":\"Expert\",\"extends\":\"user.base\"}\n---\nBefore\x1b[31m\tAfter\x07",
+    )
+    .unwrap();
+    let mut app = fixture.start();
+    let mut view = View::default();
+    for code in [F(7), Down, Down, Down, Enter] {
+        key(&mut app, &mut view, code);
+    }
+    let preview = screen(&app, &mut view, 80, 24);
+    assert!(preview.contains("Before[31m    After"), "{preview}");
+    assert!(!preview.contains(['\x1b', '\x07', '\t']));
+
+    key(&mut app, &mut view, Char('n'));
+    paste(&app, &mut view, "Rust\tEditor\x07");
+    key(&mut app, &mut view, BackTab);
+    paste(&app, &mut view, "First\r\n\tSecond\x1b[31m\x07\rThird");
+    let effect = ctrl_s(&mut app, &mut view);
+    run_profile_save(&mut app, effect);
+    let restarted = fixture.start();
+    let profile = restarted
+        .assignments
+        .registry()
+        .get("user.rust-editor")
+        .unwrap();
+    assert_eq!(profile.local.name, "Rust    Editor");
+    assert_eq!(profile.local.instructions, "First\n    Second[31m\nThird");
+    let saved = fs::read_to_string(fixture.0.join(".config/seigyo/agents/rust-editor.md")).unwrap();
+    assert!(!saved.contains(['\x1b', '\x07', '\t', '\r']));
+}

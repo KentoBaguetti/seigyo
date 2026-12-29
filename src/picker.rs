@@ -15,6 +15,7 @@ use crate::{
     app::{Action, App},
     editor::{Editor, Outcome},
     event::AgentRole::{self, *},
+    input::terminal_text,
     view::Scroll,
 };
 
@@ -67,6 +68,10 @@ impl Picker {
 
     fn selected<'a>(&self, registry: &'a Registry) -> &'a Profile {
         registry.profiles().nth(self.selected).expect("profile row")
+    }
+
+    pub fn editor_open(&self) -> bool {
+        self.editor.is_some()
     }
 
     pub fn close(&mut self, key: KeyEvent, app: &App) -> bool {
@@ -260,7 +265,7 @@ impl Picker {
 
         if self.preview {
             let profile = self.selected(registry);
-            let text = preview(profile, registry);
+            let text = terminal_text(&preview(profile, registry));
             let rows = crate::ui::wrap(&text, body.width, usize::MAX).0;
             self.scroll.page = body.height as usize;
             self.scroll.max = rows.len().saturating_sub(self.scroll.page);

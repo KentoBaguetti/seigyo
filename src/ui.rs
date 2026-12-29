@@ -109,8 +109,12 @@ pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
     if view.resize_warning {
         let keys = if app.skills.open() {
             "Resize for skill setup"
-        } else if view.picker.is_some() {
-            "Esc Close profiles"
+        } else if let Some(picker) = &view.picker {
+            if picker.editor_open() {
+                "Resize to edit profile"
+            } else {
+                "Esc Close profiles"
+            }
         } else if app.busy() {
             "Ctrl+C cancel · Esc quit"
         } else {

@@ -9,6 +9,15 @@ pub enum Edit {
 use crossterm::event::KeyCode;
 use unicode_segmentation::UnicodeSegmentation;
 
+pub fn terminal_text(text: &str) -> String {
+    let mut text = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    text.retain(|c| c == '\n' || !c.is_control());
+    text
+}
+
 #[derive(Default)]
 pub struct Input {
     pub text: String,
