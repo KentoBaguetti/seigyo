@@ -95,6 +95,7 @@ pub struct View {
     pub resize_warning: bool,
     pub focus: Focus,
     pub mode: Mode,
+    pub picker: Option<crate::picker::Picker>,
     pub raw: bool,
     pub coder: LogView,
     pub reviewer: LogView,
@@ -145,6 +146,20 @@ impl View {
             }
             return crate::skills::screen::input(&app.skills, event).map(Action::Skills);
         }
+        if self.picker.is_some() {
+            return match event {
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && ((!self.resize_warning && Self::fits(size.width, size.height))
+                            || matches!(key.code, KeyCode::Esc | KeyCode::F(7))
+                            || (key.code == KeyCode::Char('c')
+                                && key.modifiers.contains(KeyModifiers::CONTROL))) =>
+                {
+                    self.key(key, app)
+                }
+                _ => None,
+            };
+        }
         // A resize can occur between drawing the frame and reading the key.
         if self.resize_warning || !Self::fits(size.width, size.height) {
             return match event {
@@ -175,6 +190,17 @@ impl View {
         let code = key.code;
         if key.modifiers.contains(KeyModifiers::CONTROL) && code == Char('c') {
             return keybindings::action(key);
+        }
+        if let Some(picker) = &mut self.picker {
+            if matches!(code, Esc | F(7)) {
+                self.picker = None;
+                return None;
+            }
+            return picker.key(key, app);
+        }
+        if code == F(7) {
+            self.picker = Some(crate::picker::Picker::new(self.role(app), app));
+            return None;
         }
         if code == Esc {
             if self.mode != Dashboard {

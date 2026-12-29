@@ -1,5 +1,5 @@
 use crate::launch::{Choices, LaunchProfile, TaskProfiles};
-use seigyo::assignments::Assignments;
+use seigyo::{assignments::Assignments, settings::ProjectSettings};
 use std::sync::Arc;
 
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
 #[derive(Debug)]
 pub enum Action {
     Skills(crate::skills::Action),
+    Profile(AgentRole, crate::picker::Assignment),
     Edit(Edit),
     Agent(AgentRole, AgentEvent),
     PromptSubmitted,
@@ -36,6 +37,8 @@ pub enum Effect {
 
 pub struct App {
     pub assignments: Assignments,
+    pub project_settings: Option<ProjectSettings>,
+    pub profile_message: String,
     profiles: TaskProfiles,
     pub skills: crate::skills::Setup,
     pub coder: AgentSession,
@@ -58,6 +61,8 @@ impl App {
             profiles: TaskProfiles::capture(&assignments, &Choices::new()),
             skills: Default::default(),
             assignments,
+            project_settings: None,
+            profile_message: String::new(),
             coder: AgentSession::new(),
             reviewer: AgentSession::new(),
             input: Input::default(),
@@ -98,6 +103,39 @@ impl App {
             AgentRole::Reviewer => &self.reviewer,
         }
     }
+    pub fn task_profile_id(&self, role: AgentRole) -> Option<&str> {
+        if self.workflow.request.is_some() {
+            return Some(self.profiles.id(role));
+        }
+        // A standalone F2 review has no request. Its Reviewer keeps the captured profile.
+        let agent = self.agent(role);
+        agent.is_running().then(|| agent.profile_id()).flatten()
+    }
+
+    fn assign_profile(&mut self, role: AgentRole, action: crate::picker::Assignment) {
+        use crate::picker::Assignment::*;
+        self.profile_message = match action {
+            Use(id) => match self.assignments.use_for_session(role, &id) {
+                Ok(()) => "Session choice set.".into(),
+                Err(error) => error,
+            },
+            Clear => {
+                self.assignments.clear_override(role);
+                "Session choice cleared.".into()
+            }
+            Save(id) => match &self.project_settings {
+                Some(settings) => match settings.try_save(&mut self.assignments, role, &id) {
+                    Ok(()) => "Project default saved.".into(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        "Save busy. Try again.".into()
+                    }
+                    Err(error) => format!("Cannot save: {error}"),
+                },
+                None => "Cannot save: project settings unavailable.".into(),
+            },
+        };
+    }
+
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         let busy = self.busy();
         let (role, prompt) = match action {
@@ -112,6 +150,10 @@ impl App {
                     .map(Effect::Skills);
             }
             _ if self.skills.open() => return None,
+            Action::Profile(role, choice) => {
+                self.assign_profile(role, choice);
+                return None;
+            }
             Action::Edit(edit) => {
                 self.input.update(edit);
                 return None;

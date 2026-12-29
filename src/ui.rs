@@ -109,6 +109,8 @@ pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
     if view.resize_warning {
         let keys = if app.skills.open() {
             "Resize for skill setup"
+        } else if view.picker.is_some() {
+            "Esc Close profiles"
         } else if app.busy() {
             "Ctrl+C cancel · Esc quit"
         } else {
@@ -124,6 +126,9 @@ pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
     }
     if app.skills.open() {
         return crate::skills::screen::draw(frame, &app.skills);
+    }
+    if let Some(picker) = &mut view.picker {
+        return picker.draw(frame, app);
     }
     let [header, body, footer] = Layout::vertical([Length(2), Min(1), Length(2)]).areas(area);
     draw_header(frame, app, view, header);
@@ -285,6 +290,7 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         actions.push(if view.raw { "F4 Readable" } else { "F4 Raw" });
         actions.push("F5 Tree");
     }
+    actions.push("F7 Profiles");
     if area.width < 55 && view.focus == Focus::Prompt && view.mode == Mode::Dashboard {
         actions.retain(|&action| action != "F1 Help");
         actions.insert(2.min(actions.len()), "F1 Help");
@@ -747,6 +753,7 @@ Workflow
               Otherwise review only the current diff
   F3          Send pending findings back to coder
   F6          Task, review history and workspace totals
+  F7          Browse profiles and change assignments
 
 Navigation
   Tab / Shift+Tab   Cycle focus

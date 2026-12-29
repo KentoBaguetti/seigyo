@@ -38,6 +38,13 @@ impl TaskProfiles {
         }
     }
 
+    pub fn id(&self, role: AgentRole) -> &str {
+        match role {
+            AgentRole::Coder => &self.coder.id,
+            AgentRole::Reviewer => &self.reviewer.id,
+        }
+    }
+
     pub fn get(&self, role: AgentRole) -> Arc<LaunchProfile> {
         match role {
             AgentRole::Coder => self.coder.clone(),

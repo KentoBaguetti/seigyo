@@ -91,6 +91,10 @@ impl AgentSession {
         self.profile = Some(profile);
     }
 
+    pub fn profile_id(&self) -> Option<&str> {
+        self.profile.as_deref().map(|profile| profile.id.as_str())
+    }
+
     pub fn begin_turn(&mut self) {
         self.fresh = self.thread_id.is_none();
         self.timer.start();

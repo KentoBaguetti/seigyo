@@ -33,12 +33,12 @@ impl Drop for Directory {
 fn concurrent_updates_read_the_latest_file_under_the_lock() {
     let dir = Directory::new();
     let path = dir.0.join("config/settings.json");
-    update_file(&path, || Ok(Vec::new())).unwrap();
+    update_file(&path, false, || Ok(Vec::new())).unwrap();
     std::thread::scope(|s| {
         for i in 0..8 {
             let path = &path;
             s.spawn(move || {
-                update_file(path, || {
+                update_file(path, false, || {
                     let mut data = fs::read(path)?;
                     data.push(i);
                     Ok(data)
@@ -243,4 +243,27 @@ fn corrupt_or_mismatched_files_are_not_overwritten() {
         assert_eq!(choices.selected(Coder).1, Source::Session);
         assert_eq!(fs::read(&settings.file).unwrap(), data.as_bytes());
     }
+}
+
+#[test]
+fn picker_save_reports_lock_contention_and_keeps_the_override() {
+    let dir = Directory::new();
+    let settings = ProjectSettings::discover(&dir.0.join("config"), &dir.0).unwrap();
+    let mut assignments = Assignments::default();
+    settings.save(&mut assignments, Coder, CODER).unwrap();
+    assignments.use_for_session(Coder, REVIEWER).unwrap();
+    let lock = File::open(settings.file.with_added_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    let error = settings
+        .try_save(&mut assignments, Coder, REVIEWER)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(assignments.role(Coder).session_override(), Some(REVIEWER));
+    assert_eq!(assignments.role(Coder).project_default(), Some(CODER));
+    drop(lock);
+    settings
+        .try_save(&mut assignments, Coder, REVIEWER)
+        .unwrap();
+    assert_eq!(assignments.role(Coder).session_override(), None);
+    assert_eq!(assignments.role(Coder).project_default(), Some(REVIEWER));
 }
