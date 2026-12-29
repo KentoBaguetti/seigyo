@@ -82,9 +82,9 @@ impl Picker {
                 self.show_message = false;
                 return None;
             }
-            Char('u') if self.preview => Assignment::Use(self.selected(registry).id.clone()),
-            Char('s') if self.preview => Assignment::Save(self.selected(registry).id.clone()),
-            Char('c') => Assignment::Clear,
+            Char('u' | 'U') if self.preview => Assignment::Use(self.selected(registry).id.clone()),
+            Char('s' | 'S') if self.preview => Assignment::Save(self.selected(registry).id.clone()),
+            Char('c' | 'C') => Assignment::Clear,
             code if self.preview => {
                 self.scroll.key(code);
                 return None;

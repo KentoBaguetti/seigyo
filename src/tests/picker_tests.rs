@@ -183,3 +183,22 @@ fn save_failure_is_visible_and_keeps_the_session_choice() {
     );
     assert_eq!(app.assignments.role(Coder).project_default(), None);
 }
+
+#[test]
+fn uppercase_use_save_and_clear_keys_match_the_footer() {
+    let fixture = Fixture::new();
+    let mut app = fixture.start();
+    let mut view = View::default();
+    for code in [F(7), Down, Down, Down, Enter] {
+        key(&mut app, &mut view, code);
+    }
+    key(&mut app, &mut view, Char('U'));
+    assert_eq!(app.assignments.selected(Coder).0.id, "user.expert");
+    key(&mut app, &mut view, Char('C'));
+    assert_eq!(app.assignments.role(Coder).session_override(), None);
+    key(&mut app, &mut view, Char('S'));
+    assert_eq!(
+        fixture.start().assignments.role(Coder).project_default(),
+        Some("user.expert")
+    );
+}
