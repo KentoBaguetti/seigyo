@@ -25,7 +25,7 @@ F2 uses the original task context when the coder completed and the baseline is a
 
 The next task resolves each role's profile in order of precedence: session choice, saved project default, then built-in profile. Seigyo loads personal Markdown definitions and resolves their inheritance at startup. Saved defaults are keyed by the canonical Git common directory, so branches and linked worktrees share them. Outside Git, Seigyo keys settings by the canonical launch directory.
 
-The editor validates a draft against the registry before it requests a save. The runtime takes a nonblocking file lock and publishes the changed file atomically. It rejects new IDs that collide on disk and edits whose source bytes have changed since load. After a successful save, the app updates the saved profile and its descendants in the registry.
+The editor validates a draft against the registry before it requests a save. The runtime takes a nonblocking file lock, validates the draft against the current files, and publishes the changed file atomically. It rejects new IDs that collide on disk and edits whose source bytes have changed since load. After a successful save, the app updates the saved profile and its descendants in the registry.
 
 The skill setup uses `codex app-server` to discover installed copies when a selected profile names a skill. Before a task starts, Seigyo captures the resolved profile instructions and exact skill paths for both roles. Reviews, revisions, and manual retries for that task use the snapshot. If a role's profile ID, resolved instructions, or skill paths change, Seigyo starts a fresh thread for that role on the next task. A failed or cancelled first turn also clears its thread ID.
 

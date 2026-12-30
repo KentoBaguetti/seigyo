@@ -55,20 +55,30 @@ impl Sources {
     }
 
     pub fn load(directory: &Path) -> Self {
+        Self::load_directory(directory, false).expect("startup reports directory errors")
+    }
+
+    pub fn load_for_save(directory: &Path) -> io::Result<Self> {
+        Self::load_directory(directory, true)
+    }
+
+    fn load_directory(directory: &Path, require_readable: bool) -> io::Result<Self> {
         let mut sources = Self::builtins();
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
+            Err(e) if require_readable => return Err(e),
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
                     sources.error(directory, e);
                 }
-                return sources;
+                return Ok(sources);
             }
         };
         let mut paths = Vec::new();
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
+                Err(e) if require_readable => return Err(e),
                 Err(e) => {
                     sources.error(directory, e);
                     continue;
@@ -84,14 +94,15 @@ impl Sources {
             match entry.file_type() {
                 Ok(kind) if kind.is_file() => paths.push(path),
                 Ok(_) => continue,
+                Err(e) if require_readable => return Err(e),
                 Err(e) => sources.error(&path, e),
             }
         }
         paths.sort();
         for path in paths {
-            sources.personal(path);
+            sources.personal(path, require_readable)?;
         }
-        sources
+        Ok(sources)
     }
 
     fn error(&mut self, path: &Path, error: impl ToString) {
@@ -102,7 +113,7 @@ impl Sources {
         });
     }
 
-    pub(super) fn personal(&mut self, path: PathBuf) {
+    pub(super) fn personal(&mut self, path: PathBuf, require_readable: bool) -> io::Result<()> {
         let Some(stem) = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -112,11 +123,16 @@ impl Sources {
                 &path,
                 "expected a profile filename with letters, digits, '-' or '_'",
             );
-            return;
+            return Ok(());
         };
         let id = format!("user.{}", stem.to_ascii_lowercase());
-        let bytes = read_source(&path).map_err(|e| e.to_string());
+        let bytes = match read_source(&path) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if require_readable => return Err(e),
+            Err(e) => Err(e.to_string()),
+        };
         self.insert(id, path, bytes);
+        Ok(())
     }
 
     fn insert(&mut self, id: String, path: PathBuf, bytes: Result<Vec<u8>, String>) {
@@ -199,7 +215,11 @@ pub(super) fn encode(path: PathBuf, draft: Definition) -> Result<Source, String>
     })
 }
 
-pub(super) fn save(source: &Source, original: Option<&[u8]>) -> io::Result<()> {
+pub(super) fn save(
+    source: &Source,
+    original: Option<&[u8]>,
+    validate_graph: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let path = &source.path;
     let directory = path.parent().expect("personal profile directory");
     let _lock = storage::lock(&directory.join(".profiles.lock"), true)?;
@@ -215,6 +235,7 @@ pub(super) fn save(source: &Source, original: Option<&[u8]>) -> io::Result<()> {
             ));
         }
     }
+    validate_graph(directory)?;
     storage::write_atomic(path, &source.bytes, original.is_some(), || {
         let Some(original) = original else {
             return Ok(());

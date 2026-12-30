@@ -235,7 +235,7 @@ fn duplicate_ids_invalidate_both_definitions_and_dependents() {
         "child",
     );
     let mut sources = loader::Sources::load(&first.0);
-    sources.personal(second.0.join("BASE.md"));
+    sources.personal(second.0.join("BASE.md"), false).unwrap();
     let registry = Registry::resolve(sources);
     assert!(registry.get("user.base").is_none());
     assert!(registry.get("user.child").is_none());
@@ -558,4 +558,46 @@ fn edit_compares_original_bytes_and_reports_lock_contention_and_deletion() {
     edit().write().unwrap();
     assert_eq!(dir.load().get("user.expert").unwrap().instructions, "New");
     assert_eq!(registry.get("user.expert").unwrap().instructions, "Old");
+}
+
+#[test]
+fn stale_sessions_cannot_save_opposite_inheritance_links() {
+    let dir = Directory::new();
+    dir.add("a.md", r#"{"name":"A"}"#, "Rule A");
+    dir.add("b.md", r#"{"name":"B"}"#, "Rule B");
+    let mut first_session = dir.load();
+    let other_session = dir.load();
+    let first = first_session
+        .prepare_save("user.a", draft("A", Some("user.b"), "Rule A"), true)
+        .unwrap();
+    let second = other_session
+        .prepare_save("user.b", draft("B", Some("user.a"), "Rule B"), true)
+        .unwrap();
+
+    first_session.apply_save(first.write().unwrap());
+    let before = fs::read(dir.0.join("b.md")).unwrap();
+    let error = second.write().unwrap_err().to_string();
+    assert!(error.contains("inheritance cycle"), "{error}");
+    assert_eq!(fs::read(dir.0.join("b.md")).unwrap(), before);
+    let restarted = dir.load();
+    assert!(restarted.diagnostics().is_empty());
+    assert_eq!(
+        restarted.get("user.a").unwrap().instructions,
+        "Rule B\n\nRule A"
+    );
+    assert_eq!(restarted.get("user.b").unwrap().instructions, "Rule B");
+}
+
+#[test]
+fn stale_session_cannot_create_a_child_of_a_deleted_parent() {
+    let dir = Directory::new();
+    dir.add("parent.md", r#"{"name":"Parent"}"#, "Rule");
+    let registry = dir.load();
+    let pending = registry
+        .prepare_save("user.child", draft("Child", Some("user.parent"), ""), false)
+        .unwrap();
+    fs::remove_file(dir.0.join("parent.md")).unwrap();
+    let error = pending.write().unwrap_err().to_string();
+    assert!(error.contains("missing parent"), "{error}");
+    assert!(!dir.0.join("child.md").exists());
 }

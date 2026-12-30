@@ -30,7 +30,13 @@ pub struct SavedProfile(PreparedSave);
 
 impl PreparedSave {
     pub fn write(self) -> io::Result<SavedProfile> {
-        loader::save(&self.source, self.original.as_deref())?;
+        loader::save(&self.source, self.original.as_deref(), |directory| {
+            let sources = Sources::load_for_save(directory)?;
+            resolve_family(&self.id, &self.source, &sources.files, |_| None).map_err(|error| {
+                io::Error::other(format!("Profile validation on disk failed: {error}"))
+            })?;
+            Ok(())
+        })?;
         Ok(SavedProfile(self))
     }
 }
@@ -109,59 +115,14 @@ impl Registry {
             (directory.join(format!("{slug}.md")), None)
         };
         let source = loader::encode(path, draft)?;
-        let affected = self.family(id);
-        let mut resolved = BTreeMap::new();
-        for member in &affected {
-            resolver::resolve(
-                member,
-                |key| {
-                    if key == id {
-                        Some(&source)
-                    } else {
-                        self.sources.files.get(key)
-                    }
-                },
-                |key| {
-                    if affected.contains(key) {
-                        None
-                    } else {
-                        self.get(key)
-                    }
-                },
-                &mut resolved,
-            )
+        let resolved = resolve_family(id, &source, &self.sources.files, |key| self.get(key))
             .map_err(|error| error.to_string())?;
-        }
         Ok(PreparedSave {
             id: id.into(),
             source,
             original,
             resolved,
         })
-    }
-
-    fn family<'a>(&'a self, id: &'a str) -> BTreeSet<&'a str> {
-        let mut children = BTreeMap::<&str, Vec<&str>>::new();
-        for (id, source) in &self.sources.files {
-            if let Ok(definition) = &source.definition
-                && let Some(parent) = definition.extends.as_deref()
-            {
-                children.entry(parent).or_default().push(id);
-            }
-        }
-        let mut family = BTreeSet::from([id]);
-        let mut pending = vec![id];
-        while let Some(parent) = pending.pop() {
-            if let Some(children) = children.get(parent) {
-                pending.extend(
-                    children
-                        .iter()
-                        .copied()
-                        .filter(|child| family.insert(child)),
-                );
-            }
-        }
-        family
     }
 
     pub fn apply_save(&mut self, SavedProfile(save): SavedProfile) -> String {
@@ -176,4 +137,59 @@ impl Registry {
         self.profiles.extend(save.resolved);
         save.id
     }
+}
+
+fn resolve_family<'a>(
+    id: &str,
+    source: &'a Source,
+    files: &'a BTreeMap<String, Source>,
+    cached: impl Fn(&str) -> Option<&'a Profile>,
+) -> Result<BTreeMap<String, Profile>, Diagnostic> {
+    let affected = family(id, files);
+    let mut resolved = BTreeMap::new();
+    for member in &affected {
+        resolver::resolve(
+            member,
+            |key| {
+                if key == id {
+                    Some(source)
+                } else {
+                    files.get(key)
+                }
+            },
+            |key| {
+                if affected.contains(key) {
+                    None
+                } else {
+                    cached(key)
+                }
+            },
+            &mut resolved,
+        )?;
+    }
+    Ok(resolved)
+}
+
+fn family<'a>(id: &'a str, files: &'a BTreeMap<String, Source>) -> BTreeSet<&'a str> {
+    let mut children = BTreeMap::<&str, Vec<&str>>::new();
+    for (id, source) in files {
+        if let Ok(definition) = &source.definition
+            && let Some(parent) = definition.extends.as_deref()
+        {
+            children.entry(parent).or_default().push(id);
+        }
+    }
+    let mut family = BTreeSet::from([id]);
+    let mut pending = vec![id];
+    while let Some(parent) = pending.pop() {
+        if let Some(children) = children.get(parent) {
+            pending.extend(
+                children
+                    .iter()
+                    .copied()
+                    .filter(|child| family.insert(child)),
+            );
+        }
+    }
+    family
 }
