@@ -8,6 +8,8 @@ Submit one request and follow it from the overall task down to each agent’s wo
 
 For example, a supervising agent could split a feature into independent subtasks and coordinate several coder–reviewer pairs. If one reviewer finds a missing test, its coder could fix it while work continues on another subtask. You could follow that revision in the agent’s log and see whether it still blocks the overall request.
 
+![Seigyo v1 multi-agent architecture](docs/assets/Seigyo-v1.png)
+
 ## How it works today
 
 The current workflow is the first step toward that vision. One coder and one reviewer take turns on a single request, with each handoff and verdict visible in the dashboard.
