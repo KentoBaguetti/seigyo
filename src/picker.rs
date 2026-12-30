@@ -13,7 +13,9 @@ use seigyo::{
 
 use crate::{
     app::{Action, App},
+    editor::{Editor, Outcome},
     event::AgentRole::{self, *},
+    input::terminal_text,
     view::Scroll,
 };
 
@@ -30,6 +32,9 @@ pub struct Picker {
     preview: bool,
     scroll: Scroll,
     show_message: bool,
+    editor: Option<Editor>,
+    saving: bool,
+    read_only_notice: bool,
 }
 
 impl Picker {
@@ -40,6 +45,9 @@ impl Picker {
             preview: false,
             scroll: Scroll::default(),
             show_message: false,
+            editor: None,
+            saving: false,
+            read_only_notice: false,
         };
         picker.select_current(app);
         picker
@@ -55,21 +63,86 @@ impl Picker {
             .unwrap_or_default();
         self.preview = false;
         self.show_message = false;
+        self.read_only_notice = false;
     }
 
     fn selected<'a>(&self, registry: &'a Registry) -> &'a Profile {
         registry.profiles().nth(self.selected).expect("profile row")
     }
 
+    pub fn editor_open(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    pub fn close(&mut self, key: KeyEvent, app: &App) -> bool {
+        self.finish_save(app);
+        if self.editor.is_none() {
+            return true;
+        }
+        self.key(key, app);
+        false
+    }
+
+    pub fn paste(&mut self, text: String, app: &App) {
+        self.finish_save(app);
+        if let Some(editor) = &mut self.editor {
+            editor.paste(text);
+        }
+    }
+
+    fn finish_save(&mut self, app: &App) {
+        if !self.saving {
+            return;
+        }
+        let Some(result) = &app.profile_save else {
+            return;
+        };
+        self.saving = false;
+        match result {
+            Ok(id) => {
+                self.editor = None;
+                self.preview = true;
+                self.scroll.top = Some(0);
+                self.selected = app
+                    .assignments
+                    .registry()
+                    .profiles()
+                    .position(|profile| profile.id == *id)
+                    .expect("saved profile");
+                self.show_message = true;
+            }
+            Err(error) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.show_error(error.clone());
+                }
+            }
+        }
+    }
+
     pub fn key(&mut self, key: KeyEvent, app: &App) -> Option<Action> {
         use KeyCode::*;
+        self.finish_save(app);
+        let registry = app.assignments.registry();
+        if let Some(editor) = &mut self.editor {
+            return match editor.key(key, registry) {
+                Outcome::Stay => None,
+                Outcome::Close => {
+                    self.editor = None;
+                    None
+                }
+                Outcome::Save(save) => {
+                    self.saving = true;
+                    Some(Action::SaveProfile(save))
+                }
+            };
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             return None;
         }
-        let registry = app.assignments.registry();
+        self.read_only_notice = false;
         let choice = match key.code {
             Tab | BackTab => {
                 self.role = if self.role == Coder { Reviewer } else { Coder };
@@ -79,6 +152,18 @@ impl Picker {
             Enter => {
                 self.preview = !self.preview;
                 self.scroll.top = Some(0);
+                self.show_message = false;
+                return None;
+            }
+            Char('n' | 'N' | 'x' | 'X' | 'e' | 'E') => {
+                let profile = self.selected(registry);
+                let edit = matches!(key.code, Char('e' | 'E'));
+                if edit && !profile.id.starts_with("user.") {
+                    self.read_only_notice = true;
+                    return None;
+                }
+                let parent = (!matches!(key.code, Char('n' | 'N'))).then_some(profile);
+                self.editor = Some(Editor::new(parent, edit));
                 self.show_message = false;
                 return None;
             }
@@ -106,7 +191,12 @@ impl Picker {
     }
 
     pub fn draw(&mut self, frame: &mut Frame, app: &App) {
+        self.finish_save(app);
         let registry = app.assignments.registry();
+        if let Some(editor) = &mut self.editor {
+            editor.draw(frame, registry);
+            return;
+        }
         let role = match self.role {
             Coder => "Coder",
             Reviewer => "Reviewer",
@@ -138,7 +228,7 @@ impl Picker {
 
         let area = frame.area();
         let controls = "Tab Role  C Clear  Esc Back";
-        let footer = if self.preview {
+        let mut footer = if self.preview {
             vec![
                 Line::from("↑↓ Scroll  Enter List"),
                 Line::from("U Use session  S Save"),
@@ -147,9 +237,19 @@ impl Picker {
         } else {
             vec![Line::from("↑↓ Browse  Enter Preview"), Line::from(controls)]
         };
-        let message = self
-            .show_message
-            .then(|| Line::from(app.profile_message.as_str()).yellow());
+        footer.push(Line::from(
+            if self.selected(registry).id.starts_with("user.") {
+                "N New   X Extend   E Edit"
+            } else {
+                "N New   X Extend"
+            },
+        ));
+        let message = if self.read_only_notice {
+            Some(Line::from("Built-in. Use X to extend.").yellow())
+        } else {
+            self.show_message
+                .then(|| Line::from(app.profile_message.as_str()).yellow())
+        };
         let [top, body, notice, bottom] = Layout::vertical([
             Length(header.len() as u16),
             Min(1),
@@ -165,7 +265,7 @@ impl Picker {
 
         if self.preview {
             let profile = self.selected(registry);
-            let text = preview(profile, registry);
+            let text = terminal_text(&preview(profile, registry));
             let rows = crate::ui::wrap(&text, body.width, usize::MAX).0;
             self.scroll.page = body.height as usize;
             self.scroll.max = rows.len().saturating_sub(self.scroll.page);

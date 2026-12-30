@@ -1,5 +1,9 @@
 use crate::launch::{Choices, LaunchProfile, TaskProfiles};
-use seigyo::{assignments::Assignments, settings::ProjectSettings};
+use seigyo::{
+    assignments::Assignments,
+    profiles::{PreparedSave, SavedProfile},
+    settings::ProjectSettings,
+};
 use std::sync::Arc;
 
 use crate::{
@@ -14,6 +18,9 @@ use crate::{
 pub enum Action {
     Skills(crate::skills::Action),
     Profile(AgentRole, crate::picker::Assignment),
+    ProjectDefaultSaved(AgentRole, String, std::io::Result<()>),
+    SaveProfile(Box<PreparedSave>),
+    ProfileSaved(std::io::Result<SavedProfile>),
     Edit(Edit),
     Agent(AgentRole, AgentEvent),
     PromptSubmitted,
@@ -28,6 +35,8 @@ pub enum Action {
 pub enum Effect {
     Skills(crate::skills::Job),
     CaptureBaseline,
+    SaveProjectDefault(ProjectSettings, AgentRole, String),
+    SaveProfile(Box<PreparedSave>),
     StartAgent {
         request: AgentRequest,
         profile: Arc<LaunchProfile>,
@@ -39,6 +48,7 @@ pub struct App {
     pub assignments: Assignments,
     pub project_settings: Option<ProjectSettings>,
     pub profile_message: String,
+    pub profile_save: Option<Result<String, String>>,
     profiles: TaskProfiles,
     pub skills: crate::skills::Setup,
     pub coder: AgentSession,
@@ -63,6 +73,7 @@ impl App {
             assignments,
             project_settings: None,
             profile_message: String::new(),
+            profile_save: None,
             coder: AgentSession::new(),
             reviewer: AgentSession::new(),
             input: Input::default(),
@@ -112,7 +123,11 @@ impl App {
         agent.is_running().then(|| agent.profile_id()).flatten()
     }
 
-    fn assign_profile(&mut self, role: AgentRole, action: crate::picker::Assignment) {
+    fn assign_profile(
+        &mut self,
+        role: AgentRole,
+        action: crate::picker::Assignment,
+    ) -> Option<Effect> {
         use crate::picker::Assignment::*;
         self.profile_message = match action {
             Use(id) => match self.assignments.use_for_session(role, &id) {
@@ -124,16 +139,14 @@ impl App {
                 "Session choice cleared.".into()
             }
             Save(id) => match &self.project_settings {
-                Some(settings) => match settings.try_save(&mut self.assignments, role, &id) {
-                    Ok(()) => "Project default saved.".into(),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        "Save busy. Try again.".into()
-                    }
-                    Err(error) => format!("Cannot save: {error}"),
-                },
+                Some(settings) if self.assignments.registry().get(&id).is_some() => {
+                    return Some(Effect::SaveProjectDefault(settings.clone(), role, id));
+                }
+                Some(_) => format!("Unknown or invalid profile {id:?}"),
                 None => "Cannot save: project settings unavailable.".into(),
             },
         };
+        None
     }
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
@@ -151,7 +164,30 @@ impl App {
             }
             _ if self.skills.open() => return None,
             Action::Profile(role, choice) => {
-                self.assign_profile(role, choice);
+                return self.assign_profile(role, choice);
+            }
+            Action::ProjectDefaultSaved(role, id, result) => {
+                self.profile_message = match result {
+                    Ok(()) => {
+                        self.assignments.apply_saved_default(role, id);
+                        "Project default saved.".into()
+                    }
+                    Err(error) => save_error(error),
+                };
+                return None;
+            }
+            Action::SaveProfile(save) => {
+                self.profile_save = None;
+                return Some(Effect::SaveProfile(save));
+            }
+            Action::ProfileSaved(result) => {
+                self.profile_save = Some(match result {
+                    Ok(saved) => {
+                        self.profile_message = "Profile saved.".into();
+                        Ok(self.assignments.registry_mut().apply_save(saved))
+                    }
+                    Err(error) => Err(save_error(error)),
+                });
                 return None;
             }
             Action::Edit(edit) => {
@@ -290,6 +326,14 @@ impl App {
             prompt,
             thread_id: session.thread_id.clone(),
         }
+    }
+}
+
+fn save_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        "Save busy. Try again.".into()
+    } else {
+        format!("Cannot save: {error}")
     }
 }
 

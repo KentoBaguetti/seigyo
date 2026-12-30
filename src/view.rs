@@ -1,7 +1,7 @@
 use crate::{
     app::{Action, App},
     event::AgentRole,
-    input::Edit,
+    input::{Edit, terminal_text},
     keybindings,
     session::AgentState,
     workspace::Workspace,
@@ -146,12 +146,18 @@ impl View {
             }
             return crate::skills::screen::input(&app.skills, event).map(Action::Skills);
         }
-        if self.picker.is_some() {
+        if let Some(picker) = &mut self.picker {
+            let fits = !self.resize_warning && Self::fits(size.width, size.height);
             return match event {
+                Event::Paste(text) if fits => {
+                    picker.paste(text, app);
+                    None
+                }
                 Event::Key(key)
                     if key.kind == KeyEventKind::Press
-                        && ((!self.resize_warning && Self::fits(size.width, size.height))
-                            || matches!(key.code, KeyCode::Esc | KeyCode::F(7))
+                        && (fits
+                            || (!picker.editor_open()
+                                && matches!(key.code, KeyCode::Esc | KeyCode::F(7)))
                             || (key.code == KeyCode::Char('c')
                                 && key.modifiers.contains(KeyModifiers::CONTROL))) =>
                 {
@@ -171,12 +177,7 @@ impl View {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key, app),
             Event::Paste(text) if self.mode == Mode::Dashboard && self.focus == Focus::Prompt => {
-                let mut paste = text
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .replace('\t', "    ");
-                paste.retain(|c| c == '\n' || !c.is_control());
-                Some(Action::Edit(Edit::Paste(paste)))
+                Some(Action::Edit(Edit::Paste(terminal_text(&text))))
             }
             _ => None,
         }
@@ -193,7 +194,9 @@ impl View {
         }
         if let Some(picker) = &mut self.picker {
             if matches!(code, Esc | F(7)) {
-                self.picker = None;
+                if picker.close(key, app) {
+                    self.picker = None;
+                }
                 return None;
             }
             return picker.key(key, app);

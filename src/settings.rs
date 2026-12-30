@@ -1,8 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fmt,
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
+    fmt, fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -10,6 +8,7 @@ use std::{
 use crate::{
     assignments::{AgentRole, Assignments},
     profiles::Registry,
+    storage,
 };
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -25,6 +24,7 @@ struct Defaults {
     reviewer: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSettings {
     key: String,
     file: PathBuf,
@@ -96,15 +96,23 @@ impl ProjectSettings {
         nonblocking: bool,
     ) -> io::Result<()> {
         assignments.set_project_default(role, id, |role, id| {
-            update_file(&self.file, nonblocking, || {
-                let mut defaults = self.read()?;
-                match role {
-                    AgentRole::Coder => defaults.coder = Some(id.to_owned()),
-                    AgentRole::Reviewer => defaults.reviewer = Some(id.to_owned()),
-                }
-                let projects = BTreeMap::from([(&self.key, defaults)]);
-                Ok(serde_json::to_vec_pretty(&projects)?)
-            })
+            self.write_default(role, id, nonblocking)
+        })
+    }
+
+    pub fn try_write_default(&self, role: AgentRole, id: &str) -> io::Result<()> {
+        self.write_default(role, id, true)
+    }
+
+    fn write_default(&self, role: AgentRole, id: &str, nonblocking: bool) -> io::Result<()> {
+        update_file(&self.file, nonblocking, || {
+            let mut defaults = self.read()?;
+            match role {
+                AgentRole::Coder => defaults.coder = Some(id.to_owned()),
+                AgentRole::Reviewer => defaults.reviewer = Some(id.to_owned()),
+            }
+            let projects = BTreeMap::from([(&self.key, defaults)]);
+            Ok(serde_json::to_vec_pretty(&projects)?)
         })
     }
 }
@@ -199,45 +207,8 @@ fn update_file(
     nonblocking: bool,
     update: impl FnOnce() -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(parent)?;
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_added_extension("lock"))?;
-    if nonblocking {
-        lock.try_lock().map_err(|error| match error {
-            fs::TryLockError::WouldBlock => io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Another save is in progress. Try again.",
-            ),
-            fs::TryLockError::Error(error) => error,
-        })?;
-    } else {
-        lock.lock()?;
-    }
-    let contents = update()?;
-    let temporary = path.with_added_extension(format!("{}.tmp", std::process::id()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary)?;
-    let result = (|| {
-        file.write_all(&contents)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    let _lock = storage::lock(&path.with_added_extension("lock"), nonblocking)?;
+    storage::write_atomic(path, &update()?, true, || Ok(()))
 }
 
 #[cfg(test)]

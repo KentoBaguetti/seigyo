@@ -235,7 +235,7 @@ fn duplicate_ids_invalidate_both_definitions_and_dependents() {
         "child",
     );
     let mut sources = loader::Sources::load(&first.0);
-    sources.personal(second.0.join("BASE.md"));
+    sources.personal(second.0.join("BASE.md"), false).unwrap();
     let registry = Registry::resolve(sources);
     assert!(registry.get("user.base").is_none());
     assert!(registry.get("user.child").is_none());
@@ -387,4 +387,298 @@ fn inherited_limit_counts_separators_and_utf8_bytes() {
             .iter()
             .all(|d| d.message.contains("resolved instructions"))
     );
+}
+
+fn draft(name: &str, parent: Option<&str>, instructions: &str) -> Definition {
+    Definition {
+        name: name.into(),
+        extends: parent.map(str::to_owned),
+        instructions: instructions.into(),
+        skills: Vec::new(),
+    }
+}
+
+#[test]
+fn save_validates_descendants_and_only_refreshes_the_affected_family() {
+    let dir = Directory::new();
+    dir.add(
+        "Root.MD",
+        r#"{"name":"Root","skills":["shared"]}"#,
+        "Old root",
+    );
+    dir.add(
+        "middle.md",
+        r#"{"name":"Middle","extends":"user.root"}"#,
+        &"m".repeat(23000),
+    );
+    dir.add(
+        "child.md",
+        r#"{"name":"Child","extends":"user.middle","skills":["shared","child"]}"#,
+        &"c".repeat(23000),
+    );
+    dir.add(
+        "unrelated.md",
+        r#"{"name":"Broken","extends":"user.absent"}"#,
+        "",
+    );
+    let mut registry = dir.load();
+    let old = fs::read(dir.0.join("Root.MD")).unwrap();
+
+    for (definition, expected) in [
+        (draft("Root", Some("user.child"), ""), "cycle"),
+        (draft("Root", Some("user.missing"), ""), "missing parent"),
+        (draft("Root", None, "a\0b"), "NUL"),
+        (draft("Ro\0ot", None, ""), "NUL"),
+        (
+            draft("Root", None, &"a".repeat(MAX_SOURCE_BYTES)),
+            "source bytes",
+        ),
+        (
+            draft("Root", None, &"a".repeat(21000)),
+            "resolved instructions",
+        ),
+    ] {
+        let error = registry
+            .prepare_save("user.root", definition, true)
+            .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(fs::read(dir.0.join("Root.MD")).unwrap(), old);
+        assert!(
+            registry
+                .get("user.child")
+                .unwrap()
+                .instructions
+                .starts_with("Old root")
+        );
+    }
+
+    let mut definition = draft("Renamed", Some(CODER), "# Root\n---\n    Example");
+    definition.skills = vec!["shared".into(), "shared".into()];
+    let coder = registry.get(CODER).unwrap().instructions.as_ptr();
+    let pending = registry
+        .prepare_save("user.root", definition, true)
+        .unwrap();
+    assert_eq!(fs::read(dir.0.join("Root.MD")).unwrap(), old);
+    let saved = pending.write().unwrap();
+    assert_eq!(registry.get("user.root").unwrap().local.name, "Root");
+    registry.apply_save(saved);
+    assert_eq!(registry.get("user.root"), dir.load().get("user.root"));
+    assert_eq!(registry.get("user.child"), dir.load().get("user.child"));
+    assert_eq!(
+        registry.get("user.child").unwrap().skills,
+        ["shared", "child"]
+    );
+    assert_eq!(registry.get(CODER).unwrap().instructions.as_ptr(), coder);
+    assert_eq!(registry.diagnostics(), dir.load().diagnostics());
+    assert_eq!(registry.diagnostics().len(), 1);
+}
+
+#[test]
+fn new_profile_recovers_existing_children_and_refuses_cached_and_on_disk_collisions() {
+    let dir = Directory::new();
+    fs::write(dir.0.join("broken.md"), "malformed").unwrap();
+    dir.add(
+        "child.md",
+        r#"{"name":"Child","extends":"user.new"}"#,
+        "Local rule",
+    );
+    let mut registry = dir.load();
+    assert!(registry.get("user.child").is_none());
+    assert!(
+        registry
+            .prepare_save("user.broken", draft("Broken", None, ""), false)
+            .unwrap_err()
+            .contains("already exists")
+    );
+    let new = || draft("New", None, "Parent rule");
+    let staged = registry.prepare_save("user.new", new(), false).unwrap();
+    dir.add("NEW.MD", r#"{"name":"External"}"#, "external");
+    assert_eq!(
+        staged.write().unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert!(
+        fs::read_to_string(dir.0.join("NEW.MD"))
+            .unwrap()
+            .ends_with("external\n")
+    );
+    fs::remove_file(dir.0.join("NEW.MD")).unwrap();
+
+    let first = registry.prepare_save("user.new", new(), false).unwrap();
+    let second = registry.prepare_save("user.new", new(), false).unwrap();
+    registry.apply_save(first.write().unwrap());
+    assert_eq!(
+        second.write().unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        registry.get("user.child").unwrap().instructions,
+        "Parent rule\n\nLocal rule"
+    );
+    assert_eq!(registry.diagnostics().len(), 1);
+    assert_eq!(registry.diagnostics(), dir.load().diagnostics());
+}
+
+#[test]
+fn edit_compares_original_bytes_and_reports_lock_contention_and_deletion() {
+    let dir = Directory::new();
+    let path = dir.0.join("expert.md");
+    let original = b"---\r\n{\r\n  \"name\": \"Expert\"\r\n}\r\n---\r\nOld\r\n";
+    fs::write(&path, original).unwrap();
+    let registry = dir.load();
+    let edit = || {
+        registry
+            .prepare_save("user.expert", draft("Expert", None, "New"), true)
+            .unwrap()
+    };
+    let lock = crate::storage::lock(&dir.0.join(".profiles.lock"), true).unwrap();
+    assert_eq!(
+        edit().write().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(lock);
+    fs::write(&path, String::from_utf8_lossy(original).replace('\r', "")).unwrap();
+    assert!(
+        edit()
+            .write()
+            .unwrap_err()
+            .to_string()
+            .contains("changed or was deleted")
+    );
+    fs::remove_file(&path).unwrap();
+    assert!(
+        edit()
+            .write()
+            .unwrap_err()
+            .to_string()
+            .contains("changed or was deleted")
+    );
+    assert!(!path.exists());
+    fs::write(&path, original).unwrap();
+    edit().write().unwrap();
+    assert_eq!(dir.load().get("user.expert").unwrap().instructions, "New");
+    assert_eq!(registry.get("user.expert").unwrap().instructions, "Old");
+}
+
+#[test]
+fn stale_sessions_cannot_save_opposite_inheritance_links() {
+    let dir = Directory::new();
+    dir.add("a.md", r#"{"name":"A"}"#, "Rule A");
+    dir.add("b.md", r#"{"name":"B"}"#, "Rule B");
+    let mut first_session = dir.load();
+    let other_session = dir.load();
+    let first = first_session
+        .prepare_save("user.a", draft("A", Some("user.b"), "Rule A"), true)
+        .unwrap();
+    let second = other_session
+        .prepare_save("user.b", draft("B", Some("user.a"), "Rule B"), true)
+        .unwrap();
+
+    first_session.apply_save(first.write().unwrap());
+    let before = fs::read(dir.0.join("b.md")).unwrap();
+    let error = second.write().unwrap_err().to_string();
+    assert!(error.contains("inheritance cycle"), "{error}");
+    assert_eq!(fs::read(dir.0.join("b.md")).unwrap(), before);
+    let restarted = dir.load();
+    assert!(restarted.diagnostics().is_empty());
+    assert_eq!(
+        restarted.get("user.a").unwrap().instructions,
+        "Rule B\n\nRule A"
+    );
+    assert_eq!(restarted.get("user.b").unwrap().instructions, "Rule B");
+}
+
+#[test]
+fn stale_session_cannot_create_a_child_of_a_deleted_parent() {
+    let dir = Directory::new();
+    dir.add("parent.md", r#"{"name":"Parent"}"#, "Rule");
+    let registry = dir.load();
+    let pending = registry
+        .prepare_save("user.child", draft("Child", Some("user.parent"), ""), false)
+        .unwrap();
+    fs::remove_file(dir.0.join("parent.md")).unwrap();
+    let error = pending.write().unwrap_err().to_string();
+    assert!(error.contains("missing parent"), "{error}");
+    assert!(!dir.0.join("child.md").exists());
+}
+
+#[test]
+fn stale_child_save_rejects_changed_inherited_instructions_or_skills() {
+    for (rules, skill) in [("New rule", "old-skill"), ("Old rule", "new-skill")] {
+        let dir = Directory::new();
+        dir.add(
+            "parent.md",
+            r#"{"name":"Parent","skills":["old-skill"]}"#,
+            "Old rule",
+        );
+        let mut parent_session = dir.load();
+        let child_session = dir.load();
+        let child = || draft("Child", Some("user.parent"), "Child rule");
+        let pending = child_session
+            .prepare_save("user.child", child(), false)
+            .unwrap();
+        let mut parent = draft("Parent", None, rules);
+        parent.skills.push(skill.into());
+        let saved = parent_session
+            .prepare_save("user.parent", parent, true)
+            .unwrap()
+            .write()
+            .unwrap();
+        parent_session.apply_save(saved);
+
+        let error = pending.write().unwrap_err().to_string();
+        assert!(error.contains("for user.child changed on disk"), "{error}");
+        assert!(!dir.0.join("child.md").exists());
+        let mut restarted = dir.load();
+        let saved = restarted
+            .prepare_save("user.child", child(), false)
+            .unwrap()
+            .write()
+            .unwrap();
+        restarted.apply_save(saved);
+        assert_eq!(restarted.get("user.child"), dir.load().get("user.child"));
+        assert_eq!(restarted.get("user.child").unwrap().skills, [skill]);
+        assert_eq!(
+            restarted.get("user.child").unwrap().instructions,
+            format!("{rules}\n\nChild rule")
+        );
+    }
+}
+
+#[test]
+fn stale_parent_save_rejects_a_new_descendant_without_changing_the_file() {
+    let dir = Directory::new();
+    dir.add("parent.md", r#"{"name":"Parent"}"#, "Old rule");
+    let parent_session = dir.load();
+    let child_session = dir.load();
+    let pending = parent_session
+        .prepare_save("user.parent", draft("Parent", None, "New rule"), true)
+        .unwrap();
+    child_session
+        .prepare_save("user.child", draft("Child", Some("user.parent"), ""), false)
+        .unwrap()
+        .write()
+        .unwrap();
+
+    let error = pending.write().unwrap_err().to_string();
+    assert!(error.contains("descendants changed on disk"), "{error}");
+    assert_eq!(
+        dir.load().get("user.child").unwrap().instructions,
+        "Old rule"
+    );
+}
+
+#[test]
+fn renaming_a_parent_does_not_invalidate_an_effectively_identical_child_save() {
+    let dir = Directory::new();
+    dir.add("parent.md", r#"{"name":"Parent"}"#, "Rule");
+    let mut registry = dir.load();
+    let pending = registry
+        .prepare_save("user.child", draft("Child", Some("user.parent"), ""), false)
+        .unwrap();
+    dir.add("parent.md", r#"{"name":"Renamed parent"}"#, "Rule");
+
+    registry.apply_save(pending.write().unwrap());
+    assert_eq!(registry.get("user.child"), dir.load().get("user.child"));
+    assert_eq!(registry.get("user.parent").unwrap().local.name, "Parent");
 }

@@ -8,7 +8,19 @@ A successful save clears the temporary choice for that role. A failed save prese
 
 ## Write a profile
 
-Create a Markdown file such as `~/.config/seigyo/agents/rust-coder.md` before starting Seigyo.
+Open Profiles with F7. Press N to create an independent profile, X to extend the selected profile, or E to edit a personal profile. These keys work in the list and preview.
+
+| Field | Controls |
+| --- | --- |
+| Name | Type a display name. |
+| ID | The name supplies an initial `user.<slug>` ID. Edit the slug to set it manually. Existing profile IDs are locked. |
+| Extends | Use Left and Right to select a parent or None. |
+| Skills | Use Up and Down to browse references. Press A or Enter to add a reference. Press Enter to accept the name. Use Delete to remove a local reference. Inherited references are read-only. |
+| Instructions | Use Enter or paste to add lines. Use the arrow keys, Home, End and the page keys to move the cursor. |
+
+Use Tab and Shift+Tab to move between fields. Press Ctrl+S to validate the profile and its descendants. For a shared edit, press Y to confirm or X to make a separate copy of the draft with its own ID. The copy keeps the draft's selected parent. Esc cancels a confirmation. Esc or F7 asks before discarding unsaved changes. A successful save opens the profile preview, where you can assign it to the current role.
+
+You can also write a Markdown file such as `~/.config/seigyo/agents/rust-coder.md` and restart Seigyo to load it.
 
 ```markdown
 ---

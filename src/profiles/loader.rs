@@ -5,22 +5,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use crate::storage;
 
 use super::{CODER, Definition, Diagnostic, MAX_SOURCE_BYTES, REVIEWER};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     extends: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skills: Vec<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Source {
     pub path: PathBuf,
     pub definition: Result<Definition, String>,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -44,26 +49,36 @@ impl Sources {
                 include_str!("../../profiles/reviewer.md"),
             ),
         ] {
-            sources.insert(id.into(), path.into(), parse(text));
+            sources.insert(id.into(), path.into(), Ok(text.as_bytes().to_vec()));
         }
         sources
     }
 
     pub fn load(directory: &Path) -> Self {
+        Self::load_directory(directory, false).expect("startup reports directory errors")
+    }
+
+    pub fn load_for_save(directory: &Path) -> io::Result<Self> {
+        Self::load_directory(directory, true)
+    }
+
+    fn load_directory(directory: &Path, require_readable: bool) -> io::Result<Self> {
         let mut sources = Self::builtins();
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
+            Err(e) if require_readable => return Err(e),
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
                     sources.error(directory, e);
                 }
-                return sources;
+                return Ok(sources);
             }
         };
         let mut paths = Vec::new();
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
+                Err(e) if require_readable => return Err(e),
                 Err(e) => {
                     sources.error(directory, e);
                     continue;
@@ -79,14 +94,15 @@ impl Sources {
             match entry.file_type() {
                 Ok(kind) if kind.is_file() => paths.push(path),
                 Ok(_) => continue,
+                Err(e) if require_readable => return Err(e),
                 Err(e) => sources.error(&path, e),
             }
         }
         paths.sort();
         for path in paths {
-            sources.personal(path);
+            sources.personal(path, require_readable)?;
         }
-        sources
+        Ok(sources)
     }
 
     fn error(&mut self, path: &Path, error: impl ToString) {
@@ -97,7 +113,7 @@ impl Sources {
         });
     }
 
-    pub(super) fn personal(&mut self, path: PathBuf) {
+    pub(super) fn personal(&mut self, path: PathBuf, require_readable: bool) -> io::Result<()> {
         let Some(stem) = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -107,30 +123,34 @@ impl Sources {
                 &path,
                 "expected a profile filename with letters, digits, '-' or '_'",
             );
-            return;
+            return Ok(());
         };
         let id = format!("user.{}", stem.to_ascii_lowercase());
-        let mut bytes = Vec::new();
-        let definition = fs::File::open(&path)
-            .and_then(|file| {
-                file.take(MAX_SOURCE_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-            })
-            .map_err(|e| e.to_string())
-            .and_then(|len| {
-                if len > MAX_SOURCE_BYTES {
-                    return Err(format!("profile exceeds {MAX_SOURCE_BYTES} source bytes"));
-                }
-                parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
-            });
-        self.insert(id, path, definition);
+        let bytes = match read_source(&path) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if require_readable => return Err(e),
+            Err(e) => Err(e.to_string()),
+        };
+        self.insert(id, path, bytes);
+        Ok(())
     }
 
-    fn insert(&mut self, id: String, path: PathBuf, definition: Result<Definition, String>) {
+    fn insert(&mut self, id: String, path: PathBuf, bytes: Result<Vec<u8>, String>) {
         use std::collections::btree_map::Entry;
         match self.files.entry(id) {
             Entry::Vacant(entry) => {
-                entry.insert(Source { path, definition });
+                let (bytes, definition) = match bytes {
+                    Ok(bytes) => {
+                        let definition = parse_bytes(&bytes);
+                        (bytes, definition)
+                    }
+                    Err(error) => (Vec::new(), Err(error)),
+                };
+                entry.insert(Source {
+                    path,
+                    definition,
+                    bytes,
+                });
             }
             Entry::Occupied(mut entry) => {
                 let original = &entry.get().path;
@@ -151,10 +171,89 @@ impl Sources {
     }
 }
 
-fn valid_slug(s: &str) -> bool {
+pub(super) fn valid_slug(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn read_source(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn parse_bytes(bytes: &[u8]) -> Result<Definition, String> {
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(format!("profile exceeds {MAX_SOURCE_BYTES} source bytes"));
+    }
+    parse(std::str::from_utf8(bytes).map_err(|e| e.to_string())?)
+}
+
+pub(super) fn encode(path: PathBuf, draft: Definition) -> Result<Source, String> {
+    if draft.name.contains('\0')
+        || draft.skills.iter().any(|s| s.contains('\0'))
+        || draft.extends.as_ref().is_some_and(|s| s.contains('\0'))
+        || draft.instructions.contains('\0')
+    {
+        return Err("profile contains a NUL byte".into());
+    }
+    let header = Header {
+        name: draft.name,
+        extends: draft.extends,
+        skills: draft.skills,
+    };
+    let json = serde_json::to_string_pretty(&header).map_err(|e| e.to_string())?;
+    let bytes = format!("---\n{json}\n---\n{}\n", draft.instructions).into_bytes();
+    let definition = Ok(parse_bytes(&bytes)?);
+    Ok(Source {
+        path,
+        definition,
+        bytes,
+    })
+}
+
+pub(super) fn save(
+    source: &Source,
+    original: Option<&[u8]>,
+    validate_graph: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let path = &source.path;
+    let directory = path.parent().expect("personal profile directory");
+    let _lock = storage::lock(&directory.join(".profiles.lock"), true)?;
+    let filename = path.file_name().expect("personal profile filename");
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_name().eq_ignore_ascii_case(filename)
+            && (original.is_none() || entry.path() != *path)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Profile ID already exists at {}", entry.path().display()),
+            ));
+        }
+    }
+    validate_graph(directory)?;
+    storage::write_atomic(path, &source.bytes, original.is_some(), || {
+        let Some(original) = original else {
+            return Ok(());
+        };
+        let changed =
+            || io::Error::other("Profile changed or was deleted on disk. Restart to reload.");
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(changed()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(changed()),
+            Err(error) => return Err(error),
+        }
+        match read_source(path) {
+            Ok(bytes) if bytes == original => Ok(()),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Err(changed()),
+        }
+    })
 }
 
 fn parse(text: &str) -> Result<Definition, String> {
@@ -193,7 +292,7 @@ fn parse(text: &str) -> Result<Definition, String> {
         }
     }
     for skill in &header.skills {
-        if !skill.split([':', '.']).all(valid_slug) {
+        if !super::valid_skill_reference(skill) {
             return Err(format!("invalid skill reference {skill:?}"));
         }
     }

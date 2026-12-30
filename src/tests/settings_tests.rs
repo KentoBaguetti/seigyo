@@ -4,6 +4,7 @@ use crate::{
     profiles::{CODER, REVIEWER},
 };
 use std::{
+    fs::File,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };

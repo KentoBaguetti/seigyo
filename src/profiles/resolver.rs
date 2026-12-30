@@ -2,31 +2,31 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::{Definition, Diagnostic, Profile, loader::Source};
 
-pub(super) fn resolve(
+pub(super) fn resolve<'a>(
     id: &str,
-    files: &BTreeMap<String, Source>,
+    source: impl Fn(&str) -> Option<&'a Source>,
+    cached: impl Fn(&str) -> Option<&'a Profile>,
     profiles: &mut BTreeMap<String, Profile>,
 ) -> Result<(), Diagnostic> {
+    let path = &source(id).expect("source to resolve").path;
     let mut chain = Vec::new();
     let mut pending = Vec::new();
     let mut seen = HashSet::new();
     let mut next = Some(id);
     while let Some(current) = next {
-        if profiles.contains_key(current) {
+        if profiles.contains_key(current) || cached(current).is_some() {
             break;
         }
         chain.push(current);
         let problem = |message: &str| Diagnostic {
-            path: files[id].path.clone(),
+            path: path.clone(),
             chain: chain.iter().map(|s| s.to_string()).collect(),
             message: message.into(),
         };
         if !seen.insert(current) {
             return Err(problem("inheritance cycle"));
         }
-        let source = files
-            .get(current)
-            .ok_or_else(|| problem("missing parent"))?;
+        let source = source(current).ok_or_else(|| problem("missing parent"))?;
         let local = source
             .definition
             .as_ref()
@@ -35,8 +35,13 @@ pub(super) fn resolve(
         next = local.extends.as_deref();
     }
 
-    for (current, path, local) in pending.into_iter().rev() {
-        let parent = local.extends.as_ref().map(|id| &profiles[id]);
+    for (current, source_path, local) in pending.into_iter().rev() {
+        let parent = local.extends.as_ref().map(|id| {
+            profiles
+                .get(id)
+                .or_else(|| cached(id))
+                .expect("resolved parent")
+        });
         let inherited = parent.map_or(0, |p| p.instructions.len());
         let separator = if inherited > 0 && !local.instructions.is_empty() {
             2
@@ -45,7 +50,7 @@ pub(super) fn resolve(
         };
         if inherited + separator + local.instructions.len() > super::MAX_INSTRUCTION_BYTES {
             return Err(Diagnostic {
-                path: files[id].path.clone(),
+                path: path.clone(),
                 chain: chain
                     .iter()
                     .take_while(|name| **name != current)
@@ -64,7 +69,7 @@ pub(super) fn resolve(
             current.into(),
             Profile {
                 id: current.into(),
-                path: path.clone(),
+                path: source_path.clone(),
                 local: local.clone(),
                 instructions,
                 skills,

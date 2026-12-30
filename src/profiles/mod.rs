@@ -4,7 +4,11 @@ mod resolver;
 
 use std::{fmt, path::PathBuf};
 
-pub use registry::Registry;
+pub use registry::{PreparedSave, Registry, SavedProfile};
+
+pub fn valid_skill_reference(name: &str) -> bool {
+    name.split([':', '.']).all(loader::valid_slug)
+}
 
 pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
 pub const MAX_INSTRUCTION_BYTES: usize = 64 * 1024;
