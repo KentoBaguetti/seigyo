@@ -601,3 +601,84 @@ fn stale_session_cannot_create_a_child_of_a_deleted_parent() {
     assert!(error.contains("missing parent"), "{error}");
     assert!(!dir.0.join("child.md").exists());
 }
+
+#[test]
+fn stale_child_save_rejects_changed_inherited_instructions_or_skills() {
+    for (rules, skill) in [("New rule", "old-skill"), ("Old rule", "new-skill")] {
+        let dir = Directory::new();
+        dir.add(
+            "parent.md",
+            r#"{"name":"Parent","skills":["old-skill"]}"#,
+            "Old rule",
+        );
+        let mut parent_session = dir.load();
+        let child_session = dir.load();
+        let child = || draft("Child", Some("user.parent"), "Child rule");
+        let pending = child_session
+            .prepare_save("user.child", child(), false)
+            .unwrap();
+        let mut parent = draft("Parent", None, rules);
+        parent.skills.push(skill.into());
+        let saved = parent_session
+            .prepare_save("user.parent", parent, true)
+            .unwrap()
+            .write()
+            .unwrap();
+        parent_session.apply_save(saved);
+
+        let error = pending.write().unwrap_err().to_string();
+        assert!(error.contains("for user.child changed on disk"), "{error}");
+        assert!(!dir.0.join("child.md").exists());
+        let mut restarted = dir.load();
+        let saved = restarted
+            .prepare_save("user.child", child(), false)
+            .unwrap()
+            .write()
+            .unwrap();
+        restarted.apply_save(saved);
+        assert_eq!(restarted.get("user.child"), dir.load().get("user.child"));
+        assert_eq!(restarted.get("user.child").unwrap().skills, [skill]);
+        assert_eq!(
+            restarted.get("user.child").unwrap().instructions,
+            format!("{rules}\n\nChild rule")
+        );
+    }
+}
+
+#[test]
+fn stale_parent_save_rejects_a_new_descendant_without_changing_the_file() {
+    let dir = Directory::new();
+    dir.add("parent.md", r#"{"name":"Parent"}"#, "Old rule");
+    let parent_session = dir.load();
+    let child_session = dir.load();
+    let pending = parent_session
+        .prepare_save("user.parent", draft("Parent", None, "New rule"), true)
+        .unwrap();
+    child_session
+        .prepare_save("user.child", draft("Child", Some("user.parent"), ""), false)
+        .unwrap()
+        .write()
+        .unwrap();
+
+    let error = pending.write().unwrap_err().to_string();
+    assert!(error.contains("descendants changed on disk"), "{error}");
+    assert_eq!(
+        dir.load().get("user.child").unwrap().instructions,
+        "Old rule"
+    );
+}
+
+#[test]
+fn renaming_a_parent_does_not_invalidate_an_effectively_identical_child_save() {
+    let dir = Directory::new();
+    dir.add("parent.md", r#"{"name":"Parent"}"#, "Rule");
+    let mut registry = dir.load();
+    let pending = registry
+        .prepare_save("user.child", draft("Child", Some("user.parent"), ""), false)
+        .unwrap();
+    dir.add("parent.md", r#"{"name":"Renamed parent"}"#, "Rule");
+
+    registry.apply_save(pending.write().unwrap());
+    assert_eq!(registry.get("user.child"), dir.load().get("user.child"));
+    assert_eq!(registry.get("user.parent").unwrap().local.name, "Parent");
+}

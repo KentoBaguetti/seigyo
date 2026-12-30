@@ -32,9 +32,25 @@ impl PreparedSave {
     pub fn write(self) -> io::Result<SavedProfile> {
         loader::save(&self.source, self.original.as_deref(), |directory| {
             let sources = Sources::load_for_save(directory)?;
-            resolve_family(&self.id, &self.source, &sources.files, |_| None).map_err(|error| {
-                io::Error::other(format!("Profile validation on disk failed: {error}"))
-            })?;
+            let current = resolve_family(&self.id, &self.source, &sources.files, |_| None)
+                .map_err(|error| {
+                    io::Error::other(format!("Profile validation on disk failed: {error}"))
+                })?;
+            if current.keys().ne(self.resolved.keys()) {
+                return Err(io::Error::other(
+                    "Profile descendants changed on disk. Restart to reload.",
+                ));
+            }
+            for (id, profile) in &current {
+                let prepared = &self.resolved[id];
+                if profile.instructions != prepared.instructions
+                    || profile.skills != prepared.skills
+                {
+                    return Err(io::Error::other(format!(
+                        "Effective instructions or skills for {id} changed on disk. Restart to reload."
+                    )));
+                }
+            }
             Ok(())
         })?;
         Ok(SavedProfile(self))
@@ -167,6 +183,7 @@ fn resolve_family<'a>(
             &mut resolved,
         )?;
     }
+    resolved.retain(|id, _| affected.contains(id.as_str()));
     Ok(resolved)
 }
 
