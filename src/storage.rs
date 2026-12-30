@@ -36,6 +36,32 @@ pub(crate) fn lock(path: &Path, nonblocking: bool) -> io::Result<Lock> {
     Ok(Lock(lock))
 }
 
+pub(crate) fn lock_shared_if_exists(path: &Path) -> io::Result<Option<Lock>> {
+    let lock = match File::options().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    lock.lock_shared()?;
+    Ok(Some(Lock(lock)))
+}
+
+pub(crate) fn is_locked(path: &Path) -> io::Result<bool> {
+    let file = match File::options().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(false)
+        }
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 pub(crate) fn write_atomic(
     path: &Path,
     contents: &[u8],

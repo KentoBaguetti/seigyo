@@ -245,7 +245,7 @@ fn project_directory(cwd: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other(message.trim().to_owned()))
 }
 
-pub(crate) fn update_file(
+fn update_file(
     path: &Path,
     nonblocking: bool,
     update: impl FnOnce() -> io::Result<Vec<u8>>,
