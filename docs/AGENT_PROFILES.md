@@ -1,10 +1,10 @@
-# Profiles and skills
+# Agent profiles
 
 ## Choose a profile
 
 Seigyo loads personal profiles from `~/.config/seigyo/agents/` and reads project defaults from `~/.config/seigyo/projects/`. Without settings, it uses the built-in Coder and Reviewer. Press F7 to see the current and next profiles and the saved default. Use Tab to switch roles. Browse with the arrow keys and press Enter to preview the inherited and local rules and skills. Press U in the preview to use the profile for this session, or S to save it as the project default. Press C to clear a session choice. Esc restores the previous screen and draft.
 
-A successful save clears the temporary choice for that role. A failed save preserves it. Assignment changes apply to future tasks. The current task keeps its profiles through review and revision.
+A successful save clears the temporary choice for that role. A failed save preserves it. Assignment changes and edits to profile definitions apply to future tasks. The current task keeps its profiles through review and revision.
 
 ## Write a profile
 
@@ -20,16 +20,16 @@ Open Profiles with F7. Press N to create an independent profile, X to extend the
 
 Use Tab and Shift+Tab to move between fields. Press Ctrl+S to validate the profile and its descendants. For a shared edit, press Y to confirm or X to make a separate copy of the draft with its own ID. The copy keeps the draft's selected parent. Esc cancels a confirmation. Esc or F7 asks before discarding unsaved changes. A successful save opens the profile preview, where you can assign it to the current role.
 
-You can also write a Markdown file such as `~/.config/seigyo/agents/rust-coder.md` and restart Seigyo to load it.
+You can also write a Markdown file such as `~/.config/seigyo/agents/rust-engineer.md` and restart Seigyo to load it.
 
 ```markdown
 ---
-{"name": "Rust Coder", "extends": "builtin.coder"}
+{"name": "Rust Engineer", "extends": "builtin.coder", "skills": ["rust-checks"]}
 ---
-Run the relevant Cargo checks and report their results.
+Run the relevant Cargo checks.
 ```
 
-The file name determines the profile ID. For example, `rust-coder.md` becomes `user.rust-coder`. Use ASCII letters, digits, hyphens, or underscores in the file name. Seigyo lowercases the ID. The JSON header requires `name` and accepts optional `extends` and `skills` fields. Use a profile ID for `extends` and a JSON array of skill names for `skills`. Seigyo joins parent instructions before child instructions and removes duplicate skill names. The built-in profiles are [Coder](../profiles/coder.md) and [Reviewer](../profiles/reviewer.md).
+The file name determines the profile ID. For example, `rust-engineer.md` becomes `user.rust-engineer`. Use ASCII letters, digits, hyphens, or underscores in the file name. Seigyo lowercases the ID. The JSON header requires `name` and accepts optional `extends` and `skills` fields. Use a profile ID for `extends` and a JSON array of skill names for `skills`. Seigyo joins parent instructions before child instructions and removes duplicate skill names. The built-in profiles are [Coder](../profiles/coder.md) and [Reviewer](../profiles/reviewer.md).
 
 Each Markdown file can contain up to 32 KiB, including its JSON header. Resolved instructions can contain up to 64 KiB, including the two newlines between nonempty parent and child rules. Seigyo counts UTF-8 bytes. A NUL byte or an exceeded limit makes that profile and its descendants unavailable. Seigyo reports the error and keeps unrelated profiles available.
 

@@ -29,7 +29,7 @@ The editor validates a draft against the registry before it requests a save. The
 
 The skill setup uses `codex app-server` to discover installed copies when a selected profile names a skill. Before a task starts, Seigyo captures the resolved profile instructions and exact skill paths for both roles. Reviews, revisions, and manual retries for that task use the snapshot. If a role's profile ID, resolved instructions, or skill paths change, Seigyo starts a fresh thread for that role on the next task. A failed or cancelled first turn also clears its thread ID.
 
-Seigyo keeps prompt history, review history, and dashboard logs in memory. Saved project defaults and confirmed skill installations persist on disk. See [profiles and skills](profiles-and-skills.md) for configuration and setup.
+Seigyo keeps prompt history, review history, and dashboard logs in memory. Saved project defaults and confirmed skill installations persist on disk. See [agent profiles](AGENT_PROFILES.md) for configuration and setup.
 
 ## Source map
 

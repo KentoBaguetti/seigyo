@@ -25,7 +25,6 @@ Ratatui and Crossterm handle the terminal. The workflow runs one Codex CLI proce
 - Follow the handoff diagram or task tree, with readable activity and raw Codex logs for each role.
 - Inspect review history, retry a review, or send pending findings back to the coder.
 - Track Git changes, elapsed time, and token usage as you work.
-- Create and edit reusable profiles, assign them per role, and use local Codex skills.
 
 ## Quick start
 
@@ -39,25 +38,10 @@ cargo build --locked
 
 Change to the Git checkout you want the agents to work in. It needs at least one commit for automatic review. Run the built binary using its absolute path, for example `/path/to/seigyo/target/debug/seigyo`. To work on Seigyo itself, run `cargo run --locked` from this checkout.
 
-Type a request and press **Enter**. Press **F1** for shortcuts, **F6** for task details, or **F7** to choose profiles. **Ctrl+C** cancels the active agent or quits when idle.
-
-## Agent profiles
-
-Press **F7** to open Profiles. Use **N** for a new profile, **X** to extend the selected profile, or **E** to edit a personal profile. Use **Tab** and **Shift+Tab** to move between fields. Use **←** and **→** to choose a parent. In Skills, press **A** to add a reference and **Delete** to remove the selected local reference. In Instructions, **Enter** inserts a line break. Press **Ctrl+S** to save. For an edit, press **Y** to update the shared profile or **X** to save a separate variant.
-
-Personal profiles live in `~/.config/seigyo/agents/`. The file name gives the profile its ID. For example, `rust-engineer.md` becomes `user.rust-engineer`. The file contains a JSON header with a required `name` and optional `extends` and `skills` fields. The Markdown below the header contains the local instructions.
-
-```markdown
----
-{"name":"Rust Engineer","extends":"builtin.coder","skills":["rust-checks"]}
----
-Run the relevant Cargo checks.
-```
-
-Profiles and project defaults persist across restarts. In the profile preview, press **S** to set a project default or **U** to use the profile until Seigyo exits. Saving a definition refreshes it for the next task. Restart Seigyo to load changes made outside the editor. Codex skill setup checks for enabled local copies and lets you select an exact file when several copies share a name.
+Type a request and press **Enter**. Press **F1** for shortcuts or **F6** for task details. **Ctrl+C** cancels the active agent or quits when idle.
 
 ## Documentation
 
 - [Usage reference](docs/usage.md) covers keyboard controls, review results, and workspace metrics.
-- [Profiles and skills](docs/profiles-and-skills.md) covers custom profiles, project defaults, and skill setup.
+- [Agent profiles](docs/AGENT_PROFILES.md) covers custom profiles, project defaults, and skill setup.
 - [Architecture](docs/architecture.md) covers the event loop, review lifecycle, and source layout.
