@@ -7,7 +7,7 @@ use crate::{
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
+    process::{Child, Command},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -29,6 +29,36 @@ impl Directory {
 impl Drop for Directory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn spawn_worker() -> Self {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        Self(Some(child))
+    }
+
+    fn assert_alive(&mut self) {
+        let child = self.0.as_mut().expect("child still tracked");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "expected worker child process to still be alive"
+        );
+    }
+
+    fn stop_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.stop_and_wait();
     }
 }
 
@@ -139,16 +169,18 @@ fn missing_file_loads_empty_paused_queue_without_creating_files() {
     let config = dir.0.join("config");
     let store = QueueStore::discover(&config, &dir.0).unwrap();
 
-    let queue = store.load().unwrap();
-    assert!(queue.is_empty());
-    assert_eq!(queue.mode(), QueueMode::Paused);
-    assert_eq!(queue.next_id(), 1);
+    let snapshot = store.inspect().unwrap();
+    assert!(snapshot.queue.is_empty());
+    assert_eq!(snapshot.queue.mode(), QueueMode::Paused);
+    assert_eq!(snapshot.queue.next_id(), 1);
+    assert_eq!(snapshot.active_run, None);
+    assert!(!snapshot.recovery_required);
     assert!(!config.exists());
     assert!(!store.path().exists());
 }
 
 #[test]
-fn save_and_load_round_trip_schema_preserves_live_running_and_recovers_after_crash() {
+fn save_and_load_round_trip_schema_and_preserve_running_until_explicit_recovery() {
     let dir = Directory::new();
     let config = dir.0.join("config");
     let store = QueueStore::discover(&config, &dir.0).unwrap();
@@ -184,8 +216,10 @@ fn save_and_load_round_trip_schema_preserves_live_running_and_recovers_after_cra
     queue.dequeue_next().unwrap(); // Task 1 is Running, queue is Auto.
 
     owner.try_save(&queue).unwrap();
+    let active_run = owner.active_run().cloned().expect("active run recorded");
+    assert_eq!(active_run.task_id, TaskId(1));
 
-    // Check serialized JSON structure matches the schema with owner_token.
+    // Check serialized JSON structure matches the schema with owner_token and active_run.
     let raw = fs::read(store.path()).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(
@@ -194,6 +228,10 @@ fn save_and_load_round_trip_schema_preserves_live_running_and_recovers_after_cra
             store.key(): {
                 "version": 1,
                 "owner_token": token,
+                "active_run": {
+                    "task_id": 1,
+                    "run_id": active_run.run_id
+                },
                 "next_id": 4,
                 "tasks": [
                     {
@@ -241,47 +279,232 @@ fn save_and_load_round_trip_schema_preserves_live_running_and_recovers_after_cra
         assert_eq!(mode, 0o600);
     }
 
-    // While owner is alive with a running task, read-only load preserves Running.
-    let live_view = store.load().unwrap();
-    assert_eq!(live_view.mode(), QueueMode::Paused);
+    // While owner holds the running guard, inspect reports live running (not recovery_required).
+    let live_snapshot = store.inspect().unwrap();
+    assert_eq!(live_snapshot.queue.mode(), QueueMode::Paused);
     assert_eq!(
-        live_view.get(TaskId(1)).unwrap().status,
+        live_snapshot.queue.get(TaskId(1)).unwrap().status,
         TaskStatus::Running
     );
-    assert_eq!(live_view.get(TaskId(1)).unwrap().note, None);
+    assert_eq!(live_snapshot.active_run.as_ref(), Some(&active_run));
+    assert!(!live_snapshot.recovery_required);
 
-    // Dropping the owner simulates a crash: running lock is released.
+    // Explicit recovery is blocked while the owner still holds the live guard.
+    assert!(
+        store
+            .try_recover_interrupted_run(&active_run, WorkerStoppedConfirmation::confirmed())
+            .unwrap_err()
+            .is_takeover_blocked()
+    );
+
+    // Dropping the owner still preserves Running on read-only load and flags recovery_required.
     drop(owner);
-
-    // Read-only load now recovers the interrupted task in memory without mutating disk.
     let bytes_before_load = fs::read(store.path()).unwrap();
-    let recovered_view = store.load().unwrap();
-    assert_eq!(recovered_view.mode(), QueueMode::Paused);
-    assert_eq!(recovered_view.next_id(), 4);
-    assert_eq!(recovered_view.len(), 3);
-    let task1 = recovered_view.get(TaskId(1)).unwrap();
-    assert_eq!(task1.status, TaskStatus::NeedsAttention);
-    assert_eq!(task1.note.as_deref(), Some(INTERRUPTED_NOTE));
+    let dropped_snapshot = store.inspect().unwrap();
     assert_eq!(
-        recovered_view.get(TaskId(2)).unwrap().status,
-        TaskStatus::Queued
+        dropped_snapshot.queue.get(TaskId(1)).unwrap().status,
+        TaskStatus::Running
     );
-    assert_eq!(
-        recovered_view.get(TaskId(3)).unwrap().status,
-        TaskStatus::Skipped
-    );
+    assert_eq!(dropped_snapshot.active_run.as_ref(), Some(&active_run));
+    assert!(dropped_snapshot.recovery_required);
     assert_eq!(fs::read(store.path()).unwrap(), bytes_before_load);
 
-    // Taking ownership after a crash persists the recovered NeedsAttention state.
+    // Normal takeover is rejected with RecoveryRequired until explicit recovery runs.
+    let err = store.take_ownership().unwrap_err();
+    assert!(err.is_recovery_required());
+    assert_eq!(err.active_run(), Some(&active_run));
+
+    // Explicit recovery converts the targeted run to NeedsAttention and keeps queue Paused.
+    let recovered = store
+        .recover_interrupted_run(&active_run, WorkerStoppedConfirmation::confirmed())
+        .unwrap();
+    assert_eq!(recovered.mode(), QueueMode::Paused);
+    let task1 = recovered.get(TaskId(1)).unwrap();
+    assert_eq!(task1.status, TaskStatus::NeedsAttention);
+    assert_eq!(task1.note.as_deref(), Some(INTERRUPTED_NOTE));
+    assert_eq!(recovered.get(TaskId(2)).unwrap().status, TaskStatus::Queued);
+    assert_eq!(
+        recovered.get(TaskId(3)).unwrap().status,
+        TaskStatus::Skipped
+    );
+
+    // Takeover now succeeds cleanly.
     let (new_owner, owned_queue) = store.take_ownership().unwrap();
     assert_ne!(new_owner.token(), token);
+    assert_eq!(owned_queue.mode(), QueueMode::Paused);
     assert_eq!(
         owned_queue.get(TaskId(1)).unwrap().status,
         TaskStatus::NeedsAttention
     );
+}
+
+#[test]
+fn live_child_process_keeps_running_preserved_and_blocks_takeover_until_confirmed_exit() {
+    let dir = Directory::new();
+    let config = dir.0.join("config");
+    let store = QueueStore::discover(&config, &dir.0).unwrap();
+
+    let (mut owner_a, mut queue_a) = store.take_ownership().unwrap();
+    queue_a
+        .enqueue(
+            TaskSpec::new("Long build", "Run worker", vec![]),
+            CODER,
+            REVIEWER,
+        )
+        .unwrap();
+    queue_a.resume();
+    queue_a.dequeue_next().unwrap();
+    owner_a.try_save(&queue_a).unwrap();
+    let first_run = owner_a.active_run().cloned().unwrap();
+
+    // Launch a real child worker process and drop the owner handle while the child stays alive.
+    let mut worker = ChildGuard::spawn_worker();
+    drop(owner_a);
+    worker.assert_alive();
+
+    // Read-only load preserves Running; inspect flags recovery_required; takeover is rejected.
+    let view = store.load().unwrap();
+    assert_eq!(view.get(TaskId(1)).unwrap().status, TaskStatus::Running);
+    assert_eq!(view.get(TaskId(1)).unwrap().note, None);
+
+    let snapshot = store.inspect().unwrap();
+    assert!(snapshot.recovery_required);
+    assert_eq!(snapshot.active_run.as_ref(), Some(&first_run));
+
+    let err = store.take_ownership().unwrap_err();
+    assert!(err.is_recovery_required());
+    assert_eq!(err.active_run(), Some(&first_run));
+    assert!(
+        store
+            .try_take_ownership()
+            .unwrap_err()
+            .is_recovery_required()
+    );
+
+    // Wrong run ID cannot recover the active run.
+    let wrong_run = ActiveRun {
+        task_id: TaskId(1),
+        run_id: "wrong-run-id".to_owned(),
+    };
+    assert!(
+        store
+            .recover_interrupted_run(&wrong_run, WorkerStoppedConfirmation::confirmed())
+            .unwrap_err()
+            .is_stale_run()
+    );
+
+    // Confirm the child worker actually exited before applying explicit recovery.
+    worker.stop_and_wait();
+
+    let recovered = store
+        .recover_interrupted_run(&first_run, WorkerStoppedConfirmation::confirmed())
+        .unwrap();
+    assert_eq!(recovered.mode(), QueueMode::Paused);
     assert_eq!(
-        owned_queue.get(TaskId(1)).unwrap().note.as_deref(),
+        recovered.get(TaskId(1)).unwrap().status,
+        TaskStatus::NeedsAttention
+    );
+    assert_eq!(
+        recovered.get(TaskId(1)).unwrap().note.as_deref(),
         Some(INTERRUPTED_NOTE)
+    );
+
+    // Takeover succeeds after recovery; starting a new run invalidates the old run ID.
+    let (mut owner_b, mut queue_b) = store.take_ownership().unwrap();
+    queue_b.retry(TaskId(1)).unwrap();
+    queue_b.resume();
+    queue_b.dequeue_next().unwrap();
+    owner_b.try_save(&queue_b).unwrap();
+    let second_run = owner_b.active_run().cloned().unwrap();
+    assert_ne!(second_run.run_id, first_run.run_id);
+
+    // Replaying stale recovery for first_run cannot affect second_run.
+    assert!(
+        store
+            .recover_interrupted_run(&first_run, WorkerStoppedConfirmation::confirmed())
+            .unwrap_err()
+            .is_stale_run()
+    );
+    assert_eq!(
+        store.load().unwrap().get(TaskId(1)).unwrap().status,
+        TaskStatus::Running
+    );
+}
+
+#[test]
+fn terminated_owner_subprocess_with_live_child_blocks_takeover_until_confirmed_exit() {
+    if let (Ok(config), Ok(project)) = (
+        std::env::var("SEIGYO_OWNER_HELPER_CONFIG"),
+        std::env::var("SEIGYO_OWNER_HELPER_PROJECT"),
+    ) {
+        let store = QueueStore::discover(Path::new(&config), Path::new(&project)).unwrap();
+        let (mut owner, mut queue) = store.take_ownership().unwrap();
+        queue
+            .enqueue(
+                TaskSpec::new("Subprocess task", "Run in helper", vec![]),
+                CODER,
+                REVIEWER,
+            )
+            .unwrap();
+        queue.resume();
+        queue.dequeue_next().unwrap();
+        owner.try_save(&queue).unwrap();
+        // Exit without finishing the task to simulate a terminated owner process.
+        return;
+    }
+
+    let dir = Directory::new();
+    let config = dir.0.join("config");
+    let project = dir.0.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let store = QueueStore::discover(&config, &project).unwrap();
+
+    let mut worker = ChildGuard::spawn_worker();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .env("SEIGYO_OWNER_HELPER_CONFIG", &config)
+        .env("SEIGYO_OWNER_HELPER_PROJECT", &project)
+        .args([
+            "--exact",
+            "queue_store::tests::terminated_owner_subprocess_with_live_child_blocks_takeover_until_confirmed_exit",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "helper failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Owner process exited while the worker child is still alive.
+    worker.assert_alive();
+    let snapshot = store.inspect().unwrap();
+    assert_eq!(
+        snapshot.queue.get(TaskId(1)).unwrap().status,
+        TaskStatus::Running
+    );
+    assert!(snapshot.recovery_required);
+    let run = snapshot.active_run.expect("active run persisted");
+
+    // Takeover stays blocked while the child process is still alive.
+    let err = store.take_ownership().unwrap_err();
+    assert!(err.is_recovery_required());
+    assert_eq!(err.active_run(), Some(&run));
+
+    // After confirming the child stopped, recovery and takeover succeed.
+    worker.stop_and_wait();
+    let recovered = store
+        .recover_interrupted_run(&run, WorkerStoppedConfirmation::confirmed())
+        .unwrap();
+    assert_eq!(
+        recovered.get(TaskId(1)).unwrap().status,
+        TaskStatus::NeedsAttention
+    );
+    let (_owner, queue) = store.take_ownership().unwrap();
+    assert_eq!(queue.mode(), QueueMode::Paused);
+    assert_eq!(
+        queue.get(TaskId(1)).unwrap().status,
+        TaskStatus::NeedsAttention
     );
 }
 
@@ -389,12 +612,13 @@ fn takeover_is_blocked_while_a_task_is_running_and_allowed_once_finished_or_canc
     queue_a.resume();
     queue_a.dequeue_next().unwrap();
     owner_a.try_save(&queue_a).unwrap();
+    let first_run = owner_a.active_run().cloned().unwrap();
     let running_snapshot = fs::read(store.path()).unwrap();
 
     // Both blocking and nonblocking takeover are rejected while Task 1 is running.
     let err = store.take_ownership().unwrap_err();
     assert!(err.is_takeover_blocked());
-    assert_eq!(err.to_string(), TAKEOVER_BLOCKED_MESSAGE);
+    assert_eq!(err.active_run(), Some(&first_run));
     assert!(
         store
             .try_take_ownership()
@@ -407,11 +631,12 @@ fn takeover_is_blocked_while_a_task_is_running_and_allowed_once_finished_or_canc
     let view = store.load().unwrap();
     assert_eq!(view.get(TaskId(1)).unwrap().status, TaskStatus::Running);
 
-    // Owner A can still enqueue another task while Task 1 runs, and takeover stays blocked.
+    // Owner A can still enqueue another task while Task 1 runs, keeping the same run_id.
     queue_a
         .enqueue(TaskSpec::new("Test", "Run tests", vec![]), CODER, REVIEWER)
         .unwrap();
     owner_a.try_save(&queue_a).unwrap();
+    assert_eq!(owner_a.active_run(), Some(&first_run));
     assert!(
         store
             .try_take_ownership()
@@ -424,6 +649,7 @@ fn takeover_is_blocked_while_a_task_is_running_and_allowed_once_finished_or_canc
         .finish_running(false, Some("Cancelled by user".into()))
         .unwrap();
     owner_a.try_save(&queue_a).unwrap();
+    assert_eq!(owner_a.active_run(), None);
 
     // Now Session B can take ownership and sees both tasks.
     let (mut owner_b, mut queue_b) = store.take_ownership().unwrap();
@@ -464,6 +690,8 @@ fn unknown_version_unknown_fields_mismatched_key_or_corrupt_files_error_and_neve
 
     let key = serde_json::to_string(store.key()).unwrap();
     let valid_task = r#"{"id":1,"title":"T","goal":"G","acceptance_criteria":[],"coder_profile":"builtin.coder","reviewer_profile":"builtin.reviewer","status":"Queued","note":null}"#;
+    let running_task = r#"{"id":1,"title":"T","goal":"G","acceptance_criteria":[],"coder_profile":"builtin.coder","reviewer_profile":"builtin.reviewer","status":"Running","note":null}"#;
+    let running_task_2 = r#"{"id":2,"title":"T2","goal":"G2","acceptance_criteria":[],"coder_profile":"builtin.coder","reviewer_profile":"builtin.reviewer","status":"Running","note":null}"#;
 
     let cases = [
         "{".to_owned(),
@@ -473,6 +701,23 @@ fn unknown_version_unknown_fields_mismatched_key_or_corrupt_files_error_and_neve
         format!(r#"{{{key}:{{"version":0,"next_id":1,"tasks":[]}}}}"#),
         // Empty owner_token
         format!(r#"{{{key}:{{"version":1,"owner_token":"  ","next_id":1,"tasks":[]}}}}"#),
+        // Invalid active_run invariants
+        format!(r#"{{{key}:{{"version":1,"next_id":2,"tasks":[{running_task}]}}}}"#),
+        format!(
+            r#"{{{key}:{{"version":1,"active_run":{{"task_id":1,"run_id":"r1"}},"next_id":1,"tasks":[]}}}}"#
+        ),
+        format!(
+            r#"{{{key}:{{"version":1,"active_run":{{"task_id":2,"run_id":"r1"}},"next_id":2,"tasks":[{running_task}]}}}}"#
+        ),
+        format!(
+            r#"{{{key}:{{"version":1,"active_run":{{"task_id":1,"run_id":"  "}},"next_id":2,"tasks":[{running_task}]}}}}"#
+        ),
+        format!(
+            r#"{{{key}:{{"version":1,"active_run":[1,"r1"],"next_id":2,"tasks":[{running_task}]}}}}"#
+        ),
+        format!(
+            r#"{{{key}:{{"version":1,"active_run":{{"task_id":1,"run_id":"r1"}},"next_id":3,"tasks":[{running_task},{running_task_2}]}}}}"#
+        ),
         // Unknown fields at payload and task levels
         format!(r#"{{{key}:{{"version":1,"next_id":1,"tasks":[],"extra":true}}}}"#),
         format!(
@@ -488,7 +733,7 @@ fn unknown_version_unknown_fields_mismatched_key_or_corrupt_files_error_and_neve
         ),
         // Trailing JSON or array representations
         format!(r#"{{{key}:{{"version":1,"next_id":1,"tasks":[]}}}} {{}}"#),
-        format!(r#"{{{key}:[1,null,1,[]]}}"#),
+        format!(r#"{{{key}:[1,null,null,1,[]]}}"#),
         format!(
             r#"{{{key}:{{"version":1,"next_id":2,"tasks":[[1,"T","G",[],"builtin.coder","builtin.reviewer","Queued",null]]}}}}"#
         ),
@@ -688,7 +933,7 @@ fn failed_running_transitions_keep_running_lock_consistent_with_disk() {
         .path()
         .with_added_extension(format!("{}.tmp", std::process::id()));
 
-    // Fail Idle -> Running write: running lock must NOT remain held.
+    // Fail Idle -> Running write: running lock and active_run must NOT remain held.
     fs::write(&temp_blocker, b"unrelated").unwrap();
     let mut running_queue = queue.clone();
     running_queue.resume();
@@ -699,10 +944,12 @@ fn failed_running_transitions_keep_running_lock_consistent_with_disk() {
         Some(io::ErrorKind::AlreadyExists)
     );
     fs::remove_file(&temp_blocker).unwrap();
+    assert_eq!(owner.active_run(), None);
     assert!(!storage::is_locked(&store.running_lock_path()).unwrap());
 
     // Now persist Running cleanly.
     owner.try_save(&running_queue).unwrap();
+    let active_run = owner.active_run().cloned().unwrap();
     assert!(
         store
             .try_take_ownership()
@@ -710,7 +957,7 @@ fn failed_running_transitions_keep_running_lock_consistent_with_disk() {
             .is_takeover_blocked()
     );
 
-    // Fail Running -> Passed write: running lock MUST stay held while disk still shows Running.
+    // Fail Running -> Passed write: running lock and active_run MUST stay held while disk still shows Running.
     fs::write(&temp_blocker, b"unrelated").unwrap();
     let mut finished_queue = running_queue.clone();
     finished_queue.finish_running(true, None).unwrap();
@@ -720,15 +967,23 @@ fn failed_running_transitions_keep_running_lock_consistent_with_disk() {
         Some(io::ErrorKind::AlreadyExists)
     );
     fs::remove_file(&temp_blocker).unwrap();
+    assert_eq!(owner.active_run(), Some(&active_run));
     assert!(
         store
             .try_take_ownership()
             .unwrap_err()
             .is_takeover_blocked()
     );
+    assert!(
+        store
+            .try_recover_interrupted_run(&active_run, WorkerStoppedConfirmation::confirmed())
+            .unwrap_err()
+            .is_takeover_blocked()
+    );
 
     // Once Running -> Passed succeeds, takeover is allowed again.
     owner.try_save(&finished_queue).unwrap();
+    assert_eq!(owner.active_run(), None);
     let (_new_owner, reloaded) = store.take_ownership().unwrap();
     assert_eq!(reloaded.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
 }

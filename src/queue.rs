@@ -538,6 +538,27 @@ impl TaskQueue {
         recovered
     }
 
+    pub fn recover_running(
+        &mut self,
+        id: TaskId,
+        note: Option<String>,
+    ) -> Result<&QueuedTask, QueueError> {
+        let index = self.index_of(id)?;
+        let status = self.tasks[index].status;
+        if status != TaskStatus::Running {
+            return Err(QueueError::InvalidState {
+                id,
+                status,
+                action: "recover",
+            });
+        }
+        let task = &mut self.tasks[index];
+        task.status = TaskStatus::NeedsAttention;
+        task.note = Some(clean_note(note).unwrap_or_else(|| INTERRUPTED_NOTE.to_owned()));
+        self.mode = QueueMode::Paused;
+        Ok(&self.tasks[index])
+    }
+
     fn index_of(&self, id: TaskId) -> Result<usize, QueueError> {
         self.tasks
             .iter()

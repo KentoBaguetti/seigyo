@@ -454,6 +454,29 @@ fn recover_on_load_converts_running_to_needs_attention_and_pauses() {
 }
 
 #[test]
+fn recover_running_only_recovers_the_targeted_running_task() {
+    let mut queue = TaskQueue::new();
+    queue.enqueue(spec("One", "G1"), CODER, REVIEWER).unwrap();
+    queue.enqueue(spec("Two", "G2"), CODER, REVIEWER).unwrap();
+    queue.resume();
+    queue.dequeue_next().unwrap();
+
+    assert!(matches!(
+        queue.recover_running(TaskId(2), None),
+        Err(QueueError::InvalidState {
+            id: TaskId(2),
+            status: TaskStatus::Queued,
+            ..
+        })
+    ));
+
+    let recovered = queue.recover_running(TaskId(1), None).unwrap();
+    assert_eq!(recovered.status, TaskStatus::NeedsAttention);
+    assert_eq!(recovered.note.as_deref(), Some(INTERRUPTED_NOTE));
+    assert_eq!(queue.mode(), QueueMode::Paused);
+}
+
+#[test]
 fn format_request_appends_acceptance_criteria_only_when_present() {
     let plain = TaskSpec::new("Simple", "Fix parser bug.", vec![]);
     assert_eq!(plain.format_request(), "Fix parser bug.");
