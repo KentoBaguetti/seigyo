@@ -375,7 +375,7 @@ impl TaskQueue {
         }
         let index = self.index_of(id)?;
         let status = self.tasks[index].status;
-        if status != TaskStatus::NeedsAttention {
+        if !matches!(status, TaskStatus::NeedsAttention | TaskStatus::Passed) {
             return Err(QueueError::InvalidState {
                 id,
                 status,

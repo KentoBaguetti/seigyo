@@ -1189,6 +1189,140 @@ async fn persistent_two_session_real_child_cancellation_stops_helper_before_fini
 }
 
 #[test]
+fn persistent_f2_review_on_passed_task_guards_auto_revision_and_blocks_unguarded_coder() {
+    let dir = TempDir::new();
+    let project = dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+
+    let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    let store = store.unwrap();
+    let mut runtime = Runtime::with_queue_store(Some(store.clone()));
+
+    // Complete Task 1 as Passed on the first review so revision budget remains (revision_count == 0).
+    app.input.insert("Task 1");
+    let eff = app.update(Action::PromptSubmitted);
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    let eff = app.update(Action::Queue(QueueAction::ToggleMode));
+    assert_eq!(
+        run_queue_effects(&mut app, &mut runtime, eff),
+        Some(Effect::CaptureBaseline)
+    );
+    app.update(Action::BaselineCaptured(Some("head-1".into())));
+    app.update(Action::Agent(
+        AgentRole::Coder,
+        AgentEvent::ThreadStarted("c1".into()),
+    ));
+    assert!(
+        app.update(Action::Agent(AgentRole::Coder, AgentEvent::Completed))
+            .is_some()
+    );
+    app.update(Action::Agent(
+        AgentRole::Reviewer,
+        AgentEvent::ReviewReady(PASS.into()),
+    ));
+    let eff = app.update(Action::Agent(AgentRole::Reviewer, AgentEvent::Completed));
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    assert_eq!(app.queue.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+
+    // Part 1: If another session steals ownership before F2 on Passed task, launch is refused.
+    let (other_owner, _) = store.try_take_ownership().unwrap();
+    drop(other_owner);
+    let eff = app.update(Action::ManualReview);
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    assert!(!app.busy());
+    assert!(app.queue_ownership.is_read_only());
+    assert_eq!(app.queue.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+
+    // Part 2: Re-take ownership, press F2 on Passed task -> persists Running BEFORE Reviewer starts.
+    let eff = app.update(Action::Queue(QueueAction::TakeOwnership));
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    let eff = app.update(Action::ManualReview);
+    let launch = run_queue_effects(&mut app, &mut runtime, eff);
+    assert!(matches!(
+        launch,
+        Some(Effect::StartAgent { ref request, .. }) if request.role == AgentRole::Reviewer
+    ));
+    assert_eq!(
+        app.queue.get(TaskId(1)).unwrap().status,
+        TaskStatus::Running
+    );
+    assert!(
+        store
+            .try_take_ownership()
+            .unwrap_err()
+            .is_takeover_blocked()
+    );
+
+    // Reviewer returns CHANGES -> automatic Coder revision starts while run guard stays active!
+    app.update(Action::Agent(
+        AgentRole::Reviewer,
+        AgentEvent::ReviewReady(CHANGES.into()),
+    ));
+    let coder_launch = app.update(Action::Agent(AgentRole::Reviewer, AgentEvent::Completed));
+    assert!(matches!(
+        coder_launch,
+        Some(Effect::StartAgent { ref request, .. }) if request.role == AgentRole::Coder
+    ));
+    assert!(
+        store
+            .try_take_ownership()
+            .unwrap_err()
+            .is_takeover_blocked()
+    );
+
+    // Coder finishes -> automatic re-review -> PASS -> FinishRun unblocks takeover, keeps Paused.
+    assert!(matches!(
+        app.update(Action::Agent(AgentRole::Coder, AgentEvent::Completed)),
+        Some(Effect::StartAgent { ref request, .. }) if request.role == AgentRole::Reviewer
+    ));
+    assert!(
+        store
+            .try_take_ownership()
+            .unwrap_err()
+            .is_takeover_blocked()
+    );
+    app.update(Action::Agent(
+        AgentRole::Reviewer,
+        AgentEvent::ReviewReady(PASS.into()),
+    ));
+    let eff = app.update(Action::Agent(AgentRole::Reviewer, AgentEvent::Completed));
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    assert_eq!(app.queue.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+    assert_eq!(app.queue.mode(), QueueMode::Paused);
+    let (_session2, reloaded) = store.try_take_ownership().unwrap();
+    assert_eq!(reloaded.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+
+    // Part 3: Session 2 took ownership above; discover OwnershipLost on write, re-take ownership,
+    // clear completed tasks so Task 1 is gone, then press F2 ->
+    // unguarded review returns CHANGES with revision budget still remaining -> Coder MUST NOT start!
+    let eff = app.update(Action::Queue(QueueAction::ClearCompleted));
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    assert!(app.queue_ownership.is_read_only());
+    let eff = app.update(Action::Queue(QueueAction::TakeOwnership));
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    let eff = app.update(Action::Queue(QueueAction::ClearCompleted));
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    assert!(app.queue.is_empty());
+
+    let review_launch = app.update(Action::ManualReview);
+    assert!(matches!(
+        review_launch,
+        Some(Effect::StartAgent { ref request, .. }) if request.role == AgentRole::Reviewer
+    ));
+    app.update(Action::Agent(
+        AgentRole::Reviewer,
+        AgentEvent::ReviewReady(CHANGES.into()),
+    ));
+    let after_changes = app.update(Action::Agent(AgentRole::Reviewer, AgentEvent::Completed));
+    assert_eq!(
+        after_changes, None,
+        "unguarded F2 review must never launch a Coder revision"
+    );
+    assert!(!app.busy());
+    assert_eq!(app.update(Action::ManualRevision), None);
+}
+
+#[test]
 fn resize_warning_protects_queue_editor_and_recovers_cleanly() {
     let mut app = App::new();
     app.queue

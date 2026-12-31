@@ -449,10 +449,9 @@ impl App {
                 return None;
             }
             if let Some(task_id) = self.active_queue_task
-                && self
-                    .queue
-                    .get(task_id)
-                    .is_some_and(|task| task.status == TaskStatus::NeedsAttention)
+                && self.queue.get(task_id).is_some_and(|task| {
+                    matches!(task.status, TaskStatus::NeedsAttention | TaskStatus::Passed)
+                })
             {
                 return self.begin_manual_queue_recovery(task_id, PendingManualAction::TaskReview);
             }
@@ -487,14 +486,18 @@ impl App {
             return None;
         }
         if let Some(task_id) = self.active_queue_task
-            && self
-                .queue
-                .get(task_id)
-                .is_some_and(|task| task.status == TaskStatus::NeedsAttention)
+            && self.queue.get(task_id).is_some_and(|task| {
+                matches!(task.status, TaskStatus::NeedsAttention | TaskStatus::Passed)
+            })
         {
             return self.begin_manual_queue_recovery(task_id, PendingManualAction::Revision);
         }
-        self.worker_stop_unconfirmed = false;
+        if !matches!(self.queue_ownership, QueueOwnershipState::MemoryOnly) {
+            let message = "Active task is no longer recoverable in the queue.";
+            self.queue_message = Some(message.into());
+            self.prompt_notice = Some(message.into());
+            return None;
+        }
         let prompt = self.workflow.manual_revision(&self.coder)?;
         Some(Effect::StartAgent {
             request: self.prepare(AgentRole::Coder, prompt),
@@ -1212,9 +1215,12 @@ impl App {
                 }
             },
             AgentRole::Reviewer => {
-                let (record, prompt) = self
-                    .workflow
-                    .reviewer_completed(&self.coder, self.timer.label());
+                let allow_auto_revision = self.allows_auto_revision();
+                let (record, prompt) = self.workflow.reviewer_completed(
+                    &self.coder,
+                    self.timer.label(),
+                    allow_auto_revision,
+                );
                 self.reviewer.activity = match &record.result {
                     Ok(review) if review.verdict == "PASS" => {
                         if record.scope == ReviewScope::Diff {
@@ -1232,6 +1238,18 @@ impl App {
                 self.reviewer.log("↩ Returned to coder");
                 Some((AgentRole::Coder, prompt))
             }
+        }
+    }
+
+    fn allows_auto_revision(&self) -> bool {
+        match &self.queue_ownership {
+            QueueOwnershipState::MemoryOnly => true,
+            QueueOwnershipState::Owned {
+                active_run: Some(_),
+            } => self.queue.running().is_some(),
+            QueueOwnershipState::Unclaimed
+            | QueueOwnershipState::ReadOnly { .. }
+            | QueueOwnershipState::Owned { active_run: None } => false,
         }
     }
 
