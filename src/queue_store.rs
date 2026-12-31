@@ -54,6 +54,11 @@ pub enum QueueStoreError {
     OwnershipLost,
     TakeoverBlocked(ActiveRun),
     RecoveryRequired(ActiveRun),
+    ActiveRunInProgress(ActiveRun),
+    InvalidRunCompletion {
+        active: ActiveRun,
+        status: Option<TaskStatus>,
+    },
     StaleRun {
         expected: ActiveRun,
         current: Option<ActiveRun>,
@@ -74,6 +79,14 @@ impl QueueStoreError {
         matches!(self, Self::RecoveryRequired(_))
     }
 
+    pub fn is_active_run_in_progress(&self) -> bool {
+        matches!(self, Self::ActiveRunInProgress(_))
+    }
+
+    pub fn is_invalid_run_completion(&self) -> bool {
+        matches!(self, Self::InvalidRunCompletion { .. })
+    }
+
     pub fn is_stale_run(&self) -> bool {
         matches!(self, Self::StaleRun { .. })
     }
@@ -84,7 +97,10 @@ impl QueueStoreError {
 
     pub fn active_run(&self) -> Option<&ActiveRun> {
         match self {
-            Self::TakeoverBlocked(run) | Self::RecoveryRequired(run) => Some(run),
+            Self::TakeoverBlocked(run)
+            | Self::RecoveryRequired(run)
+            | Self::ActiveRunInProgress(run)
+            | Self::InvalidRunCompletion { active: run, .. } => Some(run),
             Self::OwnershipLost | Self::StaleRun { .. } | Self::Io(_) => None,
         }
     }
@@ -95,6 +111,8 @@ impl QueueStoreError {
             Self::OwnershipLost
             | Self::TakeoverBlocked(_)
             | Self::RecoveryRequired(_)
+            | Self::ActiveRunInProgress(_)
+            | Self::InvalidRunCompletion { .. }
             | Self::StaleRun { .. } => None,
         }
     }
@@ -114,6 +132,16 @@ impl fmt::Display for QueueStoreError {
                 "Task #{} (run {}) requires recovery. Confirm the worker stopped and recover this run before taking ownership.",
                 run.task_id, run.run_id
             ),
+            Self::ActiveRunInProgress(run) => write!(
+                f,
+                "Cannot clear or replace active run {} for task #{} with an ordinary save. Finish the run after confirming the worker stopped.",
+                run.run_id, run.task_id
+            ),
+            Self::InvalidRunCompletion { active, status } => write!(
+                f,
+                "Cannot finish run {} for task #{} with status {:?}. Mark the task Passed or NeedsAttention with no other running task.",
+                active.run_id, active.task_id, status
+            ),
             Self::StaleRun { expected, .. } => write!(
                 f,
                 "Run {} for task #{} is no longer the active persisted run.",
@@ -131,6 +159,8 @@ impl Error for QueueStoreError {
             Self::OwnershipLost
             | Self::TakeoverBlocked(_)
             | Self::RecoveryRequired(_)
+            | Self::ActiveRunInProgress(_)
+            | Self::InvalidRunCompletion { .. }
             | Self::StaleRun { .. } => None,
         }
     }
@@ -402,6 +432,24 @@ impl QueueOwner {
         self.write(queue, true)
     }
 
+    pub fn finish_run(
+        &mut self,
+        run: &ActiveRun,
+        queue: &TaskQueue,
+        confirmation: WorkerStoppedConfirmation,
+    ) -> Result<(), QueueStoreError> {
+        self.complete_run(run, queue, confirmation, false)
+    }
+
+    pub fn try_finish_run(
+        &mut self,
+        run: &ActiveRun,
+        queue: &TaskQueue,
+        confirmation: WorkerStoppedConfirmation,
+    ) -> Result<(), QueueStoreError> {
+        self.complete_run(run, queue, confirmation, true)
+    }
+
     fn write(&mut self, queue: &TaskQueue, nonblocking: bool) -> Result<(), QueueStoreError> {
         let _lock = storage::lock(&self.store.lock_path(), nonblocking)?;
         let Some(stored) = self.store.read_stored()? else {
@@ -415,18 +463,32 @@ impl QueueOwner {
             return Err(QueueStoreError::OwnershipLost);
         }
 
-        let next_active_run = queue.running().map(|running| match &self.active_run {
-            Some(existing) if existing.task_id == running.id => existing.clone(),
-            _ => ActiveRun {
-                task_id: running.id,
-                run_id: generate_token(),
+        let (next_active_run, acquired_running_lock) = match stored.active_run {
+            Some(persisted) => {
+                // Ordinary saves must preserve the persisted active run and cannot clear or swap it.
+                if self.active_run.as_ref() != Some(&persisted)
+                    || self.running_lock.is_none()
+                    || queue.running().map(|task| task.id) != Some(persisted.task_id)
+                {
+                    return Err(QueueStoreError::ActiveRunInProgress(persisted));
+                }
+                (Some(persisted), None)
+            }
+            None => match queue.running() {
+                Some(running) => {
+                    let run = ActiveRun {
+                        task_id: running.id,
+                        run_id: generate_token(),
+                    };
+                    let lock = if self.running_lock.is_none() {
+                        Some(storage::lock(&self.store.running_lock_path(), true)?)
+                    } else {
+                        None
+                    };
+                    (Some(run), lock)
+                }
+                None => (None, None),
             },
-        });
-
-        let acquired_running_lock = if next_active_run.is_some() && self.running_lock.is_none() {
-            Some(storage::lock(&self.store.running_lock_path(), true)?)
-        } else {
-            None
         };
 
         let bytes = self
@@ -442,10 +504,53 @@ impl QueueOwner {
             if let Some(lock) = acquired_running_lock {
                 self.running_lock = Some(lock);
             }
-        } else {
-            self.active_run = None;
-            self.running_lock = None;
         }
+        Ok(())
+    }
+
+    fn complete_run(
+        &mut self,
+        expected: &ActiveRun,
+        queue: &TaskQueue,
+        _confirmation: WorkerStoppedConfirmation,
+        nonblocking: bool,
+    ) -> Result<(), QueueStoreError> {
+        let _lock = storage::lock(&self.store.lock_path(), nonblocking)?;
+        let Some(stored) = self.store.read_stored()? else {
+            self.running_lock = None;
+            self.active_run = None;
+            return Err(QueueStoreError::OwnershipLost);
+        };
+        if stored.owner_token.as_deref() != Some(self.token.as_str()) {
+            self.running_lock = None;
+            self.active_run = None;
+            return Err(QueueStoreError::OwnershipLost);
+        }
+        if stored.active_run.as_ref() != Some(expected)
+            || self.active_run.as_ref() != Some(expected)
+        {
+            return Err(QueueStoreError::StaleRun {
+                expected: expected.clone(),
+                current: stored.active_run,
+            });
+        }
+        let status = queue.get(expected.task_id).map(|task| task.status);
+        if queue.running().is_some()
+            || !matches!(
+                status,
+                Some(TaskStatus::Passed | TaskStatus::NeedsAttention)
+            )
+        {
+            return Err(QueueStoreError::InvalidRunCompletion {
+                active: expected.clone(),
+                status,
+            });
+        }
+
+        let bytes = self.store.serialize(Some(&self.token), None, queue)?;
+        storage::write_atomic(&self.store.file, &bytes, true, || Ok(()))?;
+        self.active_run = None;
+        self.running_lock = None;
         Ok(())
     }
 }
