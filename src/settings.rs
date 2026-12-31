@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     fmt, fs, io,
+    marker::PhantomData,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -12,7 +13,10 @@ use crate::{
 };
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor, value::MapAccessDeserializer},
+    de::{
+        DeserializeOwned, DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor,
+        value::MapAccessDeserializer,
+    },
 };
 
 #[derive(Default, Deserialize, Serialize)]
@@ -32,34 +36,17 @@ pub struct ProjectSettings {
 
 impl ProjectSettings {
     pub fn discover(config: &Path, cwd: &Path) -> io::Result<Self> {
-        let project = project_directory(cwd)?;
-        let key = project
-            .into_os_string()
-            .into_string()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "project path is not UTF-8"))?;
-        let file = config
-            .join("projects")
-            .join(format!("{:016x}.json", fnv1a(&key)));
+        let key = project_key(cwd)?;
+        let file = project_file(config, "projects", &key);
         Ok(Self { key, file })
     }
 
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     fn read(&self) -> io::Result<Defaults> {
-        match self.file.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Defaults::default()),
-            Err(e) => return Err(e),
-            Ok(meta) if !meta.is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expected a regular settings file",
-                ));
-            }
-            Ok(_) => {}
-        }
-        let data = fs::read(&self.file)?;
-        let mut json = serde_json::Deserializer::from_slice(&data);
-        let defaults = json.deserialize_map(ProjectEntry(&self.key))?;
-        json.end()?;
-        Ok(defaults)
+        Ok(read_project_json(&self.file, &self.key, "settings")?.unwrap_or_default())
     }
 
     pub fn load(&self, registry: Registry) -> (Assignments, Option<String>) {
@@ -117,56 +104,111 @@ impl ProjectSettings {
     }
 }
 
-struct ProjectEntry<'a>(&'a str);
+pub(crate) fn read_project_json<T: DeserializeOwned>(
+    path: &Path,
+    key: &str,
+    label: &str,
+) -> io::Result<Option<T>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected a regular {label} file"),
+            ));
+        }
+        Ok(_) => {}
+    }
+    let data = fs::read(path)?;
+    let mut json = serde_json::Deserializer::from_slice(&data);
+    let value = json.deserialize_map(ProjectEntry {
+        key,
+        _marker: PhantomData::<T>,
+    })?;
+    json.end()?;
+    Ok(Some(value))
+}
 
-impl<'de> Visitor<'de> for ProjectEntry<'_> {
-    type Value = Defaults;
+struct ProjectEntry<'a, T> {
+    key: &'a str,
+    _marker: PhantomData<T>,
+}
+
+impl<'de, T: DeserializeOwned> Visitor<'de> for ProjectEntry<'_, T> {
+    type Value = T;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("exactly one matching project entry")
     }
 
-    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Defaults, M::Error> {
-        if map.next_key::<String>()?.as_deref() != Some(self.0) {
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<T, M::Error> {
+        if map.next_key::<String>()?.as_deref() != Some(self.key) {
             return Err(M::Error::custom("project path mismatch"));
         }
-        let defaults = map.next_value_seed(DefaultsObject)?;
+        let value = map.next_value_seed(MapObject::<T>(PhantomData))?;
         if map.next_key::<IgnoredAny>()?.is_some() {
             return Err(M::Error::custom("expected a single project entry"));
         }
-        Ok(defaults)
+        Ok(value)
     }
 }
 
-struct DefaultsObject;
+struct MapObject<T>(PhantomData<T>);
 
-impl<'de> DeserializeSeed<'de> for DefaultsObject {
-    type Value = Defaults;
+impl<'de, T: DeserializeOwned> DeserializeSeed<'de> for MapObject<T> {
+    type Value = T;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Defaults, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
         deserializer.deserialize_map(self)
     }
 }
 
-impl<'de> Visitor<'de> for DefaultsObject {
-    type Value = Defaults;
+impl<'de, T: DeserializeOwned> Visitor<'de> for MapObject<T> {
+    type Value = T;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("an object with optional coder and reviewer IDs")
+        f.write_str("a JSON object")
     }
 
-    fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Defaults, M::Error> {
-        Defaults::deserialize(MapAccessDeserializer::new(map))
+    fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+        T::deserialize(MapAccessDeserializer::new(map))
     }
 }
 
-fn fnv1a(key: &str) -> u64 {
+pub(crate) fn project_key(cwd: &Path) -> io::Result<String> {
+    let project = project_directory(cwd)?;
+    project
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "project path is not UTF-8"))
+}
+
+pub(crate) fn project_file(config: &Path, subdir: &str, key: &str) -> PathBuf {
+    config
+        .join(subdir)
+        .join(format!("{:016x}.json", fnv1a(key)))
+}
+
+pub(crate) fn fnv1a(key: &str) -> u64 {
     key.bytes().fold(0xcbf29ce484222325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     })
 }
 
-fn git_command(cwd: &Path) -> Command {
+#[cfg(test)]
+fn test_git_ceiling() -> std::ffi::OsString {
+    let raw = std::env::temp_dir();
+    let mut dirs = vec![raw.clone()];
+    if let Ok(canonical) = raw.canonicalize()
+        && canonical != raw
+    {
+        dirs.push(canonical);
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| raw.into_os_string())
+}
+
+pub(crate) fn git_command(cwd: &Path) -> Command {
     let mut command = Command::new("git");
     command.current_dir(cwd);
     #[cfg(test)]
@@ -174,7 +216,8 @@ fn git_command(cwd: &Path) -> Command {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CEILING_DIRECTORIES", test_git_ceiling());
     command
 }
 
