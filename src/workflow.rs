@@ -1,6 +1,5 @@
 use crate::{
     consts::{CODER_REVIEW_INSTRUCTIONS, MAX_REVIEW_COUNT, REVIEW_INSTRUCTIONS},
-    input::Input,
     session::{AgentSession, AgentState},
 };
 use serde::{Deserialize, Serialize};
@@ -90,17 +89,13 @@ pub struct Workflow {
 }
 
 impl Workflow {
-    pub fn submit(&mut self, input: &mut Input) -> bool {
-        if input.text().trim().is_empty() {
-            return false;
-        }
+    pub fn start_request(&mut self, request: String) {
         *self = Self {
-            request: Some(input.take()),
+            request: Some(request),
             status: WorkflowStatus::Running,
             awaiting_baseline: true,
             ..Self::default()
         };
-        true
     }
 
     pub fn baseline_captured(&mut self, commit: Option<String>) -> Option<String> {

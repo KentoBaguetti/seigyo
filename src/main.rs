@@ -8,6 +8,7 @@ mod input;
 mod keybindings;
 mod launch;
 mod picker;
+mod queue_ui;
 mod runtime;
 mod session;
 mod skills;
@@ -18,13 +19,16 @@ mod workflow;
 mod workspace;
 use view::View;
 
-use crate::app::{Action, App};
+use crate::app::{Action, App, QueueOwnershipState};
 use crate::runtime::Runtime;
 use crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste},
     execute,
 };
-use seigyo::{assignments::Assignments, profiles::Registry, settings::ProjectSettings};
+use seigyo::{
+    assignments::Assignments, profiles::Registry, queue::TaskQueue, queue_store::QueueStore,
+    settings::ProjectSettings,
+};
 use std::{env, io, path::Path, time::Duration};
 
 #[tokio::main]
@@ -36,12 +40,12 @@ async fn main() -> io::Result<()> {
     result
 }
 
-fn startup(home: Option<&Path>, cwd: &Path) -> App {
+fn startup(home: Option<&Path>, cwd: &Path) -> (App, Option<QueueStore>) {
     let Some(home) = home.filter(|dir| dir.is_absolute()) else {
         let mut app = App::with_assignments(Assignments::default());
         app.coder
             .log("! Cannot locate home directory. Using built-in profiles.");
-        return app;
+        return (app, None);
     };
     let config = home.join(".config/seigyo");
     let registry = Registry::load(&config.join("agents"));
@@ -56,19 +60,76 @@ fn startup(home: Option<&Path>, cwd: &Path) -> App {
             Some(error.to_string()),
         ),
     };
-    let mut app = App::with_assignments(assignments);
+    let (queue, ownership, queue_store, queue_warning) = match QueueStore::discover(&config, cwd) {
+        Ok(store) => {
+            let exists = store.path().exists();
+            match store.inspect() {
+                Ok(snapshot) => {
+                    let ownership = if !exists {
+                        QueueOwnershipState::Unclaimed
+                    } else {
+                        QueueOwnershipState::ReadOnly {
+                            active_run: snapshot.active_run,
+                            recovery_required: snapshot.recovery_required,
+                        }
+                    };
+                    (snapshot.queue, ownership, Some(store), None)
+                }
+                Err(error) => {
+                    let message = format!("{}: {error}", store.path().display());
+                    (
+                        TaskQueue::new(),
+                        QueueOwnershipState::ReadOnly {
+                            active_run: None,
+                            recovery_required: false,
+                        },
+                        Some(store),
+                        Some(message),
+                    )
+                }
+            }
+        }
+        Err(error) => (
+            TaskQueue::new(),
+            QueueOwnershipState::MemoryOnly,
+            None,
+            Some(error.to_string()),
+        ),
+    };
+    let mut app = App::with_queue(assignments, queue, ownership);
     app.project_settings = settings;
     app.skills.directory = Some(home.join(".agents/skills"));
     if let Some(message) = warning {
         app.coder
             .log(&format!("! Cannot load project defaults: {message}"));
     }
-    app
+    if let Some(message) = queue_warning {
+        app.coder
+            .log(&format!("! Cannot load task queue: {message}"));
+    }
+    if let QueueOwnershipState::ReadOnly {
+        active_run: Some(run),
+        recovery_required,
+    } = &app.queue_ownership
+    {
+        if *recovery_required {
+            app.coder.log(&format!(
+                "! Task #{} has an unresolved run. Open F8 Queue to confirm worker exit and recover.",
+                run.task_id
+            ));
+        } else {
+            app.coder.log(&format!(
+                "! Another session is running task #{}. Queue is read-only.",
+                run.task_id
+            ));
+        }
+    }
+    (app, queue_store)
 }
 
 fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
-    let mut runtime = Runtime::default();
-    let mut app = startup(env::home_dir().as_deref(), Path::new("."));
+    let (mut app, queue_store) = startup(env::home_dir().as_deref(), Path::new("."));
+    let mut runtime = Runtime::with_queue_store(queue_store);
     let mut view = View::default();
     let mut workspace = workspace::watch();
 

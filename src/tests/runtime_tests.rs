@@ -20,6 +20,8 @@ fn active(
         Runtime {
             active,
             setup: None,
+            queue_store: None,
+            queue_owner: None,
         },
         tx,
         rx,

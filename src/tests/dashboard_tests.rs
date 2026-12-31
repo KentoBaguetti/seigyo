@@ -112,6 +112,8 @@ fn logs_open_independently_under_their_agents_and_preserve_the_draft() {
         assert_eq!(pos(" Reviewer  ") + 3, pos("▸ Reviewer log"));
 
         view.key(key(Tab), &app);
+        assert_eq!(view.focus, Focus::Queue);
+        view.key(key(Tab), &app);
         assert!(screen(&app, &mut view, w, h).contains("Space Open"));
         view.key(key(Char(' ')), &app);
         let coder = screen(&app, &mut view, w, h);
@@ -156,6 +158,7 @@ fn hiding_logs_makes_room_for_a_longer_draft_without_losing_it() {
     app.input.insert(draft);
     let closed = screen(&app, &mut view, 80, 24);
     assert!(closed.contains("first") && closed.contains("eighth"));
+    view.key(key(Tab), &app);
     for _ in 0..2 {
         view.key(key(Tab), &app);
         view.key(key(Char(' ')), &app);
@@ -191,6 +194,7 @@ fn outlined_logs_show_at_most_fourteen_rows_and_scroll_independently() {
         assert!(bottom.starts_with('└') && bottom.ends_with('┘'));
     };
     view.key(key(Tab), &app);
+    view.key(key(Tab), &app);
     view.key(key(Right), &app);
     let single = screen(&app, &mut view, 80, 60);
     check_box(&single, "▾ Coder log", "code-");
@@ -221,6 +225,7 @@ fn minimum_dashboard_keeps_both_open_logs_and_findings_visible() {
     app.workflow.notice = Some("Check tests".into());
     app.coder.log("coder-only");
     app.reviewer.log("reviewer-only");
+    view.key(key(Tab), &app);
     for _ in 0..2 {
         view.key(key(Tab), &app);
         view.key(key(Char(' ')), &app);
@@ -245,6 +250,7 @@ fn scroll_expand_switch_raw_tree_help_and_return() {
         app.coder.log(&format!("event {i:02}"));
     }
     send(&mut app, Coder, Raw("raw record".into()));
+    view.key(key(Tab), &app);
     view.key(key(Tab), &app);
     view.key(key(Char(' ')), &app);
     assert!(screen(&app, &mut view, 80, 24).contains("event 39"));
@@ -325,16 +331,25 @@ fn log_height_does_not_shrink_at_breakpoints() {
 }
 
 #[test]
-fn draft_cannot_submit_until_idle_and_session_totals_survive_new_tasks() {
+fn direct_queue_enqueues_while_busy_and_session_totals_survive_new_tasks() {
     let (mut app, mut view) = sample();
     app.input.insert("Next?");
-    assert!(view.key(key(Enter), &app).is_none());
-    send(&mut app, Reviewer, Cancelled);
     assert!(matches!(
         view.key(key(Enter), &app),
         Some(Action::PromptSubmitted)
     ));
-    assert_eq!(app.input.text(), "Next?");
+    app.update(Action::PromptSubmitted);
+    assert_eq!(app.queue.len(), 2);
+    assert_eq!(app.queue.tasks()[1].goal, "Next?");
+    assert_eq!(app.queue.tasks()[1].status, TaskStatus::Queued);
+    send(&mut app, Reviewer, Cancelled);
+    assert_eq!(app.queue.mode(), QueueMode::Paused);
+    app.queue.resume();
+    app.input.insert("Third?");
+    assert!(matches!(
+        view.key(key(Enter), &app),
+        Some(Action::PromptSubmitted)
+    ));
     app.update(Action::PromptSubmitted);
     app.update(Action::BaselineCaptured(None));
     assert_eq!(app.coder.tokens, TokenUsage::default());
@@ -432,6 +447,7 @@ fn narrow_dashboard_follows_running_reviewer_unless_a_log_is_selected() {
     assert!(tree.contains("Reviewer log") && !tree.contains("Coder log"));
     view.key(key(Esc), &app);
     view.key(key(Esc), &app);
+    view.key(key(Tab), &app);
     view.key(key(Tab), &app);
     send(&mut app, Reviewer, Activity("Still checking".into()));
     view.key(key(Right), &app);
@@ -609,6 +625,7 @@ fn expanding_a_paused_log_preserves_the_entry_and_wrapped_row() {
                     if raw { Raw(text) } else { Activity(text) },
                 );
             }
+            view.key(key(Tab), &app);
             view.key(key(Tab), &app);
             view.key(key(Char(' ')), &app);
             screen(&app, &mut view, 40, 24);
@@ -848,6 +865,7 @@ fn narrow_startup_shows_reviewer_fallback_without_hiding_the_coder_log() {
     assert!(wide.contains("user.missing"));
     assert!(!wide.contains("Reviewer profile unavailable"));
     assert!(!screen(&App::new(), &mut view, 60, 19).contains("Reviewer profile unavailable"));
+    app.queue.resume();
     submit(&mut app, "task".into(), None);
     let active = screen(&app, &mut view, 60, 19);
     assert!(active.contains("Coding"));
@@ -903,6 +921,7 @@ fn collapsed_logs_identify_each_missing_profile_before_launch() {
 fn one_row_logs_keep_raw_and_pause_visible_beside_each_agent() {
     let (mut app, mut view) = sample();
     app.workflow.notice = Some("Check tests".into());
+    view.key(key(Tab), &app);
     for role in [Coder, Reviewer] {
         for i in 0..3 {
             send(&mut app, role, Raw(format!("event-{i}")));

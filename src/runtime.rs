@@ -1,8 +1,9 @@
+use seigyo::queue_store::{QueueOwner, QueueStore, QueueStoreError, WorkerStoppedConfirmation};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
     agent,
-    app::{Action, Effect},
+    app::{Action, Effect, QueueEffect, QueueResult},
     event::{AgentCommand, AgentEvent, AgentRequest, AgentRole},
 };
 
@@ -13,6 +14,8 @@ pub struct Runtime {
         tokio::sync::oneshot::Receiver<crate::skills::Report>,
         JoinHandle<()>,
     )>,
+    queue_store: Option<QueueStore>,
+    queue_owner: Option<QueueOwner>,
 }
 
 struct ActiveAgent {
@@ -29,6 +32,13 @@ impl Drop for ActiveAgent {
 }
 
 impl Runtime {
+    pub fn with_queue_store(queue_store: Option<QueueStore>) -> Self {
+        Self {
+            queue_store,
+            ..Self::default()
+        }
+    }
+
     pub fn execute(&mut self, effect: Effect) -> Option<Action> {
         match effect {
             Effect::Skills(job) => {
@@ -48,11 +58,92 @@ impl Runtime {
                 return Some(Action::ProjectDefaultSaved(role, id, result));
             }
             Effect::SaveProfile(save) => return Some(Action::ProfileSaved(save.write())),
+            Effect::Queue(effect) => return Some(Action::QueueResult(self.execute_queue(effect))),
             Effect::CaptureBaseline => return Some(Action::BaselineCaptured(git_head())),
             Effect::StartAgent { request, profile } => self.start(request, profile),
             Effect::CancelAgent => self.cancel(),
         }
         None
+    }
+
+    fn execute_queue(&mut self, effect: QueueEffect) -> QueueResult {
+        let Some(store) = self.queue_store.as_ref() else {
+            let error = std::io::Error::other("Task queue store unavailable.");
+            return match effect {
+                QueueEffect::TakeOwnership => QueueResult::OwnershipTaken(Err(error.into())),
+                QueueEffect::ClaimAndSave(_) => QueueResult::ClaimedAndSaved(Err(error.into())),
+                QueueEffect::Save(_) => QueueResult::Saved(Err(error.into())),
+                QueueEffect::SaveRunning(_) => QueueResult::RunSaved(Err(error.into())),
+                QueueEffect::FinishRun(..) => QueueResult::RunFinished(Err(error.into())),
+                QueueEffect::RecoverRun(_) => QueueResult::RunRecovered(Err(error.into())),
+            };
+        };
+
+        match effect {
+            QueueEffect::TakeOwnership => match store.try_take_ownership() {
+                Ok((owner, queue)) => {
+                    self.queue_owner = Some(owner);
+                    QueueResult::OwnershipTaken(Ok(queue))
+                }
+                Err(error) => QueueResult::OwnershipTaken(Err(error)),
+            },
+            QueueEffect::ClaimAndSave(queue) => {
+                if store.path().exists() {
+                    return QueueResult::ClaimedAndSaved(Err(QueueStoreError::OwnershipLost));
+                }
+                let result = store
+                    .try_take_ownership()
+                    .and_then(|(mut owner, existing)| {
+                        if !existing.is_empty() || existing.next_id() > 1 {
+                            return Err(QueueStoreError::OwnershipLost);
+                        }
+                        owner.try_save(&queue)?;
+                        self.queue_owner = Some(owner);
+                        Ok(())
+                    });
+                QueueResult::ClaimedAndSaved(result)
+            }
+            QueueEffect::Save(queue) => {
+                let result = match self.queue_owner.as_mut() {
+                    Some(owner) => owner.try_save(&queue),
+                    None => Err(QueueStoreError::OwnershipLost),
+                };
+                if matches!(&result, Err(error) if error.is_ownership_lost()) {
+                    self.queue_owner = None;
+                }
+                QueueResult::Saved(result)
+            }
+            QueueEffect::SaveRunning(queue) => {
+                let result = match self.queue_owner.as_mut() {
+                    Some(owner) => owner.try_save(&queue).map(|()| {
+                        owner
+                            .active_run()
+                            .cloned()
+                            .expect("saving a running task records active_run")
+                    }),
+                    None => Err(QueueStoreError::OwnershipLost),
+                };
+                if matches!(&result, Err(error) if error.is_ownership_lost()) {
+                    self.queue_owner = None;
+                }
+                QueueResult::RunSaved(result)
+            }
+            QueueEffect::FinishRun(run, outcome) => {
+                let result = match self.queue_owner.as_mut() {
+                    Some(owner) => {
+                        owner.try_finish_run(&run, outcome, WorkerStoppedConfirmation::confirmed())
+                    }
+                    None => Err(QueueStoreError::OwnershipLost),
+                };
+                if matches!(&result, Err(error) if error.is_ownership_lost()) {
+                    self.queue_owner = None;
+                }
+                QueueResult::RunFinished(result)
+            }
+            QueueEffect::RecoverRun(run) => QueueResult::RunRecovered(
+                store.try_recover_interrupted_run(&run, WorkerStoppedConfirmation::confirmed()),
+            ),
+        }
     }
 
     fn start(

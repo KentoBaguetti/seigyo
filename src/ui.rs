@@ -1,7 +1,8 @@
 use crate::{
-    app::App,
+    app::{App, PromptMode},
     consts::MAX_REVIEW_COUNT,
     event::AgentRole::{self, *},
+    queue_ui::status_badge,
     session::{AgentSession, AgentState, LogEntry},
     usage::TokenUsage,
     view::{Focus, LogView, Mode, Scroll, View},
@@ -14,7 +15,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use seigyo::assignments::Source;
+use seigyo::{
+    assignments::Source,
+    queue::{QueueMode, TaskStatus},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 const ACCENT: Color = Color::Cyan;
@@ -84,7 +88,7 @@ fn name(role: AgentRole) -> &'static str {
     }
 }
 
-fn clip(text: &str, width: u16) -> String {
+pub(crate) fn clip(text: &str, width: u16) -> String {
     let line = text.lines().next().unwrap_or("");
     if Span::raw(line).width() <= width as usize && line.len() == text.len() {
         return line.into();
@@ -114,6 +118,14 @@ pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
                 "Resize to edit profile"
             } else {
                 "Esc Close profiles"
+            }
+        } else if view.mode == Mode::Queue {
+            if view.queue.editor_open() {
+                "Resize to edit task"
+            } else if view.queue.modal_open() {
+                "Resize to recover run"
+            } else {
+                "Esc Close queue"
             }
         } else if app.busy() {
             "Ctrl+C cancel · Esc quit"
@@ -147,6 +159,7 @@ pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
         }
         Mode::Tree => tree(frame, app, view, body),
         Mode::Help | Mode::Details => details(frame, app, view, body),
+        Mode::Queue => view.queue.draw(frame, app, body),
     }
 }
 
@@ -224,6 +237,11 @@ fn workflow_footer(app: &App, width: u16) -> Line<'static> {
         "   {} session tokens",
         compact(tokens.input + tokens.output)
     );
+    let queue_mode = match app.queue.mode() {
+        QueueMode::Auto => "Auto",
+        QueueMode::Paused => "Paused",
+    };
+    let queue_badge = format!(" · Queue: {queue_mode} ({})", app.queue.len());
     if spans.iter().map(Span::width).sum::<usize>() + Span::raw(&revisions).width()
         <= width as usize
     {
@@ -234,6 +252,11 @@ fn workflow_footer(app: &App, width: u16) -> Line<'static> {
     {
         spans.push(total.into());
     }
+    if !app.queue.is_empty()
+        && spans.iter().map(Span::width).sum::<usize>() + queue_badge.len() <= width as usize
+    {
+        spans.push(queue_badge.fg(MUTED));
+    }
     Line::from(spans)
 }
 fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
@@ -242,7 +265,16 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
     if app.busy() {
         actions.push("Ctrl+C Cancel");
     }
-    if view.mode == Mode::Help || view.mode == Mode::Details {
+    if view.mode == Mode::Queue {
+        actions.extend([
+            "F8 Back",
+            "p Auto/Pause",
+            "e Edit",
+            "F7 Profiles",
+            "←→ Page",
+            "Esc Back",
+        ]);
+    } else if view.mode == Mode::Help || view.mode == Mode::Details {
         actions.push("Esc Back");
         if view.mode == Mode::Details {
             actions.push("F4 Reviewer raw");
@@ -263,6 +295,8 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
                 Mode::Tree => actions.extend(["Enter Expand", "↑↓ Select"]),
                 _ => unreachable!(),
             }
+        } else if view.focus == Focus::Queue {
+            actions.push("Enter Queue");
         }
         if app.can_revise() {
             actions.push("F3 Revise");
@@ -270,8 +304,12 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         if app.workflow.visible_notice().is_some() || !app.workflow.history.is_empty() {
             actions.push("F6 Details");
         }
-        if view.focus == Focus::Prompt && !app.busy() {
-            actions.push("Enter Run");
+        if view.focus == Focus::Prompt {
+            actions.push(match app.prompt_mode {
+                PromptMode::DirectQueue => "Enter Enqueue",
+                PromptMode::Planner => "Enter Plan",
+            });
+            actions.push("Ctrl+T Mode");
         }
         actions.push(if view.focus == Focus::Prompt {
             "Tab Logs"
@@ -285,6 +323,7 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
                 "F2 Review diff"
             });
         }
+        actions.push("F8 Queue");
         actions.push("F1 Help");
         if view.focus != Focus::Prompt {
             actions.push("Esc Back");
@@ -315,9 +354,11 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
 
 fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let (lines, row, column) = wrap(&app.input.text, area.width - 2, app.input.cursor);
-    let preview = app
+    let visible_notice = app
         .workflow
         .visible_notice()
+        .or(app.prompt_notice.as_deref());
+    let preview = visible_notice
         .map(|msg| wrap(msg, area.width - 13, usize::MAX).0)
         .unwrap_or_default();
     let notice = preview.len().min(if area.height < 12 { 1 } else { 2 }) as u16;
@@ -325,24 +366,41 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     // An open Coder log carries the handoff arrow on its bottom border.
     let diagram_height = DIAGRAM_HEIGHT - u16::from(view.coder.open);
     let log_height = 2 + (LOG_PREVIEW_ROWS + 1) * open;
+    let queue_height = if open > 0 {
+        u16::from(area.height >= 24)
+    } else if app.queue.is_empty() && app.queue_message.is_none() {
+        u16::from(area.height >= 6 && (notice == 0 || area.height >= 8))
+    } else if area.height >= 16 {
+        3
+    } else if area.height >= 12 {
+        2
+    } else {
+        u16::from(area.height >= 6 && (notice == 0 || area.height >= 8))
+    };
     let prompt = if area.height < 10 {
         1
     } else {
-        // Keep both log titles and the prompt borders when the draft grows.
+        // Keep both log titles, queue strip, and the prompt borders when the draft grows.
         let room = area
             .height
-            .saturating_sub(notice + diagram_height + log_height + 2);
+            .saturating_sub(notice + queue_height + diagram_height + log_height + 2);
         2 + (lines.len().min(8) as u16).min(room.max(1))
     };
-    let [panels, info, input] =
-        Layout::vertical([Min(4), Length(notice), Length(prompt)]).areas(area);
+    let [panels, queue_area, info, input] =
+        Layout::vertical([Min(4), Length(queue_height), Length(notice), Length(prompt)])
+            .areas(area);
     let diagram = panels
         .height
         .saturating_sub(log_height)
         .clamp(2, diagram_height);
     diagram_panels(frame, app, view, panels, diagram);
+    if queue_height > 0 {
+        draw_queue_strip(frame, app, view, queue_area);
+    }
     if !preview.is_empty() {
-        let prefix = if app.busy() {
+        let prefix = if app.workflow.visible_notice().is_none() {
+            " Notice "
+        } else if app.busy() {
             " Findings "
         } else {
             " F6 Details "
@@ -358,10 +416,11 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     }
     let focused = view.focus == Focus::Prompt;
     let inner = if input.height >= 3 {
-        let title = if app.busy() {
-            " Draft · run when idle "
-        } else {
-            " Prompt "
+        let title = match (app.prompt_mode, input.width >= 38) {
+            (PromptMode::DirectQueue, true) => " Prompt [Direct Queue] · Ctrl+T ",
+            (PromptMode::DirectQueue, false) => " Prompt [Direct] ",
+            (PromptMode::Planner, true) => " Prompt [Planner] · Ctrl+T ",
+            (PromptMode::Planner, false) => " Prompt [Planner] ",
         };
         let block =
             Block::bordered()
@@ -387,6 +446,107 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     if focused && !inner.is_empty() {
         frame.set_cursor_position((inner.x + column, inner.y + (row - top) as u16));
     }
+}
+
+fn draw_queue_strip(frame: &mut Frame, app: &App, view: &View, area: Rect) {
+    let focused = view.focus == Focus::Queue;
+    let marker = if focused { "▶" } else { " " };
+    let mode = match app.queue.mode() {
+        QueueMode::Auto => "Auto",
+        QueueMode::Paused => "Paused",
+    };
+    let tasks = app.queue.tasks();
+    let queued_count = tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Queued)
+        .count();
+    let active = tasks
+        .iter()
+        .find(|task| task.status == TaskStatus::Running)
+        .or_else(|| {
+            tasks
+                .iter()
+                .find(|task| task.status == TaskStatus::NeedsAttention)
+        });
+    let next_queued = tasks.iter().find(|task| task.status == TaskStatus::Queued);
+
+    let mut header = format!("{marker}Queue [{mode} · {}]", tasks.len());
+    if app.queue_ownership.is_read_only() {
+        header.push_str(&format!(" · {}", app.queue_ownership.label()));
+    }
+    if area.height == 1 {
+        if let Some(task) = active.or(next_queued) {
+            let (icon, _, _) = status_badge(task.status);
+            header.push_str(&format!(" {icon} #{} {}", task.id, task.title));
+        } else if let Some(msg) = &app.queue_message {
+            header.push_str(&format!(" · {msg}"));
+        } else {
+            header.push_str(" · F8 expand");
+        }
+        let color = if focused { ACCENT } else { MUTED };
+        frame.render_widget(Line::from(clip(&header, area.width)).fg(color), area);
+        return;
+    }
+
+    header.push_str(" · F8 expand");
+    let mut rows =
+        vec![Line::from(clip(&header, area.width)).fg(if focused { ACCENT } else { Color::Reset })];
+
+    let mut shown_ids = vec![];
+    if let Some(task) = active {
+        let (icon, label, color) = status_badge(task.status);
+        shown_ids.push(task.id);
+        rows.push(
+            Line::from(clip(
+                &format!("   {icon} #{} [{label}] {}", task.id, task.title),
+                area.width,
+            ))
+            .fg(color),
+        );
+    } else if let Some(task) = next_queued {
+        let (icon, label, color) = status_badge(task.status);
+        shown_ids.push(task.id);
+        rows.push(
+            Line::from(clip(
+                &format!("   {icon} #{} [{label}] {}", task.id, task.title),
+                area.width,
+            ))
+            .fg(color),
+        );
+    }
+
+    if area.height >= 3 {
+        if let Some(task) = next_queued
+            && !shown_ids.contains(&task.id)
+        {
+            shown_ids.push(task.id);
+            let remaining = tasks.len().saturating_sub(shown_ids.len());
+            let suffix = if remaining > 0 {
+                format!(" (+{remaining} more · F8)")
+            } else {
+                String::new()
+            };
+            rows.push(
+                Line::from(clip(
+                    &format!("   ○ #{} Next: {}{suffix}", task.id, task.title),
+                    area.width,
+                ))
+                .dark_gray(),
+            );
+        } else {
+            let remaining = tasks.len().saturating_sub(shown_ids.len());
+            let line = if remaining > 0 {
+                format!("   +{remaining} more ({queued_count} queued) · F8 expand")
+            } else if let Some(msg) = &app.queue_message {
+                format!("   ! {msg}")
+            } else {
+                "   Press F8 to manage queue".into()
+            };
+            rows.push(Line::from(clip(&line, area.width)).dark_gray());
+        }
+    }
+
+    frame.render_widget(Paragraph::new(rows), area);
 }
 
 pub(crate) fn wrap(text: &str, width: u16, cursor: usize) -> (Vec<String>, usize, u16) {
@@ -746,7 +906,8 @@ fn draw_rows(frame: &mut Frame, rows: &[Line<'static>], area: Rect, scroll: &mut
 }
 
 const HELP: &str = "Prompt
-  Enter       Run when idle
+  Enter       Enqueue (Direct Queue) or plan
+  Ctrl+T      Toggle [Direct Queue] / [Planner]
   ← →         Move cursor · Home / End jump
   ↑ ↓         Recall requests or restore draft
   Backspace / Delete   Remove character
@@ -758,12 +919,13 @@ Workflow
   F3          Send pending findings back to coder
   F6          Task, review history and workspace totals
   F7          Browse, edit and assign profiles
+  F8          Open task queue (pause, edit, reorder, recover)
 
 Navigation
-  Tab / Shift+Tab   Cycle focus
+  Tab / Shift+Tab   Cycle focus (Prompt, Queue, Logs)
   Space       Open or hide log (up to 14 rows)
   ← / →       Close / open focused log
-  Enter       Full screen / restore focused log
+  Enter       Open Queue or full screen / restore log
   ↑ ↓         Scroll focused log or select in tree
   PgUp / PgDn Scroll a page
   Home / End  Oldest / follow latest
