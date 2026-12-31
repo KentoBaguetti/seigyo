@@ -4,7 +4,6 @@ use crate::{
     profiles::{CODER, REVIEWER},
 };
 use std::{
-    fs::File,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -253,8 +252,7 @@ fn picker_save_reports_lock_contention_and_keeps_the_override() {
     let mut assignments = Assignments::default();
     settings.save(&mut assignments, Coder, CODER).unwrap();
     assignments.use_for_session(Coder, REVIEWER).unwrap();
-    let lock = File::open(settings.file.with_added_extension("lock")).unwrap();
-    lock.lock().unwrap();
+    let lock = storage::lock(&settings.file.with_added_extension("lock"), false).unwrap();
     let error = settings
         .try_save(&mut assignments, Coder, REVIEWER)
         .unwrap_err();

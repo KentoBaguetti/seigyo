@@ -654,10 +654,18 @@ fn takeover_is_blocked_while_a_task_is_running_and_allowed_once_finished_or_canc
             .unwrap_err()
             .is_active_run_in_progress()
     );
-    owner_a
-        .try_finish_run(&first_run, &queue_a, WorkerStoppedConfirmation::confirmed())
+    let finished_a = owner_a
+        .try_finish_run(
+            &first_run,
+            RunOutcome::NeedsAttention(Some("Cancelled by user".into())),
+            WorkerStoppedConfirmation::confirmed(),
+        )
         .unwrap();
     assert_eq!(owner_a.active_run(), None);
+    assert_eq!(
+        finished_a.get(TaskId(1)).unwrap().note.as_deref(),
+        Some("Cancelled by user")
+    );
 
     // Now Session B can take ownership and sees both tasks.
     let (mut owner_b, mut queue_b) = store.take_ownership().unwrap();
@@ -680,14 +688,17 @@ fn takeover_is_blocked_while_a_task_is_running_and_allowed_once_finished_or_canc
             .is_takeover_blocked()
     );
 
-    queue_b.finish_running(true, None).unwrap();
-    owner_b
+    let finished_b = owner_b
         .try_finish_run(
             &second_run,
-            &queue_b,
+            RunOutcome::Passed,
             WorkerStoppedConfirmation::confirmed(),
         )
         .unwrap();
+    assert_eq!(
+        finished_b.get(TaskId(2)).unwrap().status,
+        TaskStatus::Passed
+    );
 
     let (_owner_a2, queue_a2) = store.take_ownership().unwrap();
     assert_eq!(queue_a2.get(TaskId(2)).unwrap().status, TaskStatus::Passed);
@@ -766,7 +777,7 @@ fn ordinary_save_with_older_snapshot_cannot_clear_active_run_while_child_runs() 
             .is_active_run_in_progress()
     );
 
-    // finish_run rejects wrong run IDs, older pre-dequeue snapshots, and still-running queues.
+    // finish_run rejects wrong run IDs.
     let wrong_run = ActiveRun {
         task_id: TaskId(1),
         run_id: "wrong-run-id".to_owned(),
@@ -775,31 +786,11 @@ fn ordinary_save_with_older_snapshot_cannot_clear_active_run_while_child_runs() 
         owner_a
             .try_finish_run(
                 &wrong_run,
-                &older_snapshot,
+                RunOutcome::Passed,
                 WorkerStoppedConfirmation::confirmed()
             )
             .unwrap_err()
             .is_stale_run()
-    );
-    assert!(
-        owner_a
-            .try_finish_run(
-                &active_run,
-                &older_snapshot,
-                WorkerStoppedConfirmation::confirmed()
-            )
-            .unwrap_err()
-            .is_invalid_run_completion()
-    );
-    assert!(
-        owner_a
-            .try_finish_run(
-                &active_run,
-                &queue_a,
-                WorkerStoppedConfirmation::confirmed()
-            )
-            .unwrap_err()
-            .is_invalid_run_completion()
     );
 
     // After confirming the child worker exited, finish_run clears the active run and releases the guard.
@@ -811,18 +802,78 @@ fn ordinary_save_with_older_snapshot_cannot_clear_active_run_while_child_runs() 
             .unwrap_err()
             .is_active_run_in_progress()
     );
-    owner_a
+    let finished = owner_a
         .try_finish_run(
             &active_run,
-            &queue_a,
+            RunOutcome::Passed,
             WorkerStoppedConfirmation::confirmed(),
         )
         .unwrap();
+    assert_eq!(finished.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
     assert_eq!(owner_a.active_run(), None);
     assert!(!storage::is_locked(&store.running_lock_path()).unwrap());
 
     let (_owner_b, queue_b) = store.take_ownership().unwrap();
     assert_eq!(queue_b.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+}
+
+#[test]
+fn finish_run_preserves_tasks_enqueued_while_running_and_ordinary_save_rejects_stale_next_id() {
+    let dir = Directory::new();
+    let config = dir.0.join("config");
+    let store = QueueStore::discover(&config, &dir.0).unwrap();
+
+    let (mut owner, mut queue) = store.take_ownership().unwrap();
+    queue
+        .enqueue(
+            TaskSpec::new("Task 1", "Active task", vec![]),
+            CODER,
+            REVIEWER,
+        )
+        .unwrap();
+    queue.resume();
+    queue.dequeue_next().unwrap();
+    owner.try_save(&queue).unwrap();
+    let active_run = owner.active_run().cloned().unwrap();
+
+    // Capture a stale snapshot that still has Task 1 Running and next_id == 2.
+    let stale_running_snapshot = queue.clone();
+
+    // Enqueue and save Task 2 while Task 1 is active (next_id advances to 3).
+    queue
+        .enqueue(
+            TaskSpec::new("Task 2", "Added during run", vec![]),
+            CODER,
+            REVIEWER,
+        )
+        .unwrap();
+    owner.try_save(&queue).unwrap();
+
+    // An ordinary save with the stale snapshot (next_id 2 < persisted 3) is rejected.
+    let stale_err = owner.try_save(&stale_running_snapshot).unwrap_err();
+    assert!(stale_err.is_stale_snapshot());
+    assert_eq!(store.load().unwrap().len(), 2);
+    assert_eq!(store.load().unwrap().next_id(), 3);
+
+    // Completing Task 1 applies only Task 1's result under the lock, preserving Task 2 and next_id == 3.
+    let completed = owner
+        .try_finish_run(
+            &active_run,
+            RunOutcome::Passed,
+            WorkerStoppedConfirmation::confirmed(),
+        )
+        .unwrap();
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed.next_id(), 3);
+    assert_eq!(completed.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+    assert_eq!(completed.get(TaskId(2)).unwrap().title, "Task 2");
+    assert_eq!(completed.get(TaskId(2)).unwrap().status, TaskStatus::Queued);
+
+    let reloaded = store.load().unwrap();
+    assert_eq!(reloaded.len(), 2);
+    assert_eq!(reloaded.next_id(), 3);
+    assert_eq!(reloaded.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+    assert_eq!(reloaded.get(TaskId(2)).unwrap().title, "Task 2");
 }
 
 #[test]
@@ -1106,12 +1157,10 @@ fn failed_running_transitions_keep_running_lock_consistent_with_disk() {
 
     // Fail Running -> Passed finish_run: running lock and active_run MUST stay held while disk still shows Running.
     fs::write(&temp_blocker, b"unrelated").unwrap();
-    let mut finished_queue = running_queue.clone();
-    finished_queue.finish_running(true, None).unwrap();
     let err = owner
         .try_finish_run(
             &active_run,
-            &finished_queue,
+            RunOutcome::Passed,
             WorkerStoppedConfirmation::confirmed(),
         )
         .unwrap_err();
@@ -1135,13 +1184,14 @@ fn failed_running_transitions_keep_running_lock_consistent_with_disk() {
     );
 
     // Once finish_run succeeds, takeover is allowed again.
-    owner
+    let finished = owner
         .try_finish_run(
             &active_run,
-            &finished_queue,
+            RunOutcome::Passed,
             WorkerStoppedConfirmation::confirmed(),
         )
         .unwrap();
+    assert_eq!(finished.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
     assert_eq!(owner.active_run(), None);
     let (_new_owner, reloaded) = store.take_ownership().unwrap();
     assert_eq!(reloaded.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
