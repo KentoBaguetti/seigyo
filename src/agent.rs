@@ -50,7 +50,7 @@ pub async fn run_agent(
     run_process(command, tx, rx, role).await;
 }
 
-async fn run_process(
+pub(crate) async fn run_process(
     mut command: Command,
     tx: Events,
     mut rx: Receiver<AgentCommand>,
@@ -81,21 +81,34 @@ async fn run_process(
         }
     };
 
+    let pid = child.id().expect("new child has a process ID");
     if let Some(mut input) = child.stdin.take()
         && let Err(error) = input.write_all(b"-").await
     {
-        let _ = tx.send(failed(error)).await;
+        signal_process_group_kill(pid).await;
+        let _ = child.kill().await;
+        let event = if confirm_process_group_stopped(pid).await {
+            failed(error)
+        } else {
+            AgentEvent::UnconfirmedStop(format!(
+                "Worker process group {pid} could not be confirmed stopped."
+            ))
+        };
+        let _ = tx.send(event).await;
         return;
     }
     let _ = tx.send(AgentEvent::Started).await;
-    let pid = child.id().expect("new child has a process ID");
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
     let result = tokio::select! {
         // The child can close stdout before exiting.
         Some(AgentCommand::Cancel) = rx.recv() => Err(AgentEvent::Cancelled),
-        () = sample_loop(&tx, pid) => return,
+        () = sample_loop(&tx, pid) => {
+            signal_process_group_kill(pid).await;
+            let _ = child.kill().await;
+            return;
+        }
         result = async {
             tokio::try_join!(
                 async { child.wait().await.map_err(failed) },
@@ -105,24 +118,92 @@ async fn run_process(
         } => result,
     };
 
-    let event = match result {
-        Ok((status, decoder, ())) if status.success() && !decoder.turn_completed => {
-            AgentEvent::Failed("Codex exited before a successful turn".into())
-        }
-        Ok((status, decoder, ())) if status.success() => {
-            if let Some(review) = decoder.review() {
-                let _ = tx.send(review).await;
-            }
-            AgentEvent::Completed
-        }
-        Ok((status, ..)) => AgentEvent::Failed(format!("Codex exited with status: {status}")),
+    let (review, event) = match result {
+        Ok((status, decoder, ())) if status.success() && !decoder.turn_completed => (
+            None,
+            AgentEvent::Failed("Codex exited before a successful turn".into()),
+        ),
+        Ok((status, decoder, ())) if status.success() => (decoder.review(), AgentEvent::Completed),
+        Ok((status, ..)) => (
+            None,
+            AgentEvent::Failed(format!("Codex exited with status: {status}")),
+        ),
         Err(AgentEvent::Cancelled) => {
+            signal_process_group_kill(pid).await;
             let _ = child.kill().await;
-            AgentEvent::Cancelled
+            (None, AgentEvent::Cancelled)
         }
-        Err(event) => event,
+        Err(event) => {
+            signal_process_group_kill(pid).await;
+            let _ = child.kill().await;
+            (None, event)
+        }
+    };
+    let event = if confirm_process_group_stopped(pid).await {
+        if let Some(review) = review {
+            let _ = tx.send(review).await;
+        }
+        event
+    } else {
+        AgentEvent::UnconfirmedStop(format!(
+            "Worker process group {pid} could not be confirmed stopped."
+        ))
     };
     let _ = tx.send(event).await;
+}
+
+#[cfg(unix)]
+async fn signal_process_group_kill(pgid: u32) {
+    let _ = Command::new("/bin/kill")
+        .env("LC_ALL", "C")
+        .args(["-s", "KILL", "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+#[cfg(not(unix))]
+async fn signal_process_group_kill(_pgid: u32) {}
+
+#[cfg(unix)]
+pub(crate) async fn process_group_is_gone(pgid: u32) -> bool {
+    let Ok(output) = Command::new("/bin/kill")
+        .env("LC_ALL", "C")
+        .args(["-s", "0", "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    else {
+        return false;
+    };
+    if output.status.success() {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr.contains("No such process")
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn process_group_is_gone(_pgid: u32) -> bool {
+    true
+}
+
+async fn confirm_process_group_stopped(pgid: u32) -> bool {
+    if process_group_is_gone(pgid).await {
+        return true;
+    }
+    for _ in 0..80 {
+        signal_process_group_kill(pgid).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if process_group_is_gone(pgid).await {
+            return true;
+        }
+    }
+    false
 }
 
 fn failed(error: io::Error) -> AgentEvent {

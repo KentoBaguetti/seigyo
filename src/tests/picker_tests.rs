@@ -34,7 +34,10 @@ impl Fixture {
     }
 
     fn start(&self) -> App {
-        crate::startup(Some(&self.0), &self.0)
+        let mut app = crate::startup(Some(&self.0), &self.0).0;
+        app.queue_ownership = crate::app::QueueOwnershipState::MemoryOnly;
+        app.queue.resume();
+        app
     }
 }
 
@@ -562,6 +565,7 @@ fn editing_a_parent_mid_task_preserves_both_snapshots_through_review_and_retries
     coder_revision(app.update(Action::ManualRevision));
     old_review(finish(&mut app, Coder));
     app.update(Action::Agent(Reviewer, AgentEvent::Cancelled));
+    app.queue.resume();
 
     app.input.insert("next request");
     assert_eq!(

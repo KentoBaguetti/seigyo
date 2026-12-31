@@ -3,9 +3,12 @@ mod inventory;
 pub mod screen;
 
 use crate::launch::Choices;
-use seigyo::assignments::{
-    AgentRole::{Coder, Reviewer},
-    Assignments,
+use seigyo::{
+    assignments::{
+        AgentRole::{Coder, Reviewer},
+        Assignments,
+    },
+    profiles::Registry,
 };
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -44,6 +47,14 @@ impl Report {
     pub fn interrupted() -> Self {
         Self {
             inventory: Err("Skill check stopped without a result".into()),
+            installation: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_inventory_for_test(inventory: Result<Vec<Skill>, String>) -> Self {
+        Self {
+            inventory,
             installation: None,
         }
     }
@@ -101,6 +112,7 @@ pub struct Setup {
     pub choices: Choices,
     pub directory: Option<PathBuf>,
     expected_paths: BTreeMap<String, String>,
+    pending_profiles: Option<(String, String)>,
     skip_all: bool,
     screen: Screen,
     rows: Vec<Row>,
@@ -115,10 +127,15 @@ impl Setup {
         !matches!(self.screen, Screen::Closed)
     }
 
+    pub fn needs_user_input(&self) -> bool {
+        !matches!(self.screen, Screen::Closed | Screen::Checking)
+    }
+
     pub fn check(&mut self, assignments: &Assignments) -> Option<Job> {
         if self.skip_all || self.open() {
             return None;
         }
+        self.pending_profiles = None;
         self.rows = self.unresolved(assignments);
         if self.rows.is_empty() {
             return None;
@@ -126,20 +143,65 @@ impl Setup {
         self.refresh()
     }
 
+    pub fn check_profiles(
+        &mut self,
+        registry: &Registry,
+        coder_id: &str,
+        reviewer_id: &str,
+        force_reverify: bool,
+    ) -> Option<Job> {
+        if self.skip_all || self.open() {
+            return None;
+        }
+        let all = collect_skills(registry, coder_id, reviewer_id);
+        if all.is_empty() {
+            return None;
+        }
+        let unresolved: Vec<Row> = all
+            .iter()
+            .filter(|(name, _)| !self.choices.contains_key(*name))
+            .map(|(name, roles)| Row {
+                name: name.clone(),
+                roles,
+                copies: vec![],
+            })
+            .collect();
+        if !force_reverify && unresolved.is_empty() {
+            return None;
+        }
+        self.pending_profiles = Some((coder_id.to_owned(), reviewer_id.to_owned()));
+        self.rows = if unresolved.is_empty() {
+            all.into_iter()
+                .map(|(name, roles)| Row {
+                    name,
+                    roles,
+                    copies: vec![],
+                })
+                .collect()
+        } else {
+            unresolved
+        };
+        self.refresh()
+    }
+
     fn unresolved(&self, assignments: &Assignments) -> Vec<Row> {
-        let mut names = BTreeMap::new();
-        for role in [Coder, Reviewer] {
-            for name in &assignments.selected(role).0.skills {
-                if !self.choices.contains_key(name) {
+        let names = if let Some((coder_id, reviewer_id)) = &self.pending_profiles {
+            collect_skills(assignments.registry(), coder_id, reviewer_id)
+        } else {
+            let mut names = BTreeMap::new();
+            for role in [Coder, Reviewer] {
+                for name in &assignments.selected(role).0.skills {
                     names
                         .entry(name.clone())
                         .and_modify(|r| *r = "Coder + Reviewer")
                         .or_insert(if role == Coder { "Coder" } else { "Reviewer" });
                 }
             }
-        }
+            names
+        };
         names
             .into_iter()
+            .filter(|(name, _)| !self.choices.contains_key(name))
             .map(|(name, roles)| Row {
                 name,
                 roles,
@@ -245,6 +307,7 @@ impl Setup {
         self.copy = 0;
         self.scroll = 0;
         self.screen = if self.rows.is_empty() {
+            self.pending_profiles = None;
             Screen::Closed
         } else {
             Screen::Choose
@@ -265,12 +328,14 @@ impl Setup {
             (_, Cancel) => {
                 let checking = matches!(self.screen, Screen::Checking);
                 self.screen = Screen::Closed;
+                self.pending_profiles = None;
                 return checking.then_some(Job::Cancel);
             }
             (Screen::Choose | Screen::Failed(_), Retry) => return self.refresh(),
             (Screen::Failed(_), Continue) => {
                 self.skip_all = true;
                 self.choices.clear();
+                self.pending_profiles = None;
                 self.screen = Screen::Closed;
             }
             (Screen::Choose, Continue) => {
@@ -366,3 +431,22 @@ impl Setup {
 #[cfg(test)]
 #[path = "../tests/skill_tests.rs"]
 mod tests;
+
+fn collect_skills(
+    registry: &Registry,
+    coder_id: &str,
+    reviewer_id: &str,
+) -> BTreeMap<String, &'static str> {
+    let mut names = BTreeMap::new();
+    for (role, id) in [(Coder, coder_id), (Reviewer, reviewer_id)] {
+        if let Some(profile) = registry.get(id) {
+            for name in &profile.skills {
+                names
+                    .entry(name.clone())
+                    .and_modify(|r| *r = "Coder + Reviewer")
+                    .or_insert(if role == Coder { "Coder" } else { "Reviewer" });
+            }
+        }
+    }
+    names
+}

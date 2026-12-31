@@ -3,6 +3,7 @@ use crate::{
     event::AgentRole,
     input::{Edit, terminal_text},
     keybindings,
+    queue_ui::{QueueKeyOutcome, QueueView},
     session::AgentState,
     workspace::Workspace,
 };
@@ -13,6 +14,7 @@ use ratatui::{layout::Size, text::Line};
 pub enum Focus {
     #[default]
     Prompt,
+    Queue,
     Log(AgentRole),
 }
 
@@ -24,6 +26,7 @@ pub enum Mode {
     Tree,
     Details,
     Help,
+    Queue,
 }
 
 #[derive(Default)]
@@ -96,6 +99,7 @@ pub struct View {
     pub focus: Focus,
     pub mode: Mode,
     pub picker: Option<crate::picker::Picker>,
+    pub queue: QueueView,
     pub raw: bool,
     pub coder: LogView,
     pub reviewer: LogView,
@@ -107,9 +111,9 @@ impl View {
     pub fn role(&self, app: &App) -> AgentRole {
         match self.focus {
             Focus::Log(role) => role,
-            Focus::Prompt if app.reviewer.is_running() => AgentRole::Reviewer,
-            Focus::Prompt if app.coder.is_running() => AgentRole::Coder,
-            Focus::Prompt
+            Focus::Prompt | Focus::Queue if app.reviewer.is_running() => AgentRole::Reviewer,
+            Focus::Prompt | Focus::Queue if app.coder.is_running() => AgentRole::Coder,
+            Focus::Prompt | Focus::Queue
                 if app.reviewer.state != AgentState::Idle
                     && app.coder.state != AgentState::Failed =>
             {
@@ -166,6 +170,26 @@ impl View {
                 _ => None,
             };
         }
+        if self.mode == Mode::Queue {
+            let fits = !self.resize_warning && Self::fits(size.width, size.height);
+            return match event {
+                Event::Paste(text) if fits && self.queue.editor_open() => {
+                    self.queue.paste(text, app);
+                    None
+                }
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && (fits
+                            || (!self.queue.modal_open()
+                                && matches!(key.code, KeyCode::Esc | KeyCode::F(8)))
+                            || (key.code == KeyCode::Char('c')
+                                && key.modifiers.contains(KeyModifiers::CONTROL))) =>
+                {
+                    self.key(key, app)
+                }
+                _ => None,
+            };
+        }
         // A resize can occur between drawing the frame and reading the key.
         if self.resize_warning || !Self::fits(size.width, size.height) {
             return match event {
@@ -201,8 +225,26 @@ impl View {
             }
             return picker.key(key, app);
         }
+        if self.mode == Mode::Queue {
+            return match self.queue.key(key, app) {
+                QueueKeyOutcome::Stay => None,
+                QueueKeyOutcome::Close => {
+                    self.mode = Dashboard;
+                    None
+                }
+                QueueKeyOutcome::OpenProfilePicker(task_id) => {
+                    self.picker = Some(crate::picker::Picker::for_task(task_id, Coder, app));
+                    None
+                }
+                QueueKeyOutcome::Action(action) => Some(*action),
+            };
+        }
         if code == F(7) {
             self.picker = Some(crate::picker::Picker::new(self.role(app), app));
+            return None;
+        }
+        if code == F(8) {
+            self.mode = Mode::Queue;
             return None;
         }
         if code == Esc {
@@ -226,6 +268,13 @@ impl View {
         }
         let role = self.role(app);
         match code {
+            Char('t' | 'T')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.mode == Dashboard
+                    && self.focus == Prompt =>
+            {
+                return Some(Action::TogglePromptMode);
+            }
             F(2) if !app.busy() => return keybindings::action(key),
             F(3) if app.can_revise() => return keybindings::action(key),
             F(6) => {
@@ -254,7 +303,8 @@ impl View {
             }
             Tab | BackTab if self.mode == Dashboard => {
                 self.focus = match (self.focus, code == BackTab) {
-                    (Prompt, false) | (Log(Reviewer), true) => Log(Coder),
+                    (Prompt, false) | (Log(Coder), true) => Focus::Queue,
+                    (Focus::Queue, false) | (Log(Reviewer), true) => Log(Coder),
                     (Log(Coder), false) | (Prompt, true) => Log(Reviewer),
                     _ => Prompt,
                 };
@@ -262,7 +312,10 @@ impl View {
             Tab | BackTab | Up | Down if self.mode == Tree || matches!(code, Tab | BackTab) => {
                 self.focus = Log(if role == Coder { Reviewer } else { Coder });
             }
-            Char(' ') | Left | Right if self.mode == Dashboard && self.focus != Prompt => {
+            Enter if self.mode == Dashboard && self.focus == Focus::Queue => {
+                self.mode = Mode::Queue;
+            }
+            Char(' ') | Left | Right if self.mode == Dashboard && matches!(self.focus, Log(_)) => {
                 let log = self.log_mut(role);
                 log.open = match code {
                     Left => false,
@@ -270,25 +323,27 @@ impl View {
                     _ => !log.open,
                 };
             }
-            Enter if self.focus != Prompt => {
+            Enter if matches!(self.focus, Log(_)) => {
                 self.mode = if self.mode == Expanded {
                     Dashboard
                 } else {
                     Expanded
                 };
             }
-            Up | Down | PageUp | PageDown | Home | End if self.focus != Prompt => {
+            Up | Down | PageUp | PageDown | Home | End if matches!(self.focus, Log(_)) => {
                 if self.mode != Dashboard || self.log(role).open {
                     self.log_mut(role).key(code);
                 }
             }
             _ if self.focus != Prompt => {}
-            Enter if !app.busy() => {
+            Enter => {
                 if app.input.text().trim().is_empty() {
                     return None;
                 }
-                self.coder.key(End);
-                self.reviewer.key(End);
+                if !app.busy() {
+                    self.coder.key(End);
+                    self.reviewer.key(End);
+                }
                 return keybindings::action(key);
             }
             _ if !key

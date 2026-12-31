@@ -48,17 +48,13 @@ fn manual_review_prompt() -> String {
 }
 
 fn assert_busy(app: &mut App) {
-    for action in [
-        Action::PromptSubmitted,
-        Action::ManualReview,
-        Action::ManualRevision,
-    ] {
+    for action in [Action::ManualReview, Action::ManualRevision] {
         assert_eq!(app.update(action), None);
     }
 }
 
 #[test]
-fn submission_waits_for_git_and_keeps_the_next_draft() {
+fn submission_waits_for_git_and_enqueues_next_task_while_busy() {
     let mut app = App::new();
     type_text(&mut app, " ");
     assert_eq!(app.update(Action::PromptSubmitted), None);
@@ -84,6 +80,11 @@ fn submission_waits_for_git_and_keeps_the_next_draft() {
     assert_busy(&mut app);
     assert_eq!(app.update(Action::BaselineCaptured(None)), None);
     assert_eq!(app.input.text(), "next");
+    // Submitting while busy in Direct Queue enqueues Task 2 without interrupting Task 1.
+    assert_eq!(app.update(Action::PromptSubmitted), None);
+    assert_eq!(app.queue.len(), 2);
+    assert_eq!(app.queue.tasks()[1].goal, "next");
+    assert_eq!(app.queue.tasks()[1].status, TaskStatus::Queued);
 }
 
 #[test]
@@ -297,6 +298,8 @@ fn cancellation_waits_for_confirmation_and_failures_stop_both_roles() {
             } else if role == Coder {
                 assert_eq!(app.workflow.status, Idle);
             }
+            assert_eq!(app.queue.mode(), QueueMode::Paused);
+            app.queue.resume();
             submit(&mut app, (role == Reviewer).then_some("c"));
         }
     }
@@ -346,14 +349,17 @@ fn only_successful_first_turns_allow_thread_reuse() {
                 }
                 assert_eq!(app.update(Action::Agent(role, failure.clone())), None);
                 assert!(app.agent(role).thread_id.is_none());
+                app.queue.resume();
                 assert_eq!(launch(&mut app), None);
                 app.update(Action::Agent(
                     role,
                     AgentEvent::ThreadStarted("good".into()),
                 ));
                 finish(&mut app, role);
+                app.queue.resume();
                 assert_eq!(launch(&mut app).as_deref(), Some("good"));
                 app.update(Action::Agent(role, failure.clone()));
+                app.queue.resume();
                 assert_eq!(launch(&mut app).as_deref(), Some("good"));
             }
         }

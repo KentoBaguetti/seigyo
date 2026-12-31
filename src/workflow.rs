@@ -1,6 +1,5 @@
 use crate::{
     consts::{CODER_REVIEW_INSTRUCTIONS, MAX_REVIEW_COUNT, REVIEW_INSTRUCTIONS},
-    input::Input,
     session::{AgentSession, AgentState},
 };
 use serde::{Deserialize, Serialize};
@@ -90,17 +89,13 @@ pub struct Workflow {
 }
 
 impl Workflow {
-    pub fn submit(&mut self, input: &mut Input) -> bool {
-        if input.text().trim().is_empty() {
-            return false;
-        }
+    pub fn start_request(&mut self, request: String) {
         *self = Self {
-            request: Some(input.take()),
+            request: Some(request),
             status: WorkflowStatus::Running,
             awaiting_baseline: true,
             ..Self::default()
         };
-        true
     }
 
     pub fn baseline_captured(&mut self, commit: Option<String>) -> Option<String> {
@@ -202,6 +197,7 @@ impl Workflow {
         &mut self,
         coder: &AgentSession,
         elapsed: String,
+        allow_auto_revision: bool,
     ) -> (Rc<ReviewRecord>, Option<String>) {
         let result = match self.pending_review.take() {
             Some(PendingReview::Response(raw)) => Review::parse(&raw),
@@ -228,7 +224,8 @@ impl Workflow {
                 None
             }
             Ok(review) => {
-                let prompt = self.request_changes(coder, review.findings.trim());
+                let prompt =
+                    self.request_changes(coder, review.findings.trim(), allow_auto_revision);
                 if prompt.is_none() {
                     self.pending_review = Some(PendingReview::Revision(Rc::clone(&record)));
                 }
@@ -245,7 +242,12 @@ impl Workflow {
         (record, prompt)
     }
 
-    fn request_changes(&mut self, coder: &AgentSession, findings: &str) -> Option<String> {
+    fn request_changes(
+        &mut self,
+        coder: &AgentSession,
+        findings: &str,
+        allow_auto_revision: bool,
+    ) -> Option<String> {
         if self.diff.is_some() {
             self.diff = Some(DiffReview::Changes(findings.into()));
         } else {
@@ -253,7 +255,10 @@ impl Workflow {
             self.status = WorkflowStatus::NeedsManualAttention;
             if self.revision_count >= MAX_REVIEW_COUNT {
                 self.status = WorkflowStatus::ChangesStillRequested;
-            } else if self.can_review_task(coder) && coder.thread_id.is_some() {
+            } else if allow_auto_revision
+                && self.can_review_task(coder)
+                && coder.thread_id.is_some()
+            {
                 self.revision_count += 1;
                 self.status = WorkflowStatus::Revising;
                 return Some(format!("{CODER_REVIEW_INSTRUCTIONS}{findings}"));

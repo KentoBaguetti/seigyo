@@ -271,6 +271,43 @@ impl QueueStore {
         self.acquire_ownership(true)
     }
 
+    pub fn claim_new(&self, queue: &TaskQueue) -> Result<QueueOwner, QueueStoreError> {
+        self.acquire_new(queue, false)
+    }
+
+    pub fn try_claim_new(&self, queue: &TaskQueue) -> Result<QueueOwner, QueueStoreError> {
+        self.acquire_new(queue, true)
+    }
+
+    fn acquire_new(
+        &self,
+        queue: &TaskQueue,
+        nonblocking: bool,
+    ) -> Result<QueueOwner, QueueStoreError> {
+        let _lock = storage::lock(&self.lock_path(), nonblocking)?;
+        match self.file.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(QueueStoreError::OwnershipLost),
+        }
+        if queue.running().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot claim a new queue with a running task",
+            )
+            .into());
+        }
+        let token = generate_token();
+        let bytes = self.serialize(Some(&token), None, queue)?;
+        storage::write_atomic(&self.file, &bytes, false, || Ok(()))?;
+        Ok(QueueOwner {
+            store: self.clone(),
+            token,
+            active_run: None,
+            running_lock: None,
+        })
+    }
+
     pub fn recover_interrupted_run(
         &self,
         run: &ActiveRun,

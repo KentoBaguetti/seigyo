@@ -9,10 +9,11 @@ use ratatui::{
 use seigyo::{
     assignments::Source,
     profiles::{Profile, Registry},
+    queue::TaskId,
 };
 
 use crate::{
-    app::{Action, App},
+    app::{Action, App, QueueAction},
     editor::{Editor, Outcome},
     event::AgentRole::{self, *},
     input::terminal_text,
@@ -26,7 +27,14 @@ pub enum Assignment {
     Clear,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerTarget {
+    Global,
+    Task(TaskId),
+}
+
 pub struct Picker {
+    target: PickerTarget,
     role: AgentRole,
     selected: usize,
     preview: bool,
@@ -39,7 +47,16 @@ pub struct Picker {
 
 impl Picker {
     pub fn new(role: AgentRole, app: &App) -> Self {
+        Self::for_target(PickerTarget::Global, role, app)
+    }
+
+    pub fn for_task(task_id: TaskId, role: AgentRole, app: &App) -> Self {
+        Self::for_target(PickerTarget::Task(task_id), role, app)
+    }
+
+    fn for_target(target: PickerTarget, role: AgentRole, app: &App) -> Self {
         let mut picker = Self {
+            target,
             role,
             selected: 0,
             preview: false,
@@ -53,13 +70,25 @@ impl Picker {
         picker
     }
 
+    fn current_target_id<'a>(&self, app: &'a App) -> Option<&'a str> {
+        match self.target {
+            PickerTarget::Global => Some(&app.assignments.selected(self.role).0.id),
+            PickerTarget::Task(id) => app.queue.get(id).map(|task| match self.role {
+                Coder => task.coder_profile.as_str(),
+                Reviewer => task.reviewer_profile.as_str(),
+            }),
+        }
+    }
+
     fn select_current(&mut self, app: &App) {
-        let (profile, _) = app.assignments.selected(self.role);
-        self.selected = app
-            .assignments
-            .registry()
-            .profiles()
-            .position(|p| p.id == profile.id)
+        let target_id = self.current_target_id(app);
+        self.selected = target_id
+            .and_then(|id| {
+                app.assignments
+                    .registry()
+                    .profiles()
+                    .position(|p| p.id == id)
+            })
             .unwrap_or_default();
         self.preview = false;
         self.show_message = false;
@@ -143,17 +172,17 @@ impl Picker {
             return None;
         }
         self.read_only_notice = false;
-        let choice = match key.code {
+        match key.code {
             Tab | BackTab => {
                 self.role = if self.role == Coder { Reviewer } else { Coder };
                 self.select_current(app);
-                return None;
+                None
             }
             Enter => {
                 self.preview = !self.preview;
                 self.scroll.top = Some(0);
                 self.show_message = false;
-                return None;
+                None
             }
             Char('n' | 'N' | 'x' | 'X' | 'e' | 'E') => {
                 let profile = self.selected(registry);
@@ -165,29 +194,47 @@ impl Picker {
                 let parent = (!matches!(key.code, Char('n' | 'N'))).then_some(profile);
                 self.editor = Some(Editor::new(parent, edit));
                 self.show_message = false;
-                return None;
+                None
             }
-            Char('u' | 'U') if self.preview => Assignment::Use(self.selected(registry).id.clone()),
-            Char('s' | 'S') if self.preview => Assignment::Save(self.selected(registry).id.clone()),
-            Char('c' | 'C') => Assignment::Clear,
+            Char('u' | 'U') if self.preview => {
+                let id = self.selected(registry).id.clone();
+                self.show_message = true;
+                match self.target {
+                    PickerTarget::Global => Some(Action::Profile(self.role, Assignment::Use(id))),
+                    PickerTarget::Task(task_id) => Some(Action::Queue(QueueAction::SetProfile {
+                        id: task_id,
+                        role: self.role,
+                        profile_id: id,
+                    })),
+                }
+            }
+            Char('s' | 'S') if self.preview && self.target == PickerTarget::Global => {
+                self.show_message = true;
+                Some(Action::Profile(
+                    self.role,
+                    Assignment::Save(self.selected(registry).id.clone()),
+                ))
+            }
+            Char('c' | 'C') if self.target == PickerTarget::Global => {
+                self.show_message = true;
+                Some(Action::Profile(self.role, Assignment::Clear))
+            }
             code if self.preview => {
                 self.scroll.key(code);
-                return None;
+                None
             }
             Up => {
                 self.selected = self.selected.saturating_sub(1);
                 self.show_message = false;
-                return None;
+                None
             }
             Down => {
                 self.selected = (self.selected + 1).min(registry.profiles().count() - 1);
                 self.show_message = false;
-                return None;
+                None
             }
-            _ => return None,
-        };
-        self.show_message = true;
-        Some(Action::Profile(self.role, choice))
+            _ => None,
+        }
     }
 
     pub fn draw(&mut self, frame: &mut Frame, app: &App) {
@@ -201,37 +248,68 @@ impl Picker {
             Coder => "Coder",
             Reviewer => "Reviewer",
         };
-        let (next, source) = app.assignments.selected(self.role);
-        let source = match source {
-            Source::Session => "session",
-            Source::Project => "project",
-            Source::Builtin => "built-in",
+        let header = match self.target {
+            PickerTarget::Global => {
+                let (next, source) = app.assignments.selected(self.role);
+                let source = match source {
+                    Source::Session => "session",
+                    Source::Project => "project",
+                    Source::Builtin => "built-in",
+                };
+                let current = app.task_profile_id(self.role).unwrap_or("—");
+                let saved = app.assignments.role(self.role).project_default();
+                let default = saved.map_or_else(
+                    || "—".into(),
+                    |id| match registry.get(id) {
+                        Some(profile) => profile.local.name.clone(),
+                        None => format!("[missing] {id}"),
+                    },
+                );
+                vec![
+                    Line::from(format!(" Profiles · {role}")).cyan().bold(),
+                    Line::from(format!(
+                        " Current: {}",
+                        registry.get(current).map_or(current, |p| &p.local.name)
+                    )),
+                    Line::from(format!(" Next [{source}]: {}", next.local.name)),
+                    Line::from(format!(" Default: {default}")),
+                ]
+            }
+            PickerTarget::Task(task_id) => {
+                let task_profile = self.current_target_id(app).map_or_else(
+                    || "—".into(),
+                    |id| match registry.get(id) {
+                        Some(profile) => format!("{} ({})", profile.local.name, profile.id),
+                        None => format!("[missing] {id}"),
+                    },
+                );
+                let title = app
+                    .queue
+                    .get(task_id)
+                    .map_or("Task removed", |task| task.title.as_str());
+                vec![
+                    Line::from(format!(" Profiles · Task #{task_id} · {role}"))
+                        .cyan()
+                        .bold(),
+                    Line::from(format!(" Task: {title}")),
+                    Line::from(format!(" Assigned: {task_profile}")),
+                ]
+            }
         };
-        let current = app.task_profile_id(self.role).unwrap_or("—");
-        let saved = app.assignments.role(self.role).project_default();
-        let default = saved.map_or_else(
-            || "—".into(),
-            |id| match registry.get(id) {
-                Some(profile) => profile.local.name.clone(),
-                None => format!("[missing] {id}"),
-            },
-        );
-        let header = vec![
-            Line::from(format!(" Profiles · {role}")).cyan().bold(),
-            Line::from(format!(
-                " Current: {}",
-                registry.get(current).map_or(current, |p| &p.local.name)
-            )),
-            Line::from(format!(" Next [{source}]: {}", next.local.name)),
-            Line::from(format!(" Default: {default}")),
-        ];
 
         let area = frame.area();
-        let controls = "Tab Role  C Clear  Esc Back";
+        let controls = match self.target {
+            PickerTarget::Global => "Tab Role  C Clear  Esc Back",
+            PickerTarget::Task(_) => "Tab Role  Esc Back",
+        };
         let mut footer = if self.preview {
+            let assign_hint = match self.target {
+                PickerTarget::Global => "U Use session  S Save",
+                PickerTarget::Task(_) => "U Assign to task",
+            };
             vec![
                 Line::from("↑↓ Scroll  Enter List"),
-                Line::from("U Use session  S Save"),
+                Line::from(assign_hint),
                 Line::from(controls),
             ]
         } else {

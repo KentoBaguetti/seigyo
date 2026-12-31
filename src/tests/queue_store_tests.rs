@@ -1196,3 +1196,36 @@ fn failed_running_transitions_keep_running_lock_consistent_with_disk() {
     let (_new_owner, reloaded) = store.take_ownership().unwrap();
     assert_eq!(reloaded.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
 }
+
+#[test]
+fn simultaneous_try_claim_new_allows_only_one_owner_without_replacing_token() {
+    let dir = Directory::new();
+    let config = dir.0.join("config");
+    let store = QueueStore::discover(&config, &dir.0).unwrap();
+
+    let mut q1 = TaskQueue::new();
+    q1.enqueue(TaskSpec::new("First", "Winner", vec![]), CODER, REVIEWER)
+        .unwrap();
+    let mut q2 = TaskQueue::new();
+    q2.enqueue(TaskSpec::new("Second", "Loser", vec![]), CODER, REVIEWER)
+        .unwrap();
+
+    let (r1, r2) = std::thread::scope(|scope| {
+        let s1 = &store;
+        let s2 = &store;
+        let t1 = scope.spawn(move || s1.claim_new(&q1));
+        let t2 = scope.spawn(move || s2.claim_new(&q2));
+        (t1.join().unwrap(), t2.join().unwrap())
+    });
+
+    match (r1, r2) {
+        (Ok(mut winner), Err(loser)) | (Err(loser), Ok(mut winner)) => {
+            assert!(loser.is_ownership_lost());
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded.len(), 1);
+            // Winner's token is still valid and was never replaced by the loser.
+            winner.try_save(&loaded).unwrap();
+        }
+        other => panic!("expected exactly one claim_new winner, got {other:?}"),
+    }
+}

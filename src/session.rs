@@ -135,7 +135,12 @@ impl AgentSession {
     }
 
     pub fn handle_event(&mut self, event: AgentEvent) {
-        if self.fresh && matches!(event, AgentEvent::Failed(_) | AgentEvent::Cancelled) {
+        if self.fresh
+            && matches!(
+                event,
+                AgentEvent::Failed(_) | AgentEvent::Cancelled | AgentEvent::UnconfirmedStop(_)
+            )
+        {
             self.thread_id = None;
         }
         match event {
@@ -170,7 +175,7 @@ impl AgentSession {
                 self.log("Agent completed");
             }
 
-            AgentEvent::Failed(err) => {
+            AgentEvent::Failed(err) | AgentEvent::UnconfirmedStop(err) => {
                 self.state = AgentState::Failed;
                 self.process = None;
                 self.activity = err.clone();
