@@ -81,6 +81,54 @@ async fn cancellation_stops_process_and_sampler() {
 }
 
 #[tokio::test]
+async fn cancellation_kills_entire_process_group_including_grandchild_helpers() {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "sleep 30 >/dev/null 2>&1 & child=$!; echo HELPER=$child; wait",
+    ]);
+    let (tx, mut events) = mpsc::channel(16);
+    let (commands, rx) = mpsc::channel(1);
+    let task = tokio::spawn(run_process(command, tx, rx, AgentRole::Coder));
+
+    let helper_pid = timeout(Duration::from_secs(5), async {
+        let mut helper_pid = None;
+        let mut cancelled = false;
+        while let Some(event) = events.recv().await {
+            match event {
+                AgentEvent::Raw(line) if line.starts_with("HELPER=") => {
+                    helper_pid = line
+                        .strip_prefix("HELPER=")
+                        .and_then(|value| value.trim().parse::<u32>().ok());
+                    commands.send(AgentCommand::Cancel).await.unwrap();
+                }
+                AgentEvent::Cancelled => {
+                    cancelled = true;
+                    // Helper must already be gone before Cancelled is delivered.
+                    let pid = helper_pid.expect("helper pid reported before cancel");
+                    let alive = Command::new("/bin/kill")
+                        .args(["-s", "0", "--", &pid.to_string()])
+                        .output()
+                        .await
+                        .unwrap()
+                        .status
+                        .success();
+                    assert!(!alive, "grandchild helper {pid} survived cancellation");
+                }
+                _ => {}
+            }
+        }
+        task.await.unwrap();
+        assert!(cancelled, "expected Cancelled event");
+        helper_pid.unwrap()
+    })
+    .await
+    .expect("timed out waiting for process group cancellation");
+
+    assert!(helper_pid > 0);
+}
+
+#[tokio::test]
 async fn cancellation_remains_available_after_stdout_closes() {
     let mut command = Command::new("/bin/sh");
     command.args(["-c", "exec 1>&-; echo closed >&2; exec sleep 30"]);

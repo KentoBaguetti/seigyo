@@ -174,7 +174,7 @@ impl View {
             let fits = !self.resize_warning && Self::fits(size.width, size.height);
             return match event {
                 Event::Paste(text) if fits && self.queue.editor_open() => {
-                    self.queue.paste(text);
+                    self.queue.paste(text, app);
                     None
                 }
                 Event::Key(key)

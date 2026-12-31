@@ -34,6 +34,7 @@ pub struct QueueView {
     pub selected: usize,
     pub page_size: usize,
     editor: Option<TaskEditor>,
+    saving_edit: bool,
     confirm_recover: Option<ActiveRun>,
     notice: Option<String>,
 }
@@ -47,9 +48,31 @@ impl QueueView {
         self.editor.is_some()
     }
 
-    pub fn paste(&mut self, text: String) {
+    pub fn paste(&mut self, text: String, app: &App) {
+        self.finish_edit_save(app);
         if let Some(editor) = &mut self.editor {
             editor.paste(text);
+        }
+    }
+
+    fn finish_edit_save(&mut self, app: &App) {
+        if !self.saving_edit {
+            return;
+        }
+        let Some(result) = &app.queue_edit_result else {
+            return;
+        };
+        self.saving_edit = false;
+        match result {
+            Ok(()) => {
+                self.editor = None;
+                self.notice = None;
+            }
+            Err(error) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.error = Some(error.clone());
+                }
+            }
         }
     }
 
@@ -96,6 +119,7 @@ impl QueueView {
 
     pub fn key(&mut self, key: KeyEvent, app: &App) -> QueueKeyOutcome {
         use KeyCode::*;
+        self.finish_edit_save(app);
         if let Some(run) = self.confirm_recover.clone() {
             return match key.code {
                 Char('y' | 'Y') => {
@@ -116,10 +140,11 @@ impl QueueView {
                 EditorOutcome::Stay => QueueKeyOutcome::Stay,
                 EditorOutcome::Close => {
                     self.editor = None;
+                    self.saving_edit = false;
                     QueueKeyOutcome::Stay
                 }
                 EditorOutcome::Save(action) => {
-                    self.editor = None;
+                    self.saving_edit = true;
                     self.notice = None;
                     QueueKeyOutcome::Action(Box::new(Action::Queue(action)))
                 }
@@ -179,14 +204,13 @@ impl QueueView {
             Char('R') => {
                 if let Some(run) = app.queue_ownership.recovery_run() {
                     self.confirm_recover = Some(run.clone());
-                } else if app.pending_run_completion.is_some() {
-                    return QueueKeyOutcome::Action(Box::new(Action::Queue(
-                        QueueAction::RetryCompletion,
-                    )));
                 } else {
                     self.notice = Some("No interrupted run needs recovery.".into());
                 }
                 QueueKeyOutcome::Stay
+            }
+            Char('S') if app.pending_run_completion.is_some() => {
+                QueueKeyOutcome::Action(Box::new(Action::Queue(QueueAction::RetryCompletion)))
             }
             Char('e' | 'E') => {
                 if !app.queue_ownership.can_mutate() {
@@ -254,7 +278,13 @@ impl QueueView {
                 };
                 QueueKeyOutcome::Action(Box::new(Action::Queue(QueueAction::Retry(task.id))))
             }
-            Char('s' | 'S') => {
+            Char('s') => {
+                let Some(task) = selected_task else {
+                    return QueueKeyOutcome::Stay;
+                };
+                QueueKeyOutcome::Action(Box::new(Action::Queue(QueueAction::Skip(task.id))))
+            }
+            Char('S') => {
                 let Some(task) = selected_task else {
                     return QueueKeyOutcome::Stay;
                 };
@@ -274,6 +304,7 @@ impl QueueView {
     }
 
     pub fn draw(&mut self, frame: &mut Frame, app: &App, area: Rect) {
+        self.finish_edit_save(app);
         if let Some(editor) = &mut self.editor {
             editor.draw(frame, app.assignments.registry(), area);
             return;
@@ -372,7 +403,9 @@ impl QueueView {
             footer.width,
         ))];
         if footer_rows >= 2 {
-            let second = if app.queue_ownership.recovery_run().is_some() {
+            let second = if app.pending_run_completion.is_some() {
+                " S Retry completion save  Esc/F8 Back"
+            } else if app.queue_ownership.recovery_run().is_some() {
                 " R Recover run  t Take ownership  r Retry  s Skip  d Delete  c Clear  Esc Back"
             } else if app.queue_ownership.is_read_only() {
                 " t Take ownership  Esc/F8 Back"

@@ -365,6 +365,29 @@ impl TaskQueue {
         Ok(&self.tasks[index])
     }
 
+    pub fn start_manual_recovery(&mut self, id: TaskId) -> Result<&QueuedTask, QueueError> {
+        if let Some(running) = self.running() {
+            return Err(QueueError::InvalidState {
+                id: running.id,
+                status: TaskStatus::Running,
+                action: "start manual recovery while another task is running",
+            });
+        }
+        let index = self.index_of(id)?;
+        let status = self.tasks[index].status;
+        if status != TaskStatus::NeedsAttention {
+            return Err(QueueError::InvalidState {
+                id,
+                status,
+                action: "start manual recovery for",
+            });
+        }
+        self.mode = QueueMode::Paused;
+        let task = &mut self.tasks[index];
+        task.status = TaskStatus::Running;
+        Ok(&self.tasks[index])
+    }
+
     pub fn edit(&mut self, id: TaskId, spec: TaskSpec) -> Result<&QueuedTask, QueueError> {
         validate_spec(&spec)?;
         let index = self.index_of(id)?;

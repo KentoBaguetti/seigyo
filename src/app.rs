@@ -158,10 +158,20 @@ enum PendingQueueAction {
     Dequeue(TaskId),
 }
 
-struct PendingLaunch {
-    task_id: TaskId,
-    profiles: TaskProfiles,
-    request: String,
+enum PendingManualAction {
+    TaskReview,
+    Revision,
+}
+
+enum PendingLaunch {
+    Queued {
+        task_id: TaskId,
+        profiles: TaskProfiles,
+        request: String,
+    },
+    Manual {
+        action: PendingManualAction,
+    },
 }
 
 pub struct App {
@@ -174,6 +184,7 @@ pub struct App {
     pub queue: TaskQueue,
     pub queue_ownership: QueueOwnershipState,
     pub queue_message: Option<String>,
+    pub queue_edit_result: Option<Result<(), String>>,
     pub prompt_mode: PromptMode,
     pub prompt_notice: Option<String>,
     pub pending_run_completion: Option<(ActiveRun, RunOutcome)>,
@@ -181,9 +192,11 @@ pub struct App {
     pending_queue_action: Option<PendingQueueAction>,
     pending_save_rollback: Option<TaskQueue>,
     pending_draft_rollback: Option<String>,
+    pending_edit_save: bool,
     pending_launch: Option<PendingLaunch>,
     dequeue_after_save: bool,
     verified_dequeue_task: Option<TaskId>,
+    worker_stop_unconfirmed: bool,
     pub coder: AgentSession,
     pub reviewer: AgentSession,
     pub input: Input,
@@ -224,6 +237,7 @@ impl App {
             queue,
             queue_ownership,
             queue_message: None,
+            queue_edit_result: None,
             prompt_mode: PromptMode::DirectQueue,
             prompt_notice: None,
             pending_run_completion: None,
@@ -231,9 +245,11 @@ impl App {
             pending_queue_action: None,
             pending_save_rollback: None,
             pending_draft_rollback: None,
+            pending_edit_save: false,
             pending_launch: None,
             dequeue_after_save: false,
             verified_dequeue_task: None,
+            worker_stop_unconfirmed: false,
             coder: AgentSession::new(),
             reviewer: AgentSession::new(),
             input: Input::default(),
@@ -323,17 +339,16 @@ impl App {
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         let busy = self.busy();
         let (role, prompt) = match action {
-            Action::Skills(_) if busy => return None,
-            Action::Skills(crate::skills::Action::Check) => {
-                return self.skills.check(&self.assignments).map(Effect::Skills);
+            // Always deliver background agent and persistence callbacks even while skill setup is open.
+            Action::Agent(role, event) => {
+                let next = self.agent_event(role, event);
+                if next.is_none() && !self.busy() {
+                    self.timer.stop();
+                    return self.on_workflow_finished();
+                }
+                next?
             }
-            Action::Skills(input) => {
-                return self.handle_skills_action(input);
-            }
-            _ if self.skills.open() => return None,
-            Action::Profile(role, choice) => {
-                return self.assign_profile(role, choice);
-            }
+            Action::QueueResult(result) => return self.handle_queue_result(result),
             Action::ProjectDefaultSaved(role, id, result) => {
                 self.profile_message = match result {
                     Ok(()) => {
@@ -343,10 +358,6 @@ impl App {
                     Err(error) => save_error(error),
                 };
                 return None;
-            }
-            Action::SaveProfile(save) => {
-                self.profile_save = None;
-                return Some(Effect::SaveProfile(save));
             }
             Action::ProfileSaved(result) => {
                 self.profile_save = Some(match result {
@@ -358,8 +369,22 @@ impl App {
                 });
                 return None;
             }
+            Action::Skills(crate::skills::Action::Check) if busy => return None,
+            Action::Skills(crate::skills::Action::Check) => {
+                return self.skills.check(&self.assignments).map(Effect::Skills);
+            }
+            Action::Skills(input) => {
+                return self.handle_skills_action(input);
+            }
+            _ if self.skills.open() => return None,
+            Action::Profile(role, choice) => {
+                return self.assign_profile(role, choice);
+            }
+            Action::SaveProfile(save) => {
+                self.profile_save = None;
+                return Some(Effect::SaveProfile(save));
+            }
             Action::Queue(action) => return self.handle_queue_action(action),
-            Action::QueueResult(result) => return self.handle_queue_result(result),
             Action::TogglePromptMode => {
                 self.prompt_mode = match self.prompt_mode {
                     PromptMode::DirectQueue => PromptMode::Planner,
@@ -378,14 +403,6 @@ impl App {
                 self.should_quit = true;
                 return None;
             }
-            Action::Agent(role, event) => {
-                let next = self.agent_event(role, event);
-                if next.is_none() && !self.busy() {
-                    self.timer.stop();
-                    return self.on_workflow_finished();
-                }
-                next?
-            }
             Action::BaselineCaptured(commit) => {
                 (AgentRole::Coder, self.workflow.baseline_captured(commit)?)
             }
@@ -395,21 +412,134 @@ impl App {
             Action::PromptSubmitted => {
                 return self.handle_prompt_submitted();
             }
-            Action::ManualReview => {
-                if self.workflow.request.is_none() {
-                    if let Some(job) = self.skills.check(&self.assignments) {
-                        return Some(Effect::Skills(job));
-                    }
-                    self.profiles = TaskProfiles::capture(&self.assignments, &self.skills.choices);
-                    self.reviewer
-                        .select_profile(self.profiles.get(AgentRole::Reviewer));
-                }
-                (
-                    AgentRole::Reviewer,
-                    self.workflow.manual_review(&self.coder),
-                )
+            Action::ManualReview => return self.handle_manual_review(),
+            Action::ManualRevision => return self.handle_manual_revision(),
+        };
+        Some(Effect::StartAgent {
+            request: self.prepare(role, prompt),
+            profile: self.profiles.get(role),
+        })
+    }
+
+    fn handle_manual_review(&mut self) -> Option<Effect> {
+        if self.worker_stop_unconfirmed {
+            let message = "Previous worker stop is unconfirmed. Restart and recover the run first.";
+            self.queue_message = Some(message.into());
+            self.prompt_notice = Some(message.into());
+            return None;
+        }
+        if self.workflow.request.is_none() {
+            if let Some(job) = self.skills.check(&self.assignments) {
+                return Some(Effect::Skills(job));
             }
-            Action::ManualRevision => (
+            self.profiles = TaskProfiles::capture(&self.assignments, &self.skills.choices);
+            self.reviewer
+                .select_profile(self.profiles.get(AgentRole::Reviewer));
+            let prompt = self.workflow.manual_review(&self.coder);
+            return Some(Effect::StartAgent {
+                request: self.prepare(AgentRole::Reviewer, prompt),
+                profile: self.profiles.get(AgentRole::Reviewer),
+            });
+        }
+        if self.workflow.can_review_task(&self.coder) {
+            if self.pending_run_completion.is_some() {
+                let message = "Save the completed task result before reviewing.";
+                self.queue_message = Some(message.into());
+                self.prompt_notice = Some(message.into());
+                return None;
+            }
+            if let Some(task_id) = self.active_queue_task
+                && self
+                    .queue
+                    .get(task_id)
+                    .is_some_and(|task| task.status == TaskStatus::NeedsAttention)
+            {
+                return self.begin_manual_queue_recovery(task_id, PendingManualAction::TaskReview);
+            }
+        }
+        let prompt = self.workflow.manual_review(&self.coder);
+        Some(Effect::StartAgent {
+            request: self.prepare(AgentRole::Reviewer, prompt),
+            profile: self.profiles.get(AgentRole::Reviewer),
+        })
+    }
+
+    fn handle_manual_revision(&mut self) -> Option<Effect> {
+        if self.worker_stop_unconfirmed {
+            let message = "Previous worker stop is unconfirmed. Restart and recover the run first.";
+            self.queue_message = Some(message.into());
+            self.prompt_notice = Some(message.into());
+            return None;
+        }
+        if !self.can_revise() {
+            return None;
+        }
+        if self.pending_run_completion.is_some() {
+            let message = "Save the completed task result before revising.";
+            self.queue_message = Some(message.into());
+            self.prompt_notice = Some(message.into());
+            return None;
+        }
+        if !self.queue_ownership.can_mutate() {
+            let message = "Queue is read-only. Press F8 then t to take ownership.";
+            self.queue_message = Some(message.into());
+            self.prompt_notice = Some(message.into());
+            return None;
+        }
+        if let Some(task_id) = self.active_queue_task
+            && self
+                .queue
+                .get(task_id)
+                .is_some_and(|task| task.status == TaskStatus::NeedsAttention)
+        {
+            return self.begin_manual_queue_recovery(task_id, PendingManualAction::Revision);
+        }
+        self.worker_stop_unconfirmed = false;
+        let prompt = self.workflow.manual_revision(&self.coder)?;
+        Some(Effect::StartAgent {
+            request: self.prepare(AgentRole::Coder, prompt),
+            profile: self.profiles.get(AgentRole::Coder),
+        })
+    }
+
+    fn begin_manual_queue_recovery(
+        &mut self,
+        task_id: TaskId,
+        action: PendingManualAction,
+    ) -> Option<Effect> {
+        if self.pending_run_completion.is_some() {
+            let message = "Save the completed task result before starting recovery.";
+            self.queue_message = Some(message.into());
+            self.prompt_notice = Some(message.into());
+            return None;
+        }
+        if !self.queue_ownership.can_mutate() {
+            let message = "Queue is read-only. Press F8 then t to take ownership.";
+            self.queue_message = Some(message.into());
+            self.prompt_notice = Some(message.into());
+            return None;
+        }
+        let prev = self.queue.clone();
+        if let Err(error) = self.queue.start_manual_recovery(task_id) {
+            self.queue_message = Some(error.to_string());
+            return None;
+        }
+        if matches!(self.queue_ownership, QueueOwnershipState::Owned { .. }) {
+            self.pending_save_rollback = Some(prev);
+            self.pending_launch = Some(PendingLaunch::Manual { action });
+            return Some(Effect::Queue(QueueEffect::SaveRunning(self.queue.clone())));
+        }
+        self.launch_manual_action(action)
+    }
+
+    fn launch_manual_action(&mut self, action: PendingManualAction) -> Option<Effect> {
+        self.worker_stop_unconfirmed = false;
+        let (role, prompt) = match action {
+            PendingManualAction::TaskReview => (
+                AgentRole::Reviewer,
+                self.workflow.manual_review(&self.coder),
+            ),
+            PendingManualAction::Revision => (
                 AgentRole::Coder,
                 self.workflow.manual_revision(&self.coder)?,
             ),
@@ -446,11 +576,14 @@ impl App {
         if let Some(job) = job {
             return Some(Effect::Skills(job));
         }
-        if !self.skills.open()
-            && let Some(PendingQueueAction::Dequeue(id)) = self.pending_queue_action.take()
-        {
-            self.verified_dequeue_task = Some(id);
-            return self.try_dequeue();
+        if !self.skills.open() {
+            if let Some(PendingQueueAction::Dequeue(id)) = self.pending_queue_action.take() {
+                self.verified_dequeue_task = Some(id);
+                return self.try_dequeue();
+            }
+            if !cancelled {
+                return self.try_dequeue();
+            }
         }
         None
     }
@@ -477,13 +610,9 @@ impl App {
         }
         let coder_id = self.assignments.selected(AgentRole::Coder).0.id.clone();
         let reviewer_id = self.assignments.selected(AgentRole::Reviewer).0.id.clone();
-        if !self.busy()
-            && let Some(job) = self.skills.check_profiles(
-                self.assignments.registry(),
-                &coder_id,
-                &reviewer_id,
-                false,
-            )
+        if let Some(job) =
+            self.skills
+                .check_profiles(self.assignments.registry(), &coder_id, &reviewer_id, false)
         {
             return Some(Effect::Skills(job));
         }
@@ -562,11 +691,18 @@ impl App {
         }
 
         let is_set_profile = matches!(action, SetProfile { .. });
+        let is_edit_task = matches!(action, EditTask { .. });
+        if is_edit_task {
+            self.queue_edit_result = None;
+        }
         if self.pending_run_completion.is_some() {
             let msg = "Save the completed task result before changing the queue.";
             self.queue_message = Some(msg.into());
             if is_set_profile {
                 self.profile_message = msg.into();
+            }
+            if is_edit_task {
+                self.queue_edit_result = Some(Err(msg.into()));
             }
             return None;
         }
@@ -575,6 +711,9 @@ impl App {
             self.queue_message = Some(msg.into());
             if is_set_profile {
                 self.profile_message = msg.into();
+            }
+            if is_edit_task {
+                self.queue_edit_result = Some(Err(msg.into()));
             }
             return None;
         }
@@ -671,7 +810,11 @@ impl App {
                 }
                 self.dequeue_after_save = maybe_dequeue;
                 if let Some(effect) = self.commit_queue_save(prev) {
+                    self.pending_edit_save = is_edit_task;
                     return Some(effect);
+                }
+                if is_edit_task {
+                    self.queue_edit_result = Some(Ok(()));
                 }
                 self.dequeue_after_save = false;
                 if maybe_dequeue {
@@ -683,7 +826,10 @@ impl App {
                 self.queue = prev;
                 self.queue_message = Some(error.clone());
                 if is_set_profile {
-                    self.profile_message = error;
+                    self.profile_message = error.clone();
+                }
+                if is_edit_task {
+                    self.queue_edit_result = Some(Err(error));
                 }
                 None
             }
@@ -705,6 +851,9 @@ impl App {
             QueueResult::ClaimedAndSaved(Ok(())) => {
                 self.pending_save_rollback = None;
                 self.pending_draft_rollback = None;
+                if std::mem::take(&mut self.pending_edit_save) {
+                    self.queue_edit_result = Some(Ok(()));
+                }
                 self.queue_ownership = QueueOwnershipState::Owned { active_run: None };
                 if std::mem::take(&mut self.dequeue_after_save) {
                     return self.try_dequeue();
@@ -722,11 +871,20 @@ impl App {
                     self.input.insert(&draft);
                 }
                 self.apply_store_error(&error, true);
+                if std::mem::take(&mut self.pending_edit_save) {
+                    self.queue_edit_result = Some(Err(self
+                        .queue_message
+                        .clone()
+                        .unwrap_or_else(|| error.to_string())));
+                }
                 None
             }
             QueueResult::Saved(Ok(())) => {
                 self.pending_save_rollback = None;
                 self.pending_draft_rollback = None;
+                if std::mem::take(&mut self.pending_edit_save) {
+                    self.queue_edit_result = Some(Ok(()));
+                }
                 if std::mem::take(&mut self.dequeue_after_save) {
                     return self.try_dequeue();
                 }
@@ -743,6 +901,12 @@ impl App {
                     self.input.insert(&draft);
                 }
                 self.apply_store_error(&error, true);
+                if std::mem::take(&mut self.pending_edit_save) {
+                    self.queue_edit_result = Some(Err(self
+                        .queue_message
+                        .clone()
+                        .unwrap_or_else(|| error.to_string())));
+                }
                 None
             }
             QueueResult::RunSaved(Ok(active_run)) => {
@@ -750,8 +914,14 @@ impl App {
                 self.queue_ownership = QueueOwnershipState::Owned {
                     active_run: Some(active_run),
                 };
-                let launch = self.pending_launch.take()?;
-                Some(self.begin_queued_launch(launch))
+                match self.pending_launch.take()? {
+                    PendingLaunch::Queued {
+                        task_id,
+                        profiles,
+                        request,
+                    } => Some(self.begin_queued_launch(task_id, profiles, request)),
+                    PendingLaunch::Manual { action } => self.launch_manual_action(action),
+                }
             }
             QueueResult::RunSaved(Err(error)) => {
                 self.pending_launch = None;
@@ -779,6 +949,12 @@ impl App {
             QueueResult::RunFinished(Err(error)) => {
                 self.queue.pause();
                 self.apply_store_error(&error, true);
+                if !error.is_ownership_lost() {
+                    let message =
+                        format!("Cannot save run completion: {error}. Press F8 then S to retry.");
+                    self.coder.log(&format!("! {message}"));
+                    self.queue_message = Some(message);
+                }
                 None
             }
             QueueResult::RunRecovered(Ok(recovered)) => {
@@ -898,23 +1074,29 @@ impl App {
         let prev = self.queue.clone();
         let running = self.queue.dequeue_next()?.clone();
         debug_assert_eq!(running.id, next.id);
-        let launch = PendingLaunch {
-            task_id: running.id,
-            profiles,
-            request: running.format_request(),
-        };
+        let request = running.format_request();
         if matches!(self.queue_ownership, QueueOwnershipState::Owned { .. }) {
             self.pending_save_rollback = Some(prev);
-            self.pending_launch = Some(launch);
+            self.pending_launch = Some(PendingLaunch::Queued {
+                task_id: running.id,
+                profiles,
+                request,
+            });
             return Some(Effect::Queue(QueueEffect::SaveRunning(self.queue.clone())));
         }
-        Some(self.begin_queued_launch(launch))
+        Some(self.begin_queued_launch(running.id, profiles, request))
     }
 
-    fn begin_queued_launch(&mut self, launch: PendingLaunch) -> Effect {
-        self.active_queue_task = Some(launch.task_id);
-        self.profiles = launch.profiles;
-        self.workflow.start_request(launch.request);
+    fn begin_queued_launch(
+        &mut self,
+        task_id: TaskId,
+        profiles: TaskProfiles,
+        request: String,
+    ) -> Effect {
+        self.worker_stop_unconfirmed = false;
+        self.active_queue_task = Some(task_id);
+        self.profiles = profiles;
+        self.workflow.start_request(request);
         self.coder
             .select_profile(self.profiles.get(AgentRole::Coder));
         self.reviewer
@@ -926,6 +1108,11 @@ impl App {
     }
 
     fn on_workflow_finished(&mut self) -> Option<Effect> {
+        if self.worker_stop_unconfirmed {
+            // Never release the queue run guard when the worker process group could not be confirmed stopped.
+            self.queue.pause();
+            return None;
+        }
         let task_id = self.active_queue_task?;
         let task_status = self.queue.get(task_id)?.status;
         match task_status {
@@ -988,6 +1175,16 @@ impl App {
         match event {
             AgentEvent::ReviewReady(message) if role == AgentRole::Reviewer => {
                 self.workflow.save_review(message);
+                return None;
+            }
+            AgentEvent::UnconfirmedStop(reason) => {
+                self.worker_stop_unconfirmed = true;
+                self.workflow.failed(reason.clone());
+                self.queue.pause();
+                let notice = format!("{reason} Queue guard kept active.");
+                self.queue_message = Some(notice.clone());
+                self.session(role)
+                    .handle_event(AgentEvent::UnconfirmedStop(notice));
                 return None;
             }
             AgentEvent::Failed(ref err) => self.workflow.failed(err.clone()),

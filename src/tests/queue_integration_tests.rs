@@ -642,6 +642,7 @@ fn f8_queue_view_pagination_editor_per_task_f7_and_layout_breakpoints() {
     );
     let save_action = view.key(ctrl('s'), &app).unwrap();
     app.update(save_action);
+    screen(&app, &mut view, 80, 24);
     assert!(!view.queue.editor_open());
     let edited = app.queue.get(TaskId(1)).unwrap();
     assert_eq!(edited.title, "Task 1!");
@@ -733,14 +734,458 @@ fn failed_completion_save_keeps_takeover_blocked_until_retry_succeeds() {
             .unwrap_err()
             .is_takeover_blocked()
     );
+    assert!(
+        app.queue_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Press F8 then S to retry"))
+    );
 
-    // Removing blocker and retrying completion via QueueAction::RetryCompletion unblocks takeover.
+    // Removing blocker and pressing S in F8 retries pending completion (not Skip!) and unblocks takeover.
     fs::remove_file(&blocker).unwrap();
-    let eff = app.update(Action::Queue(QueueAction::RetryCompletion));
+    let mut view = View::default();
+    view.key(key(KeyCode::F(8)), &app);
+    assert!(screen(&app, &mut view, 80, 24).contains("S Retry completion save"));
+    let retry = view.key(key(KeyCode::Char('S')), &app).unwrap();
+    let eff = app.update(retry);
     assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
     assert!(app.pending_run_completion.is_none());
     let (_owner, reloaded) = store.try_take_ownership().unwrap();
     assert_eq!(reloaded.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+}
+
+#[test]
+fn transient_lock_contention_on_finish_run_retries_without_pausing() {
+    let dir = TempDir::new();
+    let project = dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+
+    let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    let store = store.unwrap();
+    let mut runtime = Runtime::with_queue_store(Some(store.clone()));
+
+    app.input.insert("Task 1");
+    let eff = app.update(Action::PromptSubmitted);
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    app.input.insert("Task 2");
+    let eff = app.update(Action::PromptSubmitted);
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+
+    let eff = app.update(Action::Queue(QueueAction::ToggleMode));
+    let eff = run_queue_effects(&mut app, &mut runtime, eff);
+    assert_eq!(eff, Some(Effect::CaptureBaseline));
+    app.update(Action::BaselineCaptured(Some("head-1".into())));
+    app.update(Action::Agent(AgentRole::Coder, AgentEvent::Completed));
+    app.update(Action::Agent(
+        AgentRole::Reviewer,
+        AgentEvent::ReviewReady(PASS.into()),
+    ));
+
+    // Hold the queue lock briefly (30ms) from another thread while FinishRun runs.
+    let lock_path = store.path().with_added_extension("lock");
+    let lock_file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let _ = lock_file.unlock();
+    });
+
+    let eff = app.update(Action::Agent(AgentRole::Reviewer, AgentEvent::Completed));
+    let eff = run_queue_effects(&mut app, &mut runtime, eff);
+    releaser.join().unwrap();
+
+    // Retry succeeded cleanly: queue stayed Auto, Task 1 Passed, Task 2 auto-dequeued!
+    assert_eq!(eff, Some(Effect::CaptureBaseline));
+    assert!(app.pending_run_completion.is_none());
+    assert_eq!(app.queue.mode(), QueueMode::Auto);
+    assert_eq!(app.queue.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+    assert_eq!(
+        app.queue.get(TaskId(2)).unwrap().status,
+        TaskStatus::Running
+    );
+}
+
+#[test]
+fn persistent_two_session_manual_f2_and_f3_recovery_acquires_run_guard_and_blocks_takeover() {
+    for via_f3 in [true, false] {
+        let dir = TempDir::new();
+        let project = dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+
+        let (mut app, store) = crate::startup(Some(dir.path()), &project);
+        let store = store.unwrap();
+        let mut runtime = Runtime::with_queue_store(Some(store.clone()));
+
+        app.input.insert("Task 1");
+        let eff = app.update(Action::PromptSubmitted);
+        assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+        app.input.insert("Task 2");
+        let eff = app.update(Action::PromptSubmitted);
+        assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+
+        // Start Task 1 -> Reviewer requests changes twice -> NeedsAttention + Paused.
+        let eff = app.update(Action::Queue(QueueAction::ToggleMode));
+        assert_eq!(
+            run_queue_effects(&mut app, &mut runtime, eff),
+            Some(Effect::CaptureBaseline)
+        );
+        app.update(Action::BaselineCaptured(Some("base".into())));
+        app.update(Action::Agent(
+            AgentRole::Coder,
+            AgentEvent::ThreadStarted("c1".into()),
+        ));
+        assert!(
+            app.update(Action::Agent(AgentRole::Coder, AgentEvent::Completed))
+                .is_some()
+        );
+        app.update(Action::Agent(
+            AgentRole::Reviewer,
+            AgentEvent::ReviewReady(CHANGES.into()),
+        ));
+        assert!(
+            app.update(Action::Agent(AgentRole::Reviewer, AgentEvent::Completed))
+                .is_some()
+        );
+        assert!(
+            app.update(Action::Agent(AgentRole::Coder, AgentEvent::Completed))
+                .is_some()
+        );
+        app.update(Action::Agent(
+            AgentRole::Reviewer,
+            AgentEvent::ReviewReady(CHANGES.into()),
+        ));
+        let eff = app.update(Action::Agent(AgentRole::Reviewer, AgentEvent::Completed));
+        assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+        assert_eq!(
+            app.queue.get(TaskId(1)).unwrap().status,
+            TaskStatus::NeedsAttention
+        );
+        assert_eq!(app.queue.mode(), QueueMode::Paused);
+
+        // If another session steals ownership before manual F2/F3, launch is rejected!
+        let (other_owner, _) = store.try_take_ownership().unwrap();
+        drop(other_owner);
+        let manual_action = if via_f3 {
+            Action::ManualRevision
+        } else {
+            Action::ManualReview
+        };
+        let eff = app.update(manual_action);
+        assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+        assert!(!app.busy());
+        assert!(app.queue_ownership.is_read_only());
+        assert_eq!(
+            app.queue.get(TaskId(1)).unwrap().status,
+            TaskStatus::NeedsAttention
+        );
+
+        // Re-take ownership, then trigger manual F2/F3 -> persists Running BEFORE StartAgent!
+        let eff = app.update(Action::Queue(QueueAction::TakeOwnership));
+        assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+        let eff = app.update(if via_f3 {
+            Action::ManualRevision
+        } else {
+            Action::ManualReview
+        });
+        let launch = run_queue_effects(&mut app, &mut runtime, eff);
+        assert!(matches!(launch, Some(Effect::StartAgent { .. })));
+        assert_eq!(
+            app.queue.get(TaskId(1)).unwrap().status,
+            TaskStatus::Running
+        );
+        // Second session CANNOT take ownership while F2/F3 manual recovery is running!
+        assert!(
+            store
+                .try_take_ownership()
+                .unwrap_err()
+                .is_takeover_blocked()
+        );
+
+        if via_f3 {
+            assert!(
+                app.update(Action::Agent(AgentRole::Coder, AgentEvent::Completed))
+                    .is_some()
+            );
+            // Still blocked during automatic re-review after F3!
+            assert!(
+                store
+                    .try_take_ownership()
+                    .unwrap_err()
+                    .is_takeover_blocked()
+            );
+        }
+        app.update(Action::Agent(
+            AgentRole::Reviewer,
+            AgentEvent::ReviewReady(PASS.into()),
+        ));
+        let eff = app.update(Action::Agent(AgentRole::Reviewer, AgentEvent::Completed));
+        assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+
+        // Task 1 is Passed, queue stays Paused (Task 2 did not start), and takeover is unblocked.
+        assert_eq!(app.queue.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+        assert_eq!(app.queue.mode(), QueueMode::Paused);
+        assert_eq!(app.queue.get(TaskId(2)).unwrap().status, TaskStatus::Queued);
+        let (_session2, reloaded) = store.try_take_ownership().unwrap();
+        assert_eq!(reloaded.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+        assert_eq!(reloaded.get(TaskId(2)).unwrap().status, TaskStatus::Queued);
+    }
+}
+
+#[test]
+fn task_editor_stays_open_with_draft_on_save_failure_and_closes_on_success() {
+    let dir = TempDir::new();
+    let project = dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+
+    let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    let store = store.unwrap();
+    let mut runtime = Runtime::with_queue_store(Some(store.clone()));
+
+    app.input.insert("Original title");
+    let eff = app.update(Action::PromptSubmitted);
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+
+    let mut view = View::default();
+    view.key(key(KeyCode::F(8)), &app);
+    screen(&app, &mut view, 80, 24);
+    view.key(key(KeyCode::Char('e')), &app);
+    assert!(view.queue.editor_open());
+    view.key(key(KeyCode::Char('!')), &app);
+
+    // Another session steals ownership before Ctrl+S -> save fails, editor stays open with draft!
+    let (_other, _) = store.try_take_ownership().unwrap();
+    let save_action = view.key(ctrl('s'), &app).unwrap();
+    let eff = app.update(save_action);
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+
+    let editor_screen = screen(&app, &mut view, 80, 24);
+    assert!(view.queue.editor_open());
+    assert!(editor_screen.contains("Original title!"), "{editor_screen}");
+    assert!(
+        editor_screen.contains("Another session took ownership"),
+        "{editor_screen}"
+    );
+    assert_eq!(app.queue.get(TaskId(1)).unwrap().title, "Original title");
+
+    // Take ownership back, then Ctrl+S succeeds and closes the editor.
+    let eff = app.update(Action::Queue(QueueAction::TakeOwnership));
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    let save_action = view.key(ctrl('s'), &app).unwrap();
+    let eff = app.update(save_action);
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    screen(&app, &mut view, 80, 24);
+    assert!(!view.queue.editor_open());
+    assert_eq!(app.queue.get(TaskId(1)).unwrap().title, "Original title!");
+}
+
+#[test]
+fn busy_enqueue_checks_skills_and_still_delivers_running_agent_events() {
+    let dir = TempDir::new();
+    let agents = dir.path().join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(
+        agents.join("skilled.md"),
+        "---\n{\"name\":\"Skilled\",\"skills\":[\"custom-skill\"]}\n---\nUse skill.",
+    )
+    .unwrap();
+    let mut app = App::with_assignments(Assignments::new(Registry::load(&agents), None, None));
+    app.queue.resume();
+
+    // Start Task 1 (built-in profiles, no skills).
+    app.input.insert("Task 1");
+    assert_eq!(
+        app.update(Action::PromptSubmitted),
+        Some(Effect::CaptureBaseline)
+    );
+    app.update(Action::BaselineCaptured(Some("head".into())));
+    assert!(app.busy());
+
+    // Switch default Coder profile to one requiring an unverified skill and submit Task 2 while busy.
+    app.assignments
+        .use_for_session(AgentRole::Coder, "user.skilled")
+        .unwrap();
+    app.input.insert("Task 2");
+    assert_eq!(
+        app.update(Action::PromptSubmitted),
+        Some(Effect::Skills(SkillJob::Discover))
+    );
+    assert!(app.skills.open());
+    assert_eq!(app.input.text(), "Task 2");
+
+    // Background agent events for Task 1 still process while skill setup is open.
+    app.update(Action::Agent(
+        AgentRole::Coder,
+        AgentEvent::Activity("Running cargo test".into()),
+    ));
+    assert_eq!(app.coder.activity, "Running cargo test");
+
+    // Resolve skill -> setup closes -> re-submit enqueues Task 2 while Task 1 stays Running.
+    app.update(report_ok(vec![skill(
+        "custom-skill",
+        "/skills/custom/SKILL.md",
+    )]));
+    assert!(!app.skills.open());
+    assert_eq!(app.update(Action::PromptSubmitted), None);
+    assert_eq!(app.queue.len(), 2);
+    assert_eq!(
+        app.queue.get(TaskId(1)).unwrap().status,
+        TaskStatus::Running
+    );
+    assert_eq!(app.queue.get(TaskId(2)).unwrap().status, TaskStatus::Queued);
+}
+
+#[test]
+fn unconfirmed_worker_stop_keeps_queue_guard_and_blocks_takeover() {
+    let dir = TempDir::new();
+    let project = dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+
+    let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    let store = store.unwrap();
+    let mut runtime = Runtime::with_queue_store(Some(store.clone()));
+
+    app.input.insert("Stuck worker");
+    let eff = app.update(Action::PromptSubmitted);
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    let eff = app.update(Action::Queue(QueueAction::ToggleMode));
+    assert_eq!(
+        run_queue_effects(&mut app, &mut runtime, eff),
+        Some(Effect::CaptureBaseline)
+    );
+    app.update(Action::BaselineCaptured(Some("head".into())));
+
+    // If the runtime reports UnconfirmedStop, App must NOT call FinishRun or release the guard!
+    let eff = app.update(Action::Agent(
+        AgentRole::Coder,
+        AgentEvent::UnconfirmedStop(
+            "Worker process group 99 could not be confirmed stopped.".into(),
+        ),
+    ));
+    assert_eq!(eff, None);
+    assert_eq!(app.queue.mode(), QueueMode::Paused);
+    assert_eq!(
+        app.queue.get(TaskId(1)).unwrap().status,
+        TaskStatus::Running
+    );
+    assert!(
+        store
+            .try_take_ownership()
+            .unwrap_err()
+            .is_takeover_blocked()
+    );
+    // Manual F2/F3 must also be refused while the worker stop is unconfirmed.
+    assert_eq!(app.update(Action::ManualReview), None);
+    assert_eq!(app.update(Action::ManualRevision), None);
+    assert!(!app.busy());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persistent_two_session_real_child_cancellation_stops_helper_before_finish_run() {
+    use std::time::Duration;
+
+    let dir = TempDir::new();
+    let project = dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let helper_pid_file = dir.path().join("helper.pid");
+
+    let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    let store = store.unwrap();
+    let mut runtime = Runtime::with_queue_store(Some(store.clone()));
+
+    app.input.insert("Real child cancellation");
+    let eff = app.update(Action::PromptSubmitted);
+    assert_eq!(run_queue_effects(&mut app, &mut runtime, eff), None);
+    let eff = app.update(Action::Queue(QueueAction::ToggleMode));
+    assert_eq!(
+        run_queue_effects(&mut app, &mut runtime, eff),
+        Some(Effect::CaptureBaseline)
+    );
+    let start_effect = app.update(Action::BaselineCaptured(Some("head".into())));
+    assert!(matches!(start_effect, Some(Effect::StartAgent { .. })));
+
+    // Launch a real shell child in Runtime that spawns a background helper in its process group.
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.arg("-c").arg(format!(
+        "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'; wait",
+        helper_pid_file.display()
+    ));
+    runtime.start_process(AgentRole::Coder, command);
+
+    // Wait for the helper PID file to be written.
+    let helper_pid: u32 = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = fs::read_to_string(&helper_pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("helper pid file should be written");
+
+    // Session 2 cannot take ownership while the real child + helper are active.
+    assert!(
+        store
+            .try_take_ownership()
+            .unwrap_err()
+            .is_takeover_blocked()
+    );
+
+    // Cancel via App + Runtime and drive events until Cancelled arrives.
+    let cancel_eff = app.update(Action::CancelOrQuit);
+    assert_eq!(cancel_eff, Some(Effect::CancelAgent));
+    runtime.execute(Effect::CancelAgent);
+
+    let finish_effect = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(action) = runtime.next_action() {
+                let is_cancelled = matches!(action, Action::Agent(_, AgentEvent::Cancelled));
+                let eff = app.update(action);
+                if is_cancelled {
+                    return eff;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await
+    .expect("runtime should emit Cancelled after process group exits");
+
+    // Before FinishRun runs, the helper grandchild must ALREADY be confirmed gone.
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-s", "0", "--", &helper_pid.to_string()])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    assert!(
+        !alive,
+        "helper process {helper_pid} must be stopped before FinishRun"
+    );
+
+    // Now FinishRun persists NeedsAttention and unblocks Session 2 takeover.
+    assert!(matches!(
+        finish_effect,
+        Some(Effect::Queue(crate::app::QueueEffect::FinishRun(..)))
+    ));
+    assert_eq!(
+        run_queue_effects(&mut app, &mut runtime, finish_effect),
+        None
+    );
+    assert_eq!(
+        app.queue.get(TaskId(1)).unwrap().status,
+        TaskStatus::NeedsAttention
+    );
+    let (_session2, reloaded) = store.try_take_ownership().unwrap();
+    assert_eq!(
+        reloaded.get(TaskId(1)).unwrap().status,
+        TaskStatus::NeedsAttention
+    );
 }
 
 #[test]

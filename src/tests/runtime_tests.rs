@@ -64,12 +64,15 @@ async fn queued_review_precedes_completion_even_after_sender_closes() {
 }
 
 #[tokio::test]
-async fn unexpected_disconnect_reports_one_failure_for_the_active_role() {
+async fn unexpected_disconnect_reports_one_unconfirmed_stop_for_the_active_role() {
     let (mut runtime, tx, _commands) = active(AgentRole::Reviewer);
     drop(tx);
     assert!(matches!(
         runtime.next_action(),
-        Some(Action::Agent(AgentRole::Reviewer, AgentEvent::Failed(_)))
+        Some(Action::Agent(
+            AgentRole::Reviewer,
+            AgentEvent::UnconfirmedStop(_)
+        ))
     ));
     assert!(runtime.next_action().is_none());
     assert!(runtime.active.is_none());

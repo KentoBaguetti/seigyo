@@ -1,4 +1,5 @@
 use seigyo::queue_store::{QueueOwner, QueueStore, QueueStoreError, WorkerStoppedConfirmation};
+use std::{thread, time::Duration};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
@@ -6,6 +7,9 @@ use crate::{
     app::{Action, Effect, QueueEffect, QueueResult},
     event::{AgentCommand, AgentEvent, AgentRequest, AgentRole},
 };
+
+const FINISH_RETRY_ATTEMPTS: usize = 5;
+const FINISH_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
 pub struct Runtime {
@@ -87,22 +91,13 @@ impl Runtime {
                 }
                 Err(error) => QueueResult::OwnershipTaken(Err(error)),
             },
-            QueueEffect::ClaimAndSave(queue) => {
-                if store.path().exists() {
-                    return QueueResult::ClaimedAndSaved(Err(QueueStoreError::OwnershipLost));
+            QueueEffect::ClaimAndSave(queue) => match store.try_claim_new(&queue) {
+                Ok(owner) => {
+                    self.queue_owner = Some(owner);
+                    QueueResult::ClaimedAndSaved(Ok(()))
                 }
-                let result = store
-                    .try_take_ownership()
-                    .and_then(|(mut owner, existing)| {
-                        if !existing.is_empty() || existing.next_id() > 1 {
-                            return Err(QueueStoreError::OwnershipLost);
-                        }
-                        owner.try_save(&queue)?;
-                        self.queue_owner = Some(owner);
-                        Ok(())
-                    });
-                QueueResult::ClaimedAndSaved(result)
-            }
+                Err(error) => QueueResult::ClaimedAndSaved(Err(error)),
+            },
             QueueEffect::Save(queue) => {
                 let result = match self.queue_owner.as_mut() {
                     Some(owner) => owner.try_save(&queue),
@@ -129,12 +124,29 @@ impl Runtime {
                 QueueResult::RunSaved(result)
             }
             QueueEffect::FinishRun(run, outcome) => {
-                let result = match self.queue_owner.as_mut() {
-                    Some(owner) => {
-                        owner.try_finish_run(&run, outcome, WorkerStoppedConfirmation::confirmed())
+                if self.active.is_some() {
+                    return QueueResult::RunFinished(Err(std::io::Error::other(
+                        "Worker process is still active.",
+                    )
+                    .into()));
+                }
+                let mut result = Err(QueueStoreError::OwnershipLost);
+                for attempt in 0..FINISH_RETRY_ATTEMPTS {
+                    result = match self.queue_owner.as_mut() {
+                        Some(owner) => owner.try_finish_run(
+                            &run,
+                            outcome.clone(),
+                            WorkerStoppedConfirmation::confirmed(),
+                        ),
+                        None => Err(QueueStoreError::OwnershipLost),
+                    };
+                    if !matches!(&result, Err(error) if error.is_would_block())
+                        || attempt + 1 == FINISH_RETRY_ATTEMPTS
+                    {
+                        break;
                     }
-                    None => Err(QueueStoreError::OwnershipLost),
-                };
+                    thread::sleep(FINISH_RETRY_DELAY);
+                }
                 if matches!(&result, Err(error) if error.is_ownership_lost()) {
                     self.queue_owner = None;
                 }
@@ -164,6 +176,20 @@ impl Runtime {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_process(&mut self, role: AgentRole, command: tokio::process::Command) {
+        debug_assert!(self.active.is_none());
+        let (tx, events) = mpsc::channel(100);
+        let (commands, rx) = mpsc::channel(10);
+        let task = tokio::spawn(agent::run_process(command, tx, rx, role));
+        self.active = Some(ActiveAgent {
+            role,
+            commands,
+            events,
+            task,
+        });
+    }
+
     fn cancel(&self) {
         if let Some(active) = &self.active {
             // A full queue already contains a cancellation request.
@@ -174,13 +200,19 @@ impl Runtime {
     pub fn next_action(&mut self) -> Option<Action> {
         if let Some((rx, _)) = &mut self.setup {
             use tokio::sync::oneshot::error::TryRecvError;
-            let result = match rx.try_recv() {
-                Ok(report) => report,
-                Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Closed) => crate::skills::Report::interrupted(),
-            };
-            self.setup = None;
-            return Some(Action::Skills(crate::skills::Action::Report(result)));
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.setup = None;
+                    return Some(Action::Skills(crate::skills::Action::Report(report)));
+                }
+                Err(TryRecvError::Closed) => {
+                    self.setup = None;
+                    return Some(Action::Skills(crate::skills::Action::Report(
+                        crate::skills::Report::interrupted(),
+                    )));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
         }
         let active = self.active.as_mut()?;
         let role = active.role;
@@ -188,12 +220,15 @@ impl Runtime {
             Ok(event) => event,
             Err(mpsc::error::TryRecvError::Empty) => return None,
             Err(mpsc::error::TryRecvError::Disconnected) => {
-                AgentEvent::Failed("Agent task stopped without a final event".into())
+                AgentEvent::UnconfirmedStop("Agent task stopped without a final event".into())
             }
         };
         if matches!(
             event,
-            AgentEvent::Completed | AgentEvent::Cancelled | AgentEvent::Failed(_)
+            AgentEvent::Completed
+                | AgentEvent::Cancelled
+                | AgentEvent::Failed(_)
+                | AgentEvent::UnconfirmedStop(_)
         ) {
             self.active = None;
         }

@@ -11,6 +11,7 @@ pub enum AgentEvent {
     ThreadStarted(String),
     ReviewReady(String),
     Cancelled,
+    UnconfirmedStop(String),
     TokensUsed(TokenUsage),
     ProcessSampled(ProcessUsage),
 }
