@@ -45,10 +45,19 @@ struct State {
 #[derive(Default)]
 struct Commands {
     groups: BTreeSet<u32>,
-    /// Codex ended early, so it possibly left a command behind.
-    required: bool,
-    /// The process list was not readable, so a command can be missing from `groups`.
-    unknown: bool,
+    evidence: Evidence,
+}
+
+/// Shows if `Commands::groups` can prove that no command remains.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    /// Codex did not end early, so nobody needs the proof.
+    #[default]
+    NotNeeded,
+    /// The list is complete.
+    Complete,
+    /// Codex ended before a complete list. The system no longer links its commands to it.
+    Missing,
 }
 
 impl ProcessGroup {
@@ -89,22 +98,43 @@ impl ProcessGroup {
         true
     }
 
-    /// Records that Codex ended early. A later confirmation then also covers its commands.
-    pub fn require_commands_stopped(&self) {
-        self.commands(|commands| commands.required = true);
+    /// Records that the observed commands are complete.
+    pub fn commands_are_listed(&self) {
+        self.commands(|commands| commands.evidence = Evidence::Complete);
+    }
+
+    /// Records that Codex ended with no sign that it stopped its commands. A fast exit can hide a
+    /// command from every list, so an empty list proves nothing.
+    pub fn ended_without_evidence(&self) {
+        self.commands(|commands| commands.evidence = Evidence::Missing);
+    }
+
+    /// Returns false if the rule covers commands and no later check can prove that they stopped.
+    pub fn stop_is_proven(&self, rule: StopRule) -> bool {
+        rule == StopRule::NothingCanRun
+            || self.commands(|commands| commands.evidence != Evidence::Missing)
     }
 
     /// Kills the group and its leader. A stop still needs confirmation after this.
     pub async fn stop_leader(&self, child: &mut Child) {
-        self.require_commands_stopped();
         if let Some(id) = self.running_id() {
-            // A suspended Codex cannot start a command between the list and the kill.
-            signal("STOP", id).await;
-            let seen = usage::snapshot().await.is_some_and(|r| self.observe(&r));
-            self.commands(|commands| commands.unknown = !seen);
+            self.list_commands(id, child).await;
             signal("KILL", id).await;
         }
         let _ = child.kill().await;
+    }
+
+    /// Suspends Codex, so that it cannot start a command during or after the list.
+    async fn list_commands(&self, id: u32, child: &mut Child) {
+        signal("STOP", id).await;
+        let listed = usage::snapshot().await.is_some_and(|r| self.observe(&r));
+        // If Codex exited before the list, the system no longer links its commands to it.
+        let suspended = matches!(child.try_wait(), Ok(None));
+        if listed && suspended {
+            self.commands_are_listed();
+        } else {
+            self.ended_without_evidence();
+        }
     }
 
     fn commands<T>(&self, use_commands: impl FnOnce(&mut Commands) -> T) -> T {
@@ -117,12 +147,10 @@ impl ProcessGroup {
     }
 
     async fn commands_stopped(&self) -> bool {
-        let groups = self.commands(|commands| match commands {
-            Commands {
-                required: false, ..
-            } => Some(BTreeSet::new()),
-            Commands { unknown: true, .. } => None,
-            Commands { groups, .. } => Some(groups.clone()),
+        let groups = self.commands(|commands| match commands.evidence {
+            Evidence::NotNeeded => Some(BTreeSet::new()),
+            Evidence::Complete => Some(commands.groups.clone()),
+            Evidence::Missing => None,
         });
         let Some(groups) = groups else { return false };
         for group in groups {
@@ -153,9 +181,13 @@ impl ProcessGroup {
         rule == StopRule::NothingCanRun || self.commands_stopped().await
     }
 
-    /// Retries until the group stops. The caller sets any time limit.
+    /// Retries until the group stops. The caller sets any time limit, and must also check
+    /// `stop_is_proven`.
     pub async fn clean_up(&self, rule: StopRule) {
         while !self.confirm_stopped(rule).await {
+            if self.running_id().is_none() && !self.stop_is_proven(rule) {
+                return;
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }

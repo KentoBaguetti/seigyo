@@ -43,6 +43,15 @@ async fn collect_events(command: Command, role: AgentRole, cancel: bool) -> Vec<
     .expect("agent and sampler did not stop")
 }
 
+/// Codex never reported the end of its turn, so it possibly left a command behind.
+fn assert_unconfirmed_exit(events: &[AgentEvent]) {
+    assert!(
+        matches!(events.last(), Some(AgentEvent::UnconfirmedStop(text))
+            if text.starts_with("Codex exited")),
+        "{events:?}"
+    );
+}
+
 #[tokio::test]
 async fn successful_reviewer_publishes_message_before_completion() {
     let events = reviewer(
@@ -68,7 +77,7 @@ async fn failing_reviewer_forwards_stderr_and_withholds_message() {
         false,
     )
     .await;
-    assert!(matches!(events.last(), Some(AgentEvent::Failed(_))));
+    assert_unconfirmed_exit(&events);
     assert!(
         events
             .iter()
@@ -226,7 +235,12 @@ echo '{{"type":"{last}"}}'"#
             false,
         )
         .await;
-        assert!(matches!(events.last(), Some(AgentEvent::Failed(_))));
+        if last == "turn.failed" {
+            // Codex ended this turn itself, so this is an ordinary failure.
+            assert!(matches!(events.last(), Some(AgentEvent::Failed(_))));
+        } else {
+            assert_unconfirmed_exit(&events);
+        }
         assert!(
             !events
                 .iter()
@@ -245,7 +259,7 @@ async fn zero_exit_without_a_completed_turn_cannot_advance_either_role() {
             r#"echo '{"type":"turn.completed"}'; echo '{"type":"turn.started"}'"#,
         ] {
             let events = agent(role, script, false).await;
-            assert!(matches!(events.last(), Some(AgentEvent::Failed(_))));
+            assert_unconfirmed_exit(&events);
             assert!(
                 !events.iter().any(|event| matches!(
                     event,

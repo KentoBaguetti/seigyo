@@ -58,13 +58,21 @@ struct ActiveAgent {
 /// Retries an unconfirmed stop. Its task is the only owner that signals the old process group.
 /// A Planner cleanup blocks new Planner turns, never the worker or queue.
 struct Cleanup {
+    group: ProcessGroup,
+    rule: StopRule,
     task: JoinHandle<()>,
 }
 
 impl Cleanup {
     fn start(group: ProcessGroup, rule: StopRule) -> Self {
-        let task = tokio::spawn(async move { group.clean_up(rule).await });
-        Self { task }
+        let owned = group.clone();
+        let task = tokio::spawn(async move { owned.clean_up(rule).await });
+        Self { group, rule, task }
+    }
+
+    /// Returns false if the group stopped but one of its commands can still run.
+    fn is_confirmed(&self) -> bool {
+        self.task.is_finished() && self.group.stop_is_proven(self.rule)
     }
 }
 
@@ -75,9 +83,12 @@ impl Drop for Cleanup {
 }
 
 impl ActiveAgent {
-    fn start_cleanup(&mut self) -> Cleanup {
+    /// Set `lost` if the agent task ended without a final event.
+    fn start_cleanup(&mut self, lost: bool) -> Cleanup {
         let group = self.group.hand_over();
-        group.require_commands_stopped();
+        if lost {
+            group.ended_without_evidence();
+        }
         Cleanup::start(group, agent::stop_rule(self.role))
     }
 }
@@ -327,7 +338,7 @@ impl Runtime {
             }),
         );
         // Without confirmation the run stays active, so F8 asks for recovery at the next start.
-        if worker_stopped.is_ok() {
+        if worker_stopped == Ok(true) {
             self.finish_interrupted_run();
         }
         self.watchdog.close(WATCHDOG_EXIT_LIMIT).await;
@@ -378,7 +389,7 @@ impl Runtime {
     }
 
     fn poll_worker(&mut self) -> Option<Action> {
-        self.worker_cleanups.retain(|c| !c.task.is_finished());
+        self.worker_cleanups.retain(|c| !c.is_confirmed());
         let (action, cleanup) = poll(&mut self.active)?;
         self.worker_cleanups.extend(cleanup);
         Some(action)
@@ -398,15 +409,16 @@ impl Runtime {
     }
 }
 
-/// Returns only after a confirmed stop. The caller sets the time limit.
-async fn stop(agent: Option<ActiveAgent>, cleanups: impl IntoIterator<Item = Cleanup>) {
+/// Returns true after a confirmed stop, and false if no proof is possible. The caller sets the
+/// time limit.
+async fn stop(agent: Option<ActiveAgent>, cleanups: impl IntoIterator<Item = Cleanup>) -> bool {
     let mut cleanups: Vec<_> = cleanups.into_iter().collect();
     if let Some(mut agent) = agent {
         // Keep receiving so that a full channel cannot block the final event.
         loop {
             match agent.events.recv().await {
-                Some(AgentEvent::UnconfirmedStop(_)) | None => {
-                    cleanups.push(agent.start_cleanup());
+                event @ (Some(AgentEvent::UnconfirmedStop(_)) | None) => {
+                    cleanups.push(agent.start_cleanup(event.is_none()));
                     break;
                 }
                 Some(event) if is_final(&event) => {
@@ -420,6 +432,7 @@ async fn stop(agent: Option<ActiveAgent>, cleanups: impl IntoIterator<Item = Cle
     for cleanup in &mut cleanups {
         let _ = (&mut cleanup.task).await;
     }
+    cleanups.iter().all(Cleanup::is_confirmed)
 }
 
 fn cancel(slot: &Option<ActiveAgent>) {
@@ -433,16 +446,18 @@ fn cancel(slot: &Option<ActiveAgent>) {
 fn poll(slot: &mut Option<ActiveAgent>) -> Option<(Action, Option<Cleanup>)> {
     let active = slot.as_mut()?;
     let role = active.role;
+    let mut lost = false;
     let event = match active.events.try_recv() {
         Ok(event) => event,
         Err(mpsc::error::TryRecvError::Empty) => return None,
         Err(mpsc::error::TryRecvError::Disconnected) => {
+            lost = true;
             AgentEvent::UnconfirmedStop("Agent task stopped without a final event".into())
         }
     };
     let mut cleanup = None;
     if matches!(event, AgentEvent::UnconfirmedStop(_)) {
-        cleanup = Some(active.start_cleanup());
+        cleanup = Some(active.start_cleanup(lost));
     }
     if is_final(&event) {
         active.group.hand_over();
