@@ -49,13 +49,14 @@ impl Runtime {
                 if let Some((_, task)) = self.setup.take() {
                     task.abort();
                 }
-                if job != crate::skills::Job::Cancel {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let task = tokio::spawn(async move {
-                        let _ = tx.send(crate::skills::execute(job).await);
-                    });
-                    self.setup = Some((rx, task));
+                if job == crate::skills::Job::Cancel {
+                    return Some(Action::ResumeQueue);
                 }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let task = tokio::spawn(async move {
+                    let _ = tx.send(crate::skills::execute(job).await);
+                });
+                self.setup = Some((rx, task));
             }
             Effect::SaveProjectDefault(settings, role, id) => {
                 let result = settings.try_write_default(role, &id);
