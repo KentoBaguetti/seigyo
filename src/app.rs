@@ -129,6 +129,7 @@ pub enum Action {
     ProfileSaved(std::io::Result<SavedProfile>),
     Queue(QueueAction),
     QueueResult(QueueResult),
+    ResumeQueue,
     TogglePromptMode,
     Edit(Edit),
     Agent(AgentRole, AgentEvent),
@@ -349,6 +350,7 @@ impl App {
                 next?
             }
             Action::QueueResult(result) => return self.handle_queue_result(result),
+            Action::ResumeQueue => return self.try_dequeue(),
             Action::ProjectDefaultSaved(role, id, result) => {
                 self.profile_message = match result {
                     Ok(()) => {
@@ -554,8 +556,7 @@ impl App {
     }
 
     fn handle_skills_action(&mut self, input: crate::skills::Action) -> Option<Effect> {
-        let cancelled = matches!(input, crate::skills::Action::Cancel);
-        if cancelled {
+        if matches!(input, crate::skills::Action::Cancel) {
             if matches!(
                 self.pending_queue_action,
                 Some(PendingQueueAction::Dequeue(_))
@@ -582,11 +583,9 @@ impl App {
         if !self.skills.open() {
             if let Some(PendingQueueAction::Dequeue(id)) = self.pending_queue_action.take() {
                 self.verified_dequeue_task = Some(id);
-                return self.try_dequeue();
             }
-            if !cancelled {
-                return self.try_dequeue();
-            }
+            // A task can finish while setup is open, so closing it must restart an Auto queue.
+            return self.try_dequeue();
         }
         None
     }

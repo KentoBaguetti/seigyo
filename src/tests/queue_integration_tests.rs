@@ -1344,3 +1344,109 @@ fn resize_warning_protects_queue_editor_and_recovers_cleanly() {
     assert_eq!(view.mode, Mode::Queue);
     assert!(screen(&app, &mut view, 80, 24).contains("Edit Task #1"));
 }
+
+#[test]
+fn cancelling_skill_setup_after_a_task_passes_starts_the_next_queued_task() {
+    for cancel_during_check in [true, false] {
+        let dir = TempDir::new();
+        let project = dir.path().join("project");
+        let agents = dir.path().join(".config/seigyo/agents");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("skilled.md"),
+            "---\n{\"name\":\"Skilled\",\"skills\":[\"custom-skill\"]}\n---\nUse skill.",
+        )
+        .unwrap();
+        let (mut app, store) = crate::startup(Some(dir.path()), &project);
+        let mut runtime = Runtime::with_queue_store(store);
+
+        for text in ["Task 1", "Task 2"] {
+            app.input.insert(text);
+            let effect = app.update(Action::PromptSubmitted);
+            assert_eq!(run_queue_effects(&mut app, &mut runtime, effect), None);
+        }
+        let effect = app.update(Action::Queue(QueueAction::ToggleMode));
+        assert_eq!(
+            run_queue_effects(&mut app, &mut runtime, effect),
+            Some(Effect::CaptureBaseline)
+        );
+        app.update(Action::BaselineCaptured(Some("head".into())));
+
+        // Task 3 needs an unverified skill, so its enqueue opens skill setup.
+        app.assignments
+            .use_for_session(AgentRole::Coder, "user.skilled")
+            .unwrap();
+        app.input.insert("Task 3");
+        assert_eq!(
+            app.update(Action::PromptSubmitted),
+            Some(Effect::Skills(SkillJob::Discover))
+        );
+        if !cancel_during_check {
+            assert_eq!(app.update(report_ok(vec![])), None);
+            assert!(app.skills.needs_user_input());
+        }
+
+        // Task 1 passes while setup is open. Task 2 must wait for setup to close.
+        for (role, event) in [
+            (AgentRole::Coder, AgentEvent::ThreadStarted("c".into())),
+            (AgentRole::Coder, AgentEvent::Completed),
+            (AgentRole::Reviewer, AgentEvent::ReviewReady(PASS.into())),
+        ] {
+            app.update(Action::Agent(role, event));
+        }
+        let effect = app.update(Action::Agent(AgentRole::Reviewer, AgentEvent::Completed));
+        assert_eq!(run_queue_effects(&mut app, &mut runtime, effect), None);
+        assert_eq!(app.queue.get(TaskId(1)).unwrap().status, TaskStatus::Passed);
+        assert_eq!(app.queue.get(TaskId(2)).unwrap().status, TaskStatus::Queued);
+
+        let mut effect = app.update(Action::Skills(SkillAction::Cancel));
+        if cancel_during_check {
+            // The runtime aborts the skill check before the queue resumes.
+            assert_eq!(effect, Some(Effect::Skills(SkillJob::Cancel)));
+            let next = runtime.execute(effect.unwrap()).unwrap();
+            effect = app.update(next);
+        }
+        assert_eq!(
+            run_queue_effects(&mut app, &mut runtime, effect),
+            Some(Effect::CaptureBaseline)
+        );
+        assert!(!app.skills.open());
+        assert_eq!(
+            app.queue.get(TaskId(2)).unwrap().status,
+            TaskStatus::Running
+        );
+        // The cancelled enqueue keeps its prompt text and adds no task.
+        assert_eq!(app.input.text(), "Task 3");
+        assert_eq!(app.queue.len(), 2);
+    }
+}
+
+#[test]
+fn cancelling_a_dequeue_skill_check_keeps_the_queue_paused() {
+    let dir = TempDir::new();
+    fs::write(
+        dir.path().join("skilled.md"),
+        "---\n{\"name\":\"Skilled\",\"skills\":[\"custom-skill\"]}\n---\nUse skill.",
+    )
+    .unwrap();
+    let mut app = App::with_assignments(Assignments::new(Registry::load(dir.path()), None, None));
+    app.queue
+        .enqueue(
+            TaskSpec::new("Task", "Use skill", vec![]),
+            "user.skilled",
+            REVIEWER,
+        )
+        .unwrap();
+    assert_eq!(
+        app.update(Action::Queue(QueueAction::ToggleMode)),
+        Some(Effect::Skills(SkillJob::Discover))
+    );
+
+    let cancel = app.update(Action::Skills(SkillAction::Cancel)).unwrap();
+    assert_eq!(cancel, Effect::Skills(SkillJob::Cancel));
+    let resume = Runtime::default().execute(cancel).unwrap();
+    assert_eq!(app.update(resume), None);
+    assert_eq!(app.queue.mode(), QueueMode::Paused);
+    assert_eq!(app.queue.get(TaskId(1)).unwrap().status, TaskStatus::Queued);
+}
