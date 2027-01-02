@@ -2,12 +2,15 @@ mod agent;
 mod app;
 mod codex;
 mod consts;
+mod defunct;
 mod editor;
 mod event;
 mod input;
 mod keybindings;
 mod launch;
 mod picker;
+mod planner;
+mod planner_ui;
 mod queue_ui;
 mod runtime;
 mod session;
@@ -31,10 +34,16 @@ use seigyo::{
 };
 use std::{env, io, path::Path, time::Duration};
 
+// Process-group confirmation retries for about two seconds before it gives up.
+const PLANNER_STOP_LIMIT: Duration = Duration::from_secs(3);
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = execute!(io::stdout(), EnableBracketedPaste).and_then(|_| run(&mut terminal));
+    let result = match execute!(io::stdout(), EnableBracketedPaste) {
+        Ok(()) => run(&mut terminal).await,
+        Err(error) => Err(error),
+    };
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
@@ -127,31 +136,37 @@ fn startup(home: Option<&Path>, cwd: &Path) -> (App, Option<QueueStore>) {
     (app, queue_store)
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
+async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let (mut app, queue_store) = startup(env::home_dir().as_deref(), Path::new("."));
     let mut runtime = Runtime::with_queue_store(queue_store);
+    let result = event_loop(terminal, &mut app, &mut runtime);
+    runtime.stop_planner(PLANNER_STOP_LIMIT).await;
+    result
+}
+
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    runtime: &mut Runtime,
+) -> io::Result<()> {
     let mut view = View::default();
     let mut workspace = workspace::watch();
 
-    dispatch(
-        &mut app,
-        &mut runtime,
-        Action::Skills(skills::Action::Check),
-    );
+    dispatch(app, runtime, Action::Skills(skills::Action::Check));
     while !app.should_quit {
         while let Some(action) = runtime.next_action() {
-            dispatch(&mut app, &mut runtime, action);
+            dispatch(app, runtime, action);
         }
         if let Ok(snapshot) = workspace.try_recv() {
             view.workspace = snapshot;
         }
-        terminal.draw(|frame| ui::draw(frame, &app, &mut view))?;
+        terminal.draw(|frame| ui::draw(frame, app, &mut view))?;
         if !crossterm::event::poll(Duration::from_millis(100))? {
             continue;
         }
         let event = crossterm::event::read()?;
-        if let Some(action) = view.event(event, &app, terminal.size()?) {
-            dispatch(&mut app, &mut runtime, action);
+        if let Some(action) = view.event(event, app, terminal.size()?) {
+            dispatch(app, runtime, action);
         }
     }
     Ok(())

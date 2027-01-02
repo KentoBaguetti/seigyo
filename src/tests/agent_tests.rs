@@ -1,4 +1,5 @@
 use super::*;
+use crate::event::AgentRole;
 use tokio::{sync::mpsc, time::timeout};
 
 async fn reviewer(script: &str, cancel: bool) -> Vec<AgentEvent> {
@@ -278,5 +279,55 @@ async fn lone_hyphen_is_literal_on_fresh_and_resumed_threads() {
             matches!(events.last(), Some(AgentEvent::Completed)),
             "{events:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn planner_input_larger_than_a_pipe_reaches_stdin_and_stays_cancellable() {
+    let prompt = "p".repeat(1_500_000);
+    for (script, completes) in [
+        (
+            "echo COUNT=$(wc -c); echo '{\"type\":\"turn.completed\"}'",
+            true,
+        ),
+        // This child never reads, so the write cannot finish.
+        ("exec sleep 30", false),
+    ] {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let (tx, mut events) = mpsc::channel(16);
+        let (commands, rx) = mpsc::channel(1);
+        let task = tokio::spawn(run_tracked(
+            command,
+            tx,
+            rx,
+            ProcessRole::Planner,
+            ProcessGroup::default(),
+            Some(prompt.clone()),
+        ));
+        if !completes {
+            commands.send(AgentCommand::Cancel).await.unwrap();
+        }
+        let received = timeout(Duration::from_secs(5), async {
+            let mut received = vec![];
+            while let Some(event) = events.recv().await {
+                received.push(event);
+            }
+            received
+        })
+        .await
+        .unwrap();
+        task.await.unwrap();
+        if completes {
+            assert!(
+                received
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::Raw(line)
+                if line.replace(' ', "") == format!("COUNT={}", prompt.len())))
+            );
+            assert!(matches!(received.last(), Some(AgentEvent::Completed)));
+        } else {
+            assert!(matches!(received.last(), Some(AgentEvent::Cancelled)));
+        }
     }
 }

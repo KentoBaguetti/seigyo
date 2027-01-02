@@ -71,7 +71,7 @@ fn active_and_stopped_states_have_distinct_shortcuts_and_pinned_findings() {
     assert!(view.key(key(F(2)), &app).is_none());
     assert!(matches!(
         view.key(KeyEvent::new(Char('c'), KeyModifiers::CONTROL), &app),
-        Some(Action::CancelOrQuit)
+        Some(Action::CancelOrQuit(_))
     ));
     app.workflow.revision_count = MAX_REVIEW_COUNT;
     send(&mut app,Reviewer,ReviewReady(r#"{"verdict":"CHANGES_REQUESTED","findings":"Missing test for empty input. Add it to tests/parser.rs."}"#.into()));
@@ -111,6 +111,8 @@ fn logs_open_independently_under_their_agents_and_preserve_the_draft() {
         assert_eq!(pos(" Coder  ") + 3, pos("▸ Coder log"));
         assert_eq!(pos(" Reviewer  ") + 3, pos("▸ Reviewer log"));
 
+        view.key(key(Tab), &app);
+        assert_eq!(view.focus, Focus::Planner);
         view.key(key(Tab), &app);
         assert_eq!(view.focus, Focus::Queue);
         view.key(key(Tab), &app);
@@ -159,6 +161,7 @@ fn hiding_logs_makes_room_for_a_longer_draft_without_losing_it() {
     let closed = screen(&app, &mut view, 80, 24);
     assert!(closed.contains("first") && closed.contains("eighth"));
     view.key(key(Tab), &app);
+    view.key(key(Tab), &app);
     for _ in 0..2 {
         view.key(key(Tab), &app);
         view.key(key(Char(' ')), &app);
@@ -195,6 +198,7 @@ fn outlined_logs_show_at_most_fourteen_rows_and_scroll_independently() {
     };
     view.key(key(Tab), &app);
     view.key(key(Tab), &app);
+    view.key(key(Tab), &app);
     view.key(key(Right), &app);
     let single = screen(&app, &mut view, 80, 60);
     check_box(&single, "▾ Coder log", "code-");
@@ -226,6 +230,7 @@ fn minimum_dashboard_keeps_both_open_logs_and_findings_visible() {
     app.coder.log("coder-only");
     app.reviewer.log("reviewer-only");
     view.key(key(Tab), &app);
+    view.key(key(Tab), &app);
     for _ in 0..2 {
         view.key(key(Tab), &app);
         view.key(key(Char(' ')), &app);
@@ -250,6 +255,7 @@ fn scroll_expand_switch_raw_tree_help_and_return() {
         app.coder.log(&format!("event {i:02}"));
     }
     send(&mut app, Coder, Raw("raw record".into()));
+    view.key(key(Tab), &app);
     view.key(key(Tab), &app);
     view.key(key(Tab), &app);
     view.key(key(Char(' ')), &app);
@@ -449,6 +455,7 @@ fn narrow_dashboard_follows_running_reviewer_unless_a_log_is_selected() {
     view.key(key(Esc), &app);
     view.key(key(Tab), &app);
     view.key(key(Tab), &app);
+    view.key(key(Tab), &app);
     send(&mut app, Reviewer, Activity("Still checking".into()));
     view.key(key(Right), &app);
     let dashboard = screen(&app, &mut view, 60, 19);
@@ -627,6 +634,7 @@ fn expanding_a_paused_log_preserves_the_entry_and_wrapped_row() {
             }
             view.key(key(Tab), &app);
             view.key(key(Tab), &app);
+            view.key(key(Tab), &app);
             view.key(key(Char(' ')), &app);
             screen(&app, &mut view, 40, 24);
             view.key(key(Up), &app);
@@ -694,7 +702,7 @@ fn clean_log_publishes_one_final_result_after_exit_and_raw_output_stays_unchange
     let pending = screen(&app, &mut view, 100, 32);
     assert!(pending.contains("awaiting exit"));
     assert!(!pending.contains("Fix parser") && !pending.contains("Task review #"));
-    send(&mut app, Reviewer, decoder.review().unwrap());
+    send(&mut app, Reviewer, decoder.final_message().unwrap());
     assert!(!screen(&app, &mut view, 100, 32).contains("Task review #"));
     send(&mut app, Reviewer, Completed);
     assert!(app.coder.is_running());
@@ -921,6 +929,7 @@ fn collapsed_logs_identify_each_missing_profile_before_launch() {
 fn one_row_logs_keep_raw_and_pause_visible_beside_each_agent() {
     let (mut app, mut view) = sample();
     app.workflow.notice = Some("Check tests".into());
+    view.key(key(Tab), &app);
     view.key(key(Tab), &app);
     for role in [Coder, Reviewer] {
         for i in 0..3 {

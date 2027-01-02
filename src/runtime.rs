@@ -1,11 +1,11 @@
 use seigyo::queue_store::{QueueOwner, QueueStore, QueueStoreError, WorkerStoppedConfirmation};
 use std::{thread, time::Duration};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
 use crate::{
-    agent,
+    agent::{self, ProcessGroup},
     app::{Action, Effect, QueueEffect, QueueResult},
-    event::{AgentCommand, AgentEvent, AgentRequest, AgentRole},
+    event::{AgentCommand, AgentEvent, AgentRequest, PlannerRequest, ProcessRole},
 };
 
 const FINISH_RETRY_ATTEMPTS: usize = 5;
@@ -14,6 +14,9 @@ const FINISH_RETRY_DELAY: Duration = Duration::from_millis(20);
 #[derive(Default)]
 pub struct Runtime {
     active: Option<ActiveAgent>,
+    planner: Option<ActiveAgent>,
+    planner_cleanup: Option<PlannerCleanup>,
+    poll_planner_first: bool,
     setup: Option<(
         tokio::sync::oneshot::Receiver<crate::skills::Report>,
         JoinHandle<()>,
@@ -23,10 +26,35 @@ pub struct Runtime {
 }
 
 struct ActiveAgent {
-    role: AgentRole,
+    role: ProcessRole,
     commands: mpsc::Sender<AgentCommand>,
     events: mpsc::Receiver<AgentEvent>,
     task: JoinHandle<()>,
+    pgid: ProcessGroup,
+}
+
+/// Retries an unconfirmed Planner stop. It blocks new Planner turns, never the worker or queue.
+/// Its task is the only owner that signals the old process group.
+struct PlannerCleanup {
+    task: JoinHandle<()>,
+}
+
+impl PlannerCleanup {
+    fn start(pgid: Option<u32>) -> Self {
+        let task = tokio::spawn(async move {
+            // No ID means that no process started.
+            if let Some(pgid) = pgid {
+                agent::clean_up_planner_group(pgid).await;
+            }
+        });
+        Self { task }
+    }
+}
+
+impl Drop for PlannerCleanup {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl Drop for ActiveAgent {
@@ -66,7 +94,9 @@ impl Runtime {
             Effect::Queue(effect) => return Some(Action::QueueResult(self.execute_queue(effect))),
             Effect::CaptureBaseline => return Some(Action::BaselineCaptured(git_head())),
             Effect::StartAgent { request, profile } => self.start(request, profile),
-            Effect::CancelAgent => self.cancel(),
+            Effect::CancelAgent => cancel(&self.active),
+            Effect::StartPlanner(request) => self.start_planner(request),
+            Effect::CancelPlanner => cancel(&self.planner),
         }
         None
     }
@@ -167,35 +197,93 @@ impl Runtime {
         debug_assert!(self.active.is_none());
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
-        let role = request.role;
+        let role = request.role.into();
         let task = tokio::spawn(agent::run_agent(tx, rx, request, profile));
         self.active = Some(ActiveAgent {
             role,
             commands,
             events,
             task,
+            pgid: ProcessGroup::default(),
+        });
+    }
+
+    fn start_planner(&mut self, request: PlannerRequest) {
+        debug_assert!(self.planner.is_none() && self.planner_cleanup.is_none());
+        let (tx, events) = mpsc::channel(100);
+        let (commands, rx) = mpsc::channel(10);
+        let pgid = ProcessGroup::default();
+        let task = tokio::spawn(agent::run_planner(tx, rx, request, pgid.clone()));
+        self.planner = Some(ActiveAgent {
+            role: ProcessRole::Planner,
+            commands,
+            events,
+            task,
+            pgid,
         });
     }
 
     #[cfg(test)]
-    pub(crate) fn start_process(&mut self, role: AgentRole, command: tokio::process::Command) {
-        debug_assert!(self.active.is_none());
+    pub(crate) fn start_process(
+        &mut self,
+        role: impl Into<ProcessRole>,
+        command: tokio::process::Command,
+    ) {
+        let role = role.into();
+        let slot = match role {
+            ProcessRole::Worker(_) => &mut self.active,
+            ProcessRole::Planner => &mut self.planner,
+        };
+        debug_assert!(slot.is_none());
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
-        let task = tokio::spawn(agent::run_process(command, tx, rx, role));
-        self.active = Some(ActiveAgent {
+        let pgid = ProcessGroup::default();
+        let task = tokio::spawn(agent::run_tracked(
+            command,
+            tx,
+            rx,
+            role,
+            pgid.clone(),
+            None,
+        ));
+        *slot = Some(ActiveAgent {
             role,
             commands,
             events,
             task,
+            pgid,
         });
     }
 
-    fn cancel(&self) {
-        if let Some(active) = &self.active {
-            // A full queue already contains a cancellation request.
-            let _ = active.commands.try_send(AgentCommand::Cancel);
-        }
+    /// Stops the Planner process group before Seigyo exits. Dropping the slot alone would kill
+    /// only the direct child.
+    pub async fn stop_planner(&mut self, limit: Duration) {
+        cancel(&self.planner);
+        let planner = self.planner.take();
+        let mut cleanup = self.planner_cleanup.take();
+        let _ = timeout(limit, async {
+            // Never signal again for an existing cleanup. The system can reuse its group ID.
+            if cleanup.is_none()
+                && let Some(mut planner) = planner
+            {
+                // Keep receiving so that a full channel cannot block the final event.
+                loop {
+                    match planner.events.recv().await {
+                        Some(AgentEvent::UnconfirmedStop(_)) | None => {
+                            let pgid = planner.pgid.get().copied();
+                            cleanup = Some(PlannerCleanup::start(pgid));
+                            break;
+                        }
+                        Some(event) if is_final(&event) => break,
+                        Some(_) => {}
+                    }
+                }
+            }
+            if let Some(cleanup) = &mut cleanup {
+                let _ = (&mut cleanup.task).await;
+            }
+        })
+        .await;
     }
 
     pub fn next_action(&mut self) -> Option<Action> {
@@ -215,26 +303,66 @@ impl Runtime {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let active = self.active.as_mut()?;
-        let role = active.role;
-        let event = match active.events.try_recv() {
-            Ok(event) => event,
-            Err(mpsc::error::TryRecvError::Empty) => return None,
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                AgentEvent::UnconfirmedStop("Agent task stopped without a final event".into())
-            }
-        };
-        if matches!(
-            event,
-            AgentEvent::Completed
-                | AgentEvent::Cancelled
-                | AgentEvent::Failed(_)
-                | AgentEvent::UnconfirmedStop(_)
-        ) {
-            self.active = None;
+        // Alternate the first slot so that a busy process cannot delay the other one.
+        self.poll_planner_first = !self.poll_planner_first;
+        if self.poll_planner_first {
+            self.poll_planner().or_else(|| poll(&mut self.active))
+        } else {
+            poll(&mut self.active).or_else(|| self.poll_planner())
         }
-        Some(Action::Agent(role, event))
     }
+
+    fn poll_planner(&mut self) -> Option<Action> {
+        if let Some(cleanup) = &self.planner_cleanup {
+            if !cleanup.task.is_finished() {
+                return None;
+            }
+            self.planner_cleanup = None;
+            return Some(Action::Planner(AgentEvent::StopConfirmed));
+        }
+        let pgid = self.planner.as_ref()?.pgid.clone();
+        let action = poll(&mut self.planner)?;
+        if matches!(action, Action::Planner(AgentEvent::UnconfirmedStop(_))) {
+            self.planner_cleanup = Some(PlannerCleanup::start(pgid.get().copied()));
+        }
+        Some(action)
+    }
+}
+
+fn cancel(slot: &Option<ActiveAgent>) {
+    if let Some(active) = slot {
+        // A full queue already contains a cancellation request.
+        let _ = active.commands.try_send(AgentCommand::Cancel);
+    }
+}
+
+fn poll(slot: &mut Option<ActiveAgent>) -> Option<Action> {
+    let active = slot.as_mut()?;
+    let role = active.role;
+    let event = match active.events.try_recv() {
+        Ok(event) => event,
+        Err(mpsc::error::TryRecvError::Empty) => return None,
+        Err(mpsc::error::TryRecvError::Disconnected) => {
+            AgentEvent::UnconfirmedStop("Agent task stopped without a final event".into())
+        }
+    };
+    if is_final(&event) {
+        *slot = None;
+    }
+    Some(match role {
+        ProcessRole::Worker(role) => Action::Agent(role, event),
+        ProcessRole::Planner => Action::Planner(event),
+    })
+}
+
+fn is_final(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::Completed
+            | AgentEvent::Cancelled
+            | AgentEvent::Failed(_)
+            | AgentEvent::UnconfirmedStop(_)
+    )
 }
 
 fn git_head() -> Option<String> {

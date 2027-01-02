@@ -1,7 +1,9 @@
 use crate::{
-    app::{App, PromptMode},
+    app::{App, CancelTarget, PromptMode},
     consts::MAX_REVIEW_COUNT,
     event::AgentRole::{self, *},
+    input::Input,
+    planner_ui,
     queue_ui::status_badge,
     session::{AgentSession, AgentState, LogEntry},
     usage::TokenUsage,
@@ -21,9 +23,9 @@ use seigyo::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-const ACCENT: Color = Color::Cyan;
-const MUTED: Color = Color::DarkGray;
-const WARN: Color = Color::Yellow;
+pub(crate) const ACCENT: Color = Color::Cyan;
+pub(crate) const MUTED: Color = Color::DarkGray;
+pub(crate) const WARN: Color = Color::Yellow;
 const WIDE_FOOTER: u16 = 76;
 const DIAGRAM_HEIGHT: u16 = 7;
 const LOG_PREVIEW_ROWS: u16 = 2;
@@ -63,7 +65,7 @@ fn diff_label(app: &App) -> Option<&'static str> {
     })
 }
 
-fn state(session: &AgentSession) -> (String, Color) {
+pub(crate) fn state(session: &AgentSession) -> (String, Color) {
     use AgentState::*;
     match session.state {
         Idle => ("○ Idle".into(), Color::Gray),
@@ -127,7 +129,7 @@ pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
             } else {
                 "Esc Close queue"
             }
-        } else if app.busy() {
+        } else if app.cancel_choice(CancelTarget::Worker).is_some() {
             "Ctrl+C cancel · Esc quit"
         } else {
             "Ctrl+C quit · Esc quit"
@@ -160,6 +162,7 @@ pub fn draw(frame: &mut Frame, app: &App, view: &mut View) {
         Mode::Tree => tree(frame, app, view, body),
         Mode::Help | Mode::Details => details(frame, app, view, body),
         Mode::Queue => view.queue.draw(frame, app, body),
+        Mode::Planner => planner_chat(frame, app, view, body),
     }
 }
 
@@ -262,10 +265,22 @@ fn workflow_footer(app: &App, width: u16) -> Line<'static> {
 fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
     let area = keys;
     let mut actions = vec![];
-    if app.busy() {
-        actions.push("Ctrl+C Cancel");
+    let both = app.busy() && app.planner.is_running();
+    match app.cancel_choice(view.cancel_target()) {
+        // One running process needs no name, and narrow footers have little room.
+        Some(_) if area.width < 55 && !both => actions.push("Ctrl+C Cancel"),
+        Some(CancelTarget::Planner) => actions.push("Ctrl+C Cancel planner"),
+        Some(CancelTarget::Worker) => actions.push("Ctrl+C Cancel worker"),
+        None => {}
     }
-    if view.mode == Mode::Queue {
+    if view.mode == Mode::Planner {
+        actions.extend([
+            "Enter Send",
+            "Esc Back",
+            "PgUp/Dn Scroll",
+            "Ctrl+N New idea",
+        ]);
+    } else if view.mode == Mode::Queue {
         actions.extend([
             "F8 Back",
             "p Auto/Pause",
@@ -297,6 +312,8 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
             }
         } else if view.focus == Focus::Queue {
             actions.push("Enter Queue");
+        } else if view.focus == Focus::Planner {
+            actions.extend(["Enter Chat", "↑↓ Scroll", "Ctrl+N New idea"]);
         }
         if app.can_revise() {
             actions.push("F3 Revise");
@@ -353,20 +370,28 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
 }
 
 fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
-    let (lines, row, column) = wrap(&app.input.text, area.width - 2, app.input.cursor);
-    let visible_notice = app
+    let text = app.input_for(view.input_mode(app));
+    let lines = wrap(&text.text, area.width - 2, text.cursor).0.len();
+    let workflow_notice = app
         .workflow
         .visible_notice()
-        .or(app.prompt_notice.as_deref());
+        .filter(|_| !app.has_planner_notice());
+    let visible_notice = workflow_notice.or(app.prompt_notice.as_deref());
     let preview = visible_notice
         .map(|msg| wrap(msg, area.width - 13, usize::MAX).0)
         .unwrap_or_default();
+    let planner_focused = view.focus == Focus::Planner;
+    // The smallest body has one spare row. The Planner uses it only while focused.
+    let planner_only = planner_focused && area.height < 8;
     let notice = preview.len().min(if area.height < 12 { 1 } else { 2 }) as u16;
+    let notice = if planner_only { 0 } else { notice };
     let open = u16::from(view.coder.open) + u16::from(view.reviewer.open);
     // An open Coder log carries the handoff arrow on its bottom border.
     let diagram_height = DIAGRAM_HEIGHT - u16::from(view.coder.open);
     let log_height = 2 + (LOG_PREVIEW_ROWS + 1) * open;
-    let queue_height = if open > 0 {
+    let queue_height = if planner_only {
+        0
+    } else if open > 0 {
         u16::from(area.height >= 24)
     } else if app.queue.is_empty() && app.queue_message.is_none() {
         u16::from(area.height >= 6 && (notice == 0 || area.height >= 8))
@@ -377,18 +402,39 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     } else {
         u16::from(area.height >= 6 && (notice == 0 || area.height >= 8))
     };
+    let planner_active =
+        !planner_ui::is_empty(&app.planner) && area.height >= if open > 0 { 24 } else { 8 };
+    let planner_min = u16::from(planner_focused || planner_active);
     let prompt = if area.height < 10 {
         1
     } else {
         // Keep both log titles, queue strip, and the prompt borders when the draft grows.
         let room = area
             .height
-            .saturating_sub(notice + queue_height + diagram_height + log_height + 2);
-        2 + (lines.len().min(8) as u16).min(room.max(1))
+            .saturating_sub(notice + queue_height + diagram_height + log_height + planner_min + 2);
+        2 + (lines.min(8) as u16).min(room.max(1))
     };
-    let [panels, queue_area, info, input] =
-        Layout::vertical([Min(4), Length(queue_height), Length(notice), Length(prompt)])
-            .areas(area);
+    // Open logs use all spare rows. Otherwise the chat grows into them.
+    let spare = if open > 0 {
+        0
+    } else {
+        area.height
+            .saturating_sub(notice + queue_height + diagram_height + log_height + prompt)
+    };
+    let planner_height = match planner_ui::wanted_height(app, view, area.width).min(spare) {
+        0 => planner_min,
+        // A bordered pane needs three rows.
+        1 | 2 => 1,
+        height => height,
+    };
+    let [panels, queue_area, info, planner_area, input] = Layout::vertical([
+        Min(4),
+        Length(queue_height),
+        Length(notice),
+        Length(planner_height),
+        Length(prompt),
+    ])
+    .areas(area);
     let diagram = panels
         .height
         .saturating_sub(log_height)
@@ -397,8 +443,11 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     if queue_height > 0 {
         draw_queue_strip(frame, app, view, queue_area);
     }
-    if !preview.is_empty() {
-        let prefix = if app.workflow.visible_notice().is_none() {
+    if planner_height > 0 {
+        planner_ui::draw(frame, app, view, planner_area);
+    }
+    if notice > 0 {
+        let prefix = if workflow_notice.is_none() {
             " Notice "
         } else if app.busy() {
             " Findings "
@@ -414,14 +463,39 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(rows).yellow(), body);
     }
-    let focused = view.focus == Focus::Prompt;
+    let title = match (app.prompt_mode, input.width >= 38) {
+        (PromptMode::DirectQueue, true) => " Prompt [Direct Queue] · Ctrl+T ",
+        (PromptMode::DirectQueue, false) => " Prompt [Direct] ",
+        (PromptMode::Planner, true) => " Prompt [Planner] · Ctrl+T ",
+        (PromptMode::Planner, false) => " Prompt [Planner] ",
+    };
+    draw_prompt(frame, text, title, view.focus == Focus::Prompt, input);
+}
+
+fn planner_chat(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
+    let text = app.input_for(view.input_mode(app));
+    let lines = wrap(&text.text, area.width - 2, text.cursor).0.len();
+    let prompt = if area.height < 10 {
+        1
+    } else {
+        2 + (lines as u16).clamp(1, (area.height / 3).min(8))
+    };
+    let notice = app.prompt_notice.as_deref();
+    let [chat, info, input] =
+        Layout::vertical([Min(3), Length(u16::from(notice.is_some())), Length(prompt)]).areas(area);
+    planner_ui::draw(frame, app, view, chat);
+    if let Some(text) = notice {
+        frame.render_widget(
+            Line::from(clip(&format!(" {text}"), info.width)).fg(WARN),
+            info,
+        );
+    }
+    draw_prompt(frame, text, " Message Planner ", true, input);
+}
+
+fn draw_prompt(frame: &mut Frame, text: &Input, title: &str, focused: bool, input: Rect) {
+    let (lines, row, column) = wrap(&text.text, input.width - 2, text.cursor);
     let inner = if input.height >= 3 {
-        let title = match (app.prompt_mode, input.width >= 38) {
-            (PromptMode::DirectQueue, true) => " Prompt [Direct Queue] · Ctrl+T ",
-            (PromptMode::DirectQueue, false) => " Prompt [Direct] ",
-            (PromptMode::Planner, true) => " Prompt [Planner] · Ctrl+T ",
-            (PromptMode::Planner, false) => " Prompt [Planner] ",
-        };
         let block =
             Block::bordered()
                 .title(title)
@@ -672,6 +746,14 @@ fn diagram_panels(frame: &mut Frame, app: &App, view: &mut View, area: Rect, dia
 }
 
 fn agent_panel(title: &str, session: &AgentSession, area: Rect) -> Paragraph<'static> {
+    Paragraph::new(format!(
+        " {}",
+        clip(&session.activity, area.width.saturating_sub(4))
+    ))
+    .block(session_block(title, session, area.width))
+}
+
+pub(crate) fn session_block(title: &str, session: &AgentSession, width: u16) -> Block<'static> {
     let (label, color) = state(session);
     let active = session.state == AgentState::Running;
     let mut block = Block::bordered()
@@ -683,14 +765,10 @@ fn agent_panel(title: &str, session: &AgentSession, area: Rect) -> Paragraph<'st
             label.fg(color),
             format!("  {} ", session.timer.label()).fg(Color::Gray),
         ]));
-    if let Some(usage) = usage_summary(session, area.width.saturating_sub(2)) {
+    if let Some(usage) = usage_summary(session, width.saturating_sub(2)) {
         block = block.title_bottom(Line::from(usage).right_aligned().fg(Color::Gray));
     }
-    Paragraph::new(format!(
-        " {}",
-        clip(&session.activity, area.width.saturating_sub(4))
-    ))
-    .block(block)
+    block
 }
 
 fn small_agent(
@@ -896,7 +974,12 @@ fn draw_log_rows(
     draw_rows(frame, &log.rows, inner, &mut log.scroll);
 }
 
-fn draw_rows(frame: &mut Frame, rows: &[Line<'static>], area: Rect, scroll: &mut Scroll) {
+pub(crate) fn draw_rows(
+    frame: &mut Frame,
+    rows: &[Line<'static>],
+    area: Rect,
+    scroll: &mut Scroll,
+) {
     let height = area.height as usize;
     scroll.page = height.saturating_sub(1).max(1);
     scroll.max = rows.len().saturating_sub(height);
@@ -906,14 +989,15 @@ fn draw_rows(frame: &mut Frame, rows: &[Line<'static>], area: Rect, scroll: &mut
 }
 
 const HELP: &str = "Prompt
-  Enter       Enqueue (Direct Queue) or plan
+  Enter       Enqueue (Direct Queue) or message Planner
   Ctrl+T      Toggle [Direct Queue] / [Planner]
   ← →         Move cursor · Home / End jump
   ↑ ↓         Recall requests or restore draft
   Backspace / Delete   Remove character
 
 Workflow
-  Ctrl+C      Cancel active agent, quit when idle
+  Ctrl+C      Cancel planner or worker, quit when idle
+              The footer names the one it cancels
   F2          Recheck completed task with Git baseline
               Otherwise review only the current diff
   F3          Send pending findings back to coder
@@ -921,8 +1005,13 @@ Workflow
   F7          Browse, edit and assign profiles
   F8          Open task queue (pause, edit, reorder, recover)
 
+Planner (reads code, never edits)
+  Enter       Open full-size chat from the Planner pane
+  PgUp / PgDn Scroll the full-size chat
+  Ctrl+N      New idea: clear chat and draft
+
 Navigation
-  Tab / Shift+Tab   Cycle focus (Prompt, Queue, Logs)
+  Tab / Shift+Tab   Cycle focus (Prompt, Planner, Queue, Logs)
   Space       Open or hide log (up to 14 rows)
   ← / →       Close / open focused log
   Enter       Open Queue or full screen / restore log

@@ -1,5 +1,5 @@
 use crate::{
-    app::{Action, App},
+    app::{Action, App, CancelTarget, PromptMode},
     event::AgentRole,
     input::{Edit, terminal_text},
     keybindings,
@@ -14,6 +14,7 @@ use ratatui::{layout::Size, text::Line};
 pub enum Focus {
     #[default]
     Prompt,
+    Planner,
     Queue,
     Log(AgentRole),
 }
@@ -27,6 +28,7 @@ pub enum Mode {
     Details,
     Help,
     Queue,
+    Planner,
 }
 
 #[derive(Default)]
@@ -79,6 +81,13 @@ impl LogView {
         Some((self.first + index, top - self.starts[index]))
     }
 
+    pub fn reset(&mut self) {
+        *self = Self {
+            open: self.open,
+            ..Self::default()
+        };
+    }
+
     pub fn restore(&mut self) {
         let Some((entry, offset)) = self.anchor else {
             return;
@@ -103,6 +112,7 @@ pub struct View {
     pub raw: bool,
     pub coder: LogView,
     pub reviewer: LogView,
+    pub planner: LogView,
     pub details: Scroll,
     pub workspace: Workspace,
 }
@@ -111,15 +121,41 @@ impl View {
     pub fn role(&self, app: &App) -> AgentRole {
         match self.focus {
             Focus::Log(role) => role,
-            Focus::Prompt | Focus::Queue if app.reviewer.is_running() => AgentRole::Reviewer,
-            Focus::Prompt | Focus::Queue if app.coder.is_running() => AgentRole::Coder,
-            Focus::Prompt | Focus::Queue
+            Focus::Prompt | Focus::Planner | Focus::Queue if app.reviewer.is_running() => {
+                AgentRole::Reviewer
+            }
+            Focus::Prompt | Focus::Planner | Focus::Queue if app.coder.is_running() => {
+                AgentRole::Coder
+            }
+            Focus::Prompt | Focus::Planner | Focus::Queue
                 if app.reviewer.state != AgentState::Idle
                     && app.coder.state != AgentState::Failed =>
             {
                 AgentRole::Reviewer
             }
             _ => AgentRole::Coder,
+        }
+    }
+
+    /// The input that receives text, recall and Enter. The full-size chat always uses the Planner's.
+    pub fn input_mode(&self, app: &App) -> PromptMode {
+        if self.mode == Mode::Planner {
+            PromptMode::Planner
+        } else {
+            app.prompt_mode
+        }
+    }
+
+    pub fn cancel_target(&self) -> CancelTarget {
+        let planning = match self.mode {
+            Mode::Planner => true,
+            Mode::Dashboard => matches!(self.focus, Focus::Prompt | Focus::Planner),
+            _ => false,
+        };
+        if planning && self.picker.is_none() && !self.resize_warning {
+            CancelTarget::Planner
+        } else {
+            CancelTarget::Worker
         }
     }
 
@@ -194,14 +230,20 @@ impl View {
         if self.resize_warning || !Self::fits(size.width, size.height) {
             return match event {
                 Event::Key(key) => keybindings::action(key)
-                    .filter(|action| matches!(action, Action::Quit | Action::CancelOrQuit)),
+                    .filter(|action| matches!(action, Action::Quit | Action::CancelOrQuit(_))),
                 _ => None,
             };
         }
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key, app),
-            Event::Paste(text) if self.mode == Mode::Dashboard && self.focus == Focus::Prompt => {
-                Some(Action::Edit(Edit::Paste(terminal_text(&text))))
+            Event::Paste(text)
+                if self.mode == Mode::Planner
+                    || (self.mode == Mode::Dashboard && self.focus == Focus::Prompt) =>
+            {
+                Some(edit_action(
+                    self.input_mode(app),
+                    Edit::Paste(terminal_text(&text)),
+                ))
             }
             _ => None,
         }
@@ -214,7 +256,7 @@ impl View {
         use Mode::*;
         let code = key.code;
         if key.modifiers.contains(KeyModifiers::CONTROL) && code == Char('c') {
-            return keybindings::action(key);
+            return Some(Action::CancelOrQuit(self.cancel_target()));
         }
         if let Some(picker) = &mut self.picker {
             if matches!(code, Esc | F(7)) {
@@ -257,7 +299,8 @@ impl View {
             }
             return None;
         }
-        if code == F(1) || (code == Char('?') && (self.focus != Prompt || self.mode != Dashboard)) {
+        let typing = self.mode == Mode::Planner || (self.mode == Dashboard && self.focus == Prompt);
+        if code == F(1) || (code == Char('?') && !typing) {
             self.mode = if self.mode == Help { Dashboard } else { Help };
             self.details.top = Some(0);
             return None;
@@ -265,6 +308,28 @@ impl View {
         if self.mode == Help {
             self.details.key(code);
             return None;
+        }
+        let planning = typing || (self.mode == Dashboard && self.focus == Focus::Planner);
+        if planning
+            && matches!(code, Char('n' | 'N'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return Some(Action::NewIdea);
+        }
+        if self.mode == Mode::Planner && !matches!(code, F(_)) {
+            return match code {
+                PageUp | PageDown => {
+                    self.planner.key(code);
+                    None
+                }
+                Enter => {
+                    if !app.planner.is_running() {
+                        self.planner.key(End);
+                    }
+                    Some(Action::PlannerSubmitted)
+                }
+                _ => prompt_edit(key, PromptMode::Planner),
+            };
         }
         let role = self.role(app);
         match code {
@@ -303,7 +368,8 @@ impl View {
             }
             Tab | BackTab if self.mode == Dashboard => {
                 self.focus = match (self.focus, code == BackTab) {
-                    (Prompt, false) | (Log(Coder), true) => Focus::Queue,
+                    (Prompt, false) | (Focus::Queue, true) => Focus::Planner,
+                    (Focus::Planner, false) | (Log(Coder), true) => Focus::Queue,
                     (Focus::Queue, false) | (Log(Reviewer), true) => Log(Coder),
                     (Log(Coder), false) | (Prompt, true) => Log(Reviewer),
                     _ => Prompt,
@@ -314,6 +380,14 @@ impl View {
             }
             Enter if self.mode == Dashboard && self.focus == Focus::Queue => {
                 self.mode = Mode::Queue;
+            }
+            Enter if self.mode == Dashboard && self.focus == Focus::Planner => {
+                self.mode = Mode::Planner;
+            }
+            Up | Down | PageUp | PageDown | Home | End
+                if self.mode == Dashboard && self.focus == Focus::Planner =>
+            {
+                self.planner.key(code);
             }
             Char(' ') | Left | Right if self.mode == Dashboard && matches!(self.focus, Log(_)) => {
                 let log = self.log_mut(role);
@@ -337,29 +411,45 @@ impl View {
             }
             _ if self.focus != Prompt => {}
             Enter => {
-                if app.input.text().trim().is_empty() {
+                if app.input_for(app.prompt_mode).text().trim().is_empty() {
                     return None;
                 }
-                if !app.busy() {
+                if app.prompt_mode == PromptMode::Planner {
+                    if !app.planner.is_running() {
+                        self.planner.key(End);
+                    }
+                } else if !app.busy() {
                     self.coder.key(End);
                     self.reviewer.key(End);
                 }
                 return keybindings::action(key);
             }
-            _ if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                return match code {
-                    Left | Right | Up | Down | Home | End | Delete => {
-                        Some(Action::Edit(Edit::Navigate(code)))
-                    }
-                    Char(_) | Backspace => keybindings::action(key),
-                    _ => None,
-                };
-            }
-            _ => {}
+            _ => return prompt_edit(key, app.prompt_mode),
         }
         None
     }
+}
+
+fn edit_action(mode: PromptMode, edit: Edit) -> Action {
+    match mode {
+        PromptMode::DirectQueue => Action::Edit(edit),
+        PromptMode::Planner => Action::PlannerEdit(edit),
+    }
+}
+
+fn prompt_edit(key: KeyEvent, mode: PromptMode) -> Option<Action> {
+    use KeyCode::*;
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
+    }
+    let edit = match key.code {
+        Left | Right | Up | Down | Home | End | Delete => Edit::Navigate(key.code),
+        Char(c) => Edit::Insert(c),
+        Backspace => Edit::Backspace,
+        _ => return None,
+    };
+    Some(edit_action(mode, edit))
 }

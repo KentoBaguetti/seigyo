@@ -9,15 +9,24 @@ use seigyo::{
 use std::sync::Arc;
 
 use crate::{
-    event::{AgentEvent, AgentRequest, AgentRole},
+    event::{AgentEvent, AgentRequest, AgentRole, PlannerRequest},
     input::{Edit, Input},
+    planner::PlannerSession,
     session::{AgentSession, AgentState, LogEntry, Timer},
     usage::TokenUsage,
     workflow::{ReviewScope, Workflow, WorkflowStatus},
 };
 
-pub const PLANNER_PLACEHOLDER_NOTICE: &str =
-    "Planner coming in next phase — switch to Direct Queue (Ctrl+T)";
+pub const PLANNER_BUSY_NOTICE: &str = "Planner is still working. Your text is kept.";
+pub const PLANNER_CLEANUP_NOTICE: &str = "Waiting for old Planner processes to stop.";
+pub const PLANNER_TOO_LONG_NOTICE: &str = "Message and draft are too long. Your text is kept.";
+
+/// The process that Ctrl+C stops first. The other one is the fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelTarget {
+    Planner,
+    Worker,
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PromptMode {
@@ -132,12 +141,16 @@ pub enum Action {
     ResumeQueue,
     TogglePromptMode,
     Edit(Edit),
+    PlannerEdit(Edit),
     Agent(AgentRole, AgentEvent),
+    Planner(AgentEvent),
+    PlannerSubmitted,
+    NewIdea,
     PromptSubmitted,
     BaselineCaptured(Option<String>),
     ManualReview,
     ManualRevision,
-    CancelOrQuit,
+    CancelOrQuit(CancelTarget),
     Quit,
 }
 
@@ -153,6 +166,8 @@ pub enum Effect {
         profile: Arc<LaunchProfile>,
     },
     CancelAgent,
+    StartPlanner(PlannerRequest),
+    CancelPlanner,
 }
 
 enum PendingQueueAction {
@@ -200,7 +215,10 @@ pub struct App {
     worker_stop_unconfirmed: bool,
     pub coder: AgentSession,
     pub reviewer: AgentSession,
+    pub planner: PlannerSession,
+    /// The Direct Queue text. The Planner has its own, so neither can submit the other's text.
     pub input: Input,
+    pub planner_input: Input,
     pub workflow: Workflow,
     pub session_tokens: TokenUsage,
     pub timer: Timer,
@@ -253,7 +271,9 @@ impl App {
             worker_stop_unconfirmed: false,
             coder: AgentSession::new(),
             reviewer: AgentSession::new(),
+            planner: PlannerSession::new(),
             input: Input::default(),
+            planner_input: Input::default(),
             workflow: Workflow::default(),
             session_tokens: TokenUsage::default(),
             timer: Timer::default(),
@@ -279,11 +299,21 @@ impl App {
             .filter(|id| self.assignments.registry().get(id).is_none())
     }
 
+    /// Reports worker activity only. The Planner never blocks the queue or a review.
     pub fn busy(&self) -> bool {
         self.coder.is_running()
             || self.reviewer.is_running()
             || self.workflow.awaiting_baseline
             || self.pending_launch.is_some()
+    }
+
+    pub fn cancel_choice(&self, preferred: CancelTarget) -> Option<CancelTarget> {
+        match (preferred, self.planner.is_running(), self.busy()) {
+            (_, false, false) => None,
+            (_, true, false) => Some(CancelTarget::Planner),
+            (_, false, true) => Some(CancelTarget::Worker),
+            (_, true, true) => Some(preferred),
+        }
     }
 
     pub fn can_revise(&self) -> bool {
@@ -349,6 +379,10 @@ impl App {
                 }
                 next?
             }
+            Action::Planner(event) => {
+                self.planner_event(event);
+                return None;
+            }
             Action::QueueResult(result) => return self.handle_queue_result(result),
             Action::ResumeQueue => return self.try_dequeue(),
             Action::ProjectDefaultSaved(role, id, result) => {
@@ -400,8 +434,20 @@ impl App {
                 self.input.update(edit);
                 return None;
             }
-            Action::CancelOrQuit if busy => return Some(Effect::CancelAgent),
-            Action::CancelOrQuit | Action::Quit => {
+            Action::PlannerEdit(edit) => {
+                self.prompt_notice = None;
+                self.planner_input.update(edit);
+                return None;
+            }
+            Action::CancelOrQuit(target) => match self.cancel_choice(target) {
+                Some(CancelTarget::Planner) => return Some(Effect::CancelPlanner),
+                Some(CancelTarget::Worker) => return Some(Effect::CancelAgent),
+                None => {
+                    self.should_quit = true;
+                    return None;
+                }
+            },
+            Action::Quit => {
                 self.should_quit = true;
                 return None;
             }
@@ -410,6 +456,15 @@ impl App {
             }
             Action::ManualReview | Action::ManualRevision if busy => {
                 return None;
+            }
+            Action::PlannerSubmitted => return self.submit_to_planner(),
+            Action::NewIdea => {
+                self.clear_planner_notice();
+                let cancel = self.planner.new_idea();
+                if self.planner.cleanup_pending() {
+                    self.prompt_notice = Some(PLANNER_CLEANUP_NOTICE.into());
+                }
+                return cancel.then_some(Effect::CancelPlanner);
             }
             Action::PromptSubmitted => {
                 return self.handle_prompt_submitted();
@@ -592,8 +647,7 @@ impl App {
 
     fn handle_prompt_submitted(&mut self) -> Option<Effect> {
         if self.prompt_mode == PromptMode::Planner {
-            self.prompt_notice = Some(PLANNER_PLACEHOLDER_NOTICE.into());
-            return None;
+            return self.submit_to_planner();
         }
         self.prompt_notice = None;
         if self.input.text().trim().is_empty() {
@@ -619,6 +673,63 @@ impl App {
             return Some(Effect::Skills(job));
         }
         self.finish_direct_enqueue(coder_id, reviewer_id)
+    }
+
+    fn submit_to_planner(&mut self) -> Option<Effect> {
+        self.prompt_notice = None;
+        if self.planner_input.text().trim().is_empty() {
+            return None;
+        }
+        let blocked = if self.planner.is_running() {
+            Some(PLANNER_BUSY_NOTICE)
+        } else if self.planner.cleanup_pending() {
+            Some(PLANNER_CLEANUP_NOTICE)
+        } else {
+            None
+        };
+        if let Some(notice) = blocked {
+            self.prompt_notice = Some(notice.into());
+            return None;
+        }
+        let Some(request) = self.planner.start_turn(self.planner_input.text()) else {
+            self.prompt_notice = Some(PLANNER_TOO_LONG_NOTICE.into());
+            return None;
+        };
+        self.planner_input.take();
+        Some(Effect::StartPlanner(request))
+    }
+
+    /// Planner events must not change the workflow, the queue, or the worker stop guard.
+    fn planner_event(&mut self, event: AgentEvent) {
+        if let AgentEvent::TokensUsed(usage) = event {
+            self.session_tokens += usage;
+        }
+        let coder = &self.assignments.selected(AgentRole::Coder).0.id;
+        let reviewer = &self.assignments.selected(AgentRole::Reviewer).0.id;
+        self.planner.handle_event(event, (coder, reviewer));
+        if !self.planner.is_running() && !self.planner.cleanup_pending() {
+            self.clear_planner_notice();
+        }
+    }
+
+    fn clear_planner_notice(&mut self) {
+        if self.has_planner_notice() {
+            self.prompt_notice = None;
+        }
+    }
+
+    pub fn has_planner_notice(&self) -> bool {
+        matches!(
+            self.prompt_notice.as_deref(),
+            Some(PLANNER_BUSY_NOTICE | PLANNER_CLEANUP_NOTICE | PLANNER_TOO_LONG_NOTICE)
+        )
+    }
+
+    pub fn input_for(&self, mode: PromptMode) -> &Input {
+        match mode {
+            PromptMode::DirectQueue => &self.input,
+            PromptMode::Planner => &self.planner_input,
+        }
     }
 
     fn finish_direct_enqueue(&mut self, coder_id: String, reviewer_id: String) -> Option<Effect> {

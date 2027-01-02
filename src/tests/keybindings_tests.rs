@@ -7,7 +7,7 @@ fn press(code: KeyCode) -> Option<Action> {
 #[test]
 fn control_c_is_distinct_from_typing_c() {
     let cancel = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert!(matches!(action(cancel), Some(Action::CancelOrQuit)));
+    assert!(matches!(action(cancel), Some(Action::CancelOrQuit(_))));
     assert!(matches!(
         press(KeyCode::Char('c')),
         Some(Action::Edit(Edit::Insert('c')))
