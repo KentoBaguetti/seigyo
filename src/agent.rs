@@ -1,7 +1,6 @@
 use std::{
     io,
     process::Stdio,
-    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -14,15 +13,12 @@ use tokio::{
 
 use crate::{
     codex,
-    defunct::only_defunct_members_remain,
     event::{AgentCommand, AgentEvent, AgentRequest, PlannerRequest, ProcessRole},
+    process_group::{self, ProcessGroup, StopRule},
     usage::{CpuSampler, snapshot},
 };
 
 type Events = Sender<AgentEvent>;
-
-/// Holds the process group ID after a launch, so the runtime can retry a failed cleanup.
-pub type ProcessGroup = Arc<OnceLock<u32>>;
 
 fn launch_args(request: AgentRequest, profile: &crate::launch::LaunchProfile) -> Vec<String> {
     let mut prompt = String::new();
@@ -48,32 +44,24 @@ pub async fn run_agent(
     rx: Receiver<AgentCommand>,
     request: AgentRequest,
     profile: std::sync::Arc<crate::launch::LaunchProfile>,
+    group: ProcessGroup,
 ) {
     let mut command = Command::new("codex");
     let role = request.role;
     command.args(launch_args(request, &profile));
-    run_process(command, tx, rx, role).await;
+    run_tracked(command, tx, rx, role.into(), group, None).await;
 }
 
 pub async fn run_planner(
     tx: Events,
     rx: Receiver<AgentCommand>,
     request: PlannerRequest,
-    pgid: ProcessGroup,
+    group: ProcessGroup,
 ) {
     let mut command = Command::new("codex");
     command.args(codex::planner_args());
     let input = Some(request.prompt);
-    run_tracked(command, tx, rx, ProcessRole::Planner, pgid, input).await;
-}
-
-pub(crate) async fn run_process(
-    command: Command,
-    tx: Events,
-    rx: Receiver<AgentCommand>,
-    role: impl Into<ProcessRole>,
-) {
-    run_tracked(command, tx, rx, role.into(), ProcessGroup::default(), None).await;
+    run_tracked(command, tx, rx, ProcessRole::Planner, group, input).await;
 }
 
 pub(crate) async fn run_tracked(
@@ -81,7 +69,7 @@ pub(crate) async fn run_tracked(
     tx: Events,
     mut rx: Receiver<AgentCommand>,
     role: ProcessRole,
-    pgid: ProcessGroup,
+    group: ProcessGroup,
     input: Option<String>,
 ) {
     let lone_hyphen = command
@@ -110,16 +98,16 @@ pub(crate) async fn run_tracked(
     };
 
     let pid = child.id().expect("new child has a process ID");
-    let _ = pgid.set(pid);
+    group.started(pid);
     let mut stdin = child.stdin.take();
     // A worker prompt of `-` alone must reach Codex as text.
     if input.is_none()
         && let Some(mut stdin) = stdin.take()
         && let Err(error) = stdin.write_all(b"-").await
     {
-        signal_process_group_kill(pid).await;
+        process_group::signal_kill(pid).await;
         let _ = child.kill().await;
-        let event = if confirm_process_group_stopped(pid, role).await {
+        let event = if group.confirm_stopped(stop_rule(role)).await {
             failed(error)
         } else {
             unconfirmed_stop(role, pid)
@@ -134,11 +122,8 @@ pub(crate) async fn run_tracked(
     let result = tokio::select! {
         // The child can close stdout before exiting.
         Some(AgentCommand::Cancel) = rx.recv() => Err(AgentEvent::Cancelled),
-        () = sample_loop(&tx, pid) => {
-            signal_process_group_kill(pid).await;
-            let _ = child.kill().await;
-            return;
-        }
+        // The runtime dropped its receiver. Nobody reads the result, but the group must stop.
+        () = sample_loop(&tx, pid) => Err(AgentEvent::Cancelled),
         result = async {
             tokio::try_join!(
                 async { child.wait().await.map_err(failed) },
@@ -162,17 +147,17 @@ pub(crate) async fn run_tracked(
             AgentEvent::Failed(format!("Codex exited with status: {status}")),
         ),
         Err(AgentEvent::Cancelled) => {
-            signal_process_group_kill(pid).await;
+            process_group::signal_kill(pid).await;
             let _ = child.kill().await;
             (None, AgentEvent::Cancelled)
         }
         Err(event) => {
-            signal_process_group_kill(pid).await;
+            process_group::signal_kill(pid).await;
             let _ = child.kill().await;
             (None, event)
         }
     };
-    let event = if confirm_process_group_stopped(pid, role).await {
+    let event = if group.confirm_stopped(stop_rule(role)).await {
         if let Some(message) = message {
             let _ = tx.send(message).await;
         }
@@ -183,69 +168,12 @@ pub(crate) async fn run_tracked(
     let _ = tx.send(event).await;
 }
 
-#[cfg(unix)]
-async fn signal_process_group_kill(pgid: u32) {
-    let _ = Command::new("/bin/kill")
-        .env("LC_ALL", "C")
-        .args(["-s", "KILL", "--", &format!("-{pgid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-}
-
-#[cfg(not(unix))]
-async fn signal_process_group_kill(_pgid: u32) {}
-
-#[cfg(unix)]
-pub(crate) async fn process_group_is_gone(pgid: u32) -> bool {
-    let Ok(output) = Command::new("/bin/kill")
-        .env("LC_ALL", "C")
-        .args(["-s", "0", "--", &format!("-{pgid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-    else {
-        return false;
-    };
-    if output.status.success() {
-        return false;
+/// The queue can start another task after a worker stops, so its group must be gone.
+pub fn stop_rule(role: ProcessRole) -> StopRule {
+    match role {
+        ProcessRole::Worker(_) => StopRule::Gone,
+        ProcessRole::Planner => StopRule::NothingCanRun,
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    stderr.contains("No such process")
-}
-
-#[cfg(not(unix))]
-pub(crate) async fn process_group_is_gone(_pgid: u32) -> bool {
-    true
-}
-
-/// Retries until no process in the Planner group can run. The caller sets any time limit.
-pub async fn clean_up_planner_group(pgid: u32) {
-    while !confirm_process_group_stopped(pgid, ProcessRole::Planner).await {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
-/// A worker group must be gone. A Planner group can also hold defunct processes, because they
-/// cannot run and only their parent can remove them.
-async fn confirm_process_group_stopped(pgid: u32, role: ProcessRole) -> bool {
-    if process_group_is_gone(pgid).await {
-        return true;
-    }
-    for _ in 0..80 {
-        signal_process_group_kill(pgid).await;
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        if process_group_is_gone(pgid).await
-            || (role == ProcessRole::Planner && only_defunct_members_remain(pgid).await)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn unconfirmed_stop(role: ProcessRole, pgid: u32) -> AgentEvent {

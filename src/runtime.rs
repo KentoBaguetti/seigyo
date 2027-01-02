@@ -1,28 +1,50 @@
-use seigyo::queue_store::{QueueOwner, QueueStore, QueueStoreError, WorkerStoppedConfirmation};
+use seigyo::{
+    queue::TaskQueue,
+    queue_store::{
+        ActiveRun, QueueOwner, QueueStore, QueueStoreError, RunOutcome, WorkerStoppedConfirmation,
+    },
+};
 use std::{thread, time::Duration};
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
 use crate::{
-    agent::{self, ProcessGroup},
+    agent,
     app::{Action, Effect, QueueEffect, QueueResult},
     event::{AgentCommand, AgentEvent, AgentRequest, PlannerRequest, ProcessRole},
+    process_group::{GroupGuard, ProcessGroup, StopRule},
+    watchdog::WatchdogHandle,
 };
 
 const FINISH_RETRY_ATTEMPTS: usize = 5;
 const FINISH_RETRY_DELAY: Duration = Duration::from_millis(20);
+const WATCHDOG_EXIT_LIMIT: Duration = Duration::from_millis(500);
+const INTERRUPTED: &str = "Interrupted when Seigyo exited";
 
 #[derive(Default)]
 pub struct Runtime {
     active: Option<ActiveAgent>,
     planner: Option<ActiveAgent>,
-    planner_cleanup: Option<PlannerCleanup>,
+    planner_cleanup: Option<Cleanup>,
+    /// Worker stops without confirmation. They block the queue update at shutdown.
+    worker_cleanups: Vec<Cleanup>,
     poll_planner_first: bool,
-    setup: Option<(
-        tokio::sync::oneshot::Receiver<crate::skills::Report>,
-        JoinHandle<()>,
-    )>,
+    setup: Option<Setup>,
     queue_store: Option<QueueStore>,
     queue_owner: Option<QueueOwner>,
+    /// A finished run whose save failed. Shutdown must not replace its real outcome.
+    unsaved_outcome: Option<(ActiveRun, RunOutcome)>,
+    watchdog: WatchdogHandle,
+}
+
+struct Setup {
+    report: tokio::sync::oneshot::Receiver<crate::skills::Report>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct ActiveAgent {
@@ -30,30 +52,31 @@ struct ActiveAgent {
     commands: mpsc::Sender<AgentCommand>,
     events: mpsc::Receiver<AgentEvent>,
     task: JoinHandle<()>,
-    pgid: ProcessGroup,
+    group: GroupGuard,
 }
 
-/// Retries an unconfirmed Planner stop. It blocks new Planner turns, never the worker or queue.
-/// Its task is the only owner that signals the old process group.
-struct PlannerCleanup {
+/// Retries an unconfirmed stop. Its task is the only owner that signals the old process group.
+/// A Planner cleanup blocks new Planner turns, never the worker or queue.
+struct Cleanup {
     task: JoinHandle<()>,
 }
 
-impl PlannerCleanup {
-    fn start(pgid: Option<u32>) -> Self {
-        let task = tokio::spawn(async move {
-            // No ID means that no process started.
-            if let Some(pgid) = pgid {
-                agent::clean_up_planner_group(pgid).await;
-            }
-        });
+impl Cleanup {
+    fn start(group: ProcessGroup, rule: StopRule) -> Self {
+        let task = tokio::spawn(async move { group.clean_up(rule).await });
         Self { task }
     }
 }
 
-impl Drop for PlannerCleanup {
+impl Drop for Cleanup {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+impl ActiveAgent {
+    fn start_cleanup(&mut self) -> Cleanup {
+        Cleanup::start(self.group.hand_over(), agent::stop_rule(self.role))
     }
 }
 
@@ -71,20 +94,23 @@ impl Runtime {
         }
     }
 
+    pub fn with_watchdog(mut self, watchdog: WatchdogHandle) -> Self {
+        self.watchdog = watchdog;
+        self
+    }
+
     pub fn execute(&mut self, effect: Effect) -> Option<Action> {
         match effect {
             Effect::Skills(job) => {
-                if let Some((_, task)) = self.setup.take() {
-                    task.abort();
-                }
+                self.setup = None;
                 if job == crate::skills::Job::Cancel {
                     return Some(Action::ResumeQueue);
                 }
-                let (tx, rx) = tokio::sync::oneshot::channel();
+                let (tx, report) = tokio::sync::oneshot::channel();
                 let task = tokio::spawn(async move {
                     let _ = tx.send(crate::skills::execute(job).await);
                 });
-                self.setup = Some((rx, task));
+                self.setup = Some(Setup { report, task });
             }
             Effect::SaveProjectDefault(settings, role, id) => {
                 let result = settings.try_write_default(role, &id);
@@ -155,38 +181,47 @@ impl Runtime {
                 QueueResult::RunSaved(result)
             }
             QueueEffect::FinishRun(run, outcome) => {
-                if self.active.is_some() {
-                    return QueueResult::RunFinished(Err(std::io::Error::other(
-                        "Worker process is still active.",
-                    )
-                    .into()));
-                }
-                let mut result = Err(QueueStoreError::OwnershipLost);
-                for attempt in 0..FINISH_RETRY_ATTEMPTS {
-                    result = match self.queue_owner.as_mut() {
-                        Some(owner) => owner.try_finish_run(
-                            &run,
-                            outcome.clone(),
-                            WorkerStoppedConfirmation::confirmed(),
-                        ),
-                        None => Err(QueueStoreError::OwnershipLost),
-                    };
-                    if !matches!(&result, Err(error) if error.is_would_block())
-                        || attempt + 1 == FINISH_RETRY_ATTEMPTS
-                    {
-                        break;
-                    }
-                    thread::sleep(FINISH_RETRY_DELAY);
-                }
-                if matches!(&result, Err(error) if error.is_ownership_lost()) {
-                    self.queue_owner = None;
-                }
+                let result = if self.active.is_some() {
+                    Err(std::io::Error::other("Worker process is still active.").into())
+                } else {
+                    self.finish_run(&run, &outcome)
+                };
+                self.unsaved_outcome = result.is_err().then_some((run, outcome));
                 QueueResult::RunFinished(result)
             }
             QueueEffect::RecoverRun(run) => QueueResult::RunRecovered(
                 store.try_recover_interrupted_run(&run, WorkerStoppedConfirmation::confirmed()),
             ),
         }
+    }
+
+    /// Call it only after the worker stopped.
+    fn finish_run(
+        &mut self,
+        run: &ActiveRun,
+        outcome: &RunOutcome,
+    ) -> Result<TaskQueue, QueueStoreError> {
+        let mut result = Err(QueueStoreError::OwnershipLost);
+        for attempt in 0..FINISH_RETRY_ATTEMPTS {
+            result = match self.queue_owner.as_mut() {
+                Some(owner) => owner.try_finish_run(
+                    run,
+                    outcome.clone(),
+                    WorkerStoppedConfirmation::confirmed(),
+                ),
+                None => Err(QueueStoreError::OwnershipLost),
+            };
+            if !matches!(&result, Err(error) if error.is_would_block())
+                || attempt + 1 == FINISH_RETRY_ATTEMPTS
+            {
+                break;
+            }
+            thread::sleep(FINISH_RETRY_DELAY);
+        }
+        if matches!(&result, Err(error) if error.is_ownership_lost()) {
+            self.queue_owner = None;
+        }
+        result
     }
 
     fn start(
@@ -198,13 +233,14 @@ impl Runtime {
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
         let role = request.role.into();
-        let task = tokio::spawn(agent::run_agent(tx, rx, request, profile));
+        let group = ProcessGroup::new(self.watchdog.clone());
+        let task = tokio::spawn(agent::run_agent(tx, rx, request, profile, group.clone()));
         self.active = Some(ActiveAgent {
             role,
             commands,
             events,
             task,
-            pgid: ProcessGroup::default(),
+            group: GroupGuard::new(group),
         });
     }
 
@@ -212,14 +248,14 @@ impl Runtime {
         debug_assert!(self.planner.is_none() && self.planner_cleanup.is_none());
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
-        let pgid = ProcessGroup::default();
-        let task = tokio::spawn(agent::run_planner(tx, rx, request, pgid.clone()));
+        let group = ProcessGroup::new(self.watchdog.clone());
+        let task = tokio::spawn(agent::run_planner(tx, rx, request, group.clone()));
         self.planner = Some(ActiveAgent {
             role: ProcessRole::Planner,
             commands,
             events,
             task,
-            pgid,
+            group: GroupGuard::new(group),
         });
     }
 
@@ -237,13 +273,13 @@ impl Runtime {
         debug_assert!(slot.is_none());
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
-        let pgid = ProcessGroup::default();
+        let group = ProcessGroup::new(self.watchdog.clone());
         let task = tokio::spawn(agent::run_tracked(
             command,
             tx,
             rx,
             role,
-            pgid.clone(),
+            group.clone(),
             None,
         ));
         *slot = Some(ActiveAgent {
@@ -251,45 +287,66 @@ impl Runtime {
             commands,
             events,
             task,
-            pgid,
+            group: GroupGuard::new(group),
         });
     }
 
-    /// Stops the Planner process group before Seigyo exits. Dropping the slot alone would kill
-    /// only the direct child.
-    pub async fn stop_planner(&mut self, limit: Duration) {
+    /// Stops every process group before Seigyo exits, then records the interrupted queue run.
+    /// The watchdog stops any group that outlives the limit.
+    pub async fn stop_all(&mut self, limit: Duration) {
+        cancel(&self.active);
         cancel(&self.planner);
-        let planner = self.planner.take();
-        let mut cleanup = self.planner_cleanup.take();
-        let _ = timeout(limit, async {
+        let worker = self.active.take();
+        let mut planner = self.planner.take();
+        if self.planner_cleanup.is_some()
+            && let Some(mut planner) = planner.take()
+        {
             // Never signal again for an existing cleanup. The system can reuse its group ID.
-            if cleanup.is_none()
-                && let Some(mut planner) = planner
-            {
-                // Keep receiving so that a full channel cannot block the final event.
-                loop {
-                    match planner.events.recv().await {
-                        Some(AgentEvent::UnconfirmedStop(_)) | None => {
-                            let pgid = planner.pgid.get().copied();
-                            cleanup = Some(PlannerCleanup::start(pgid));
-                            break;
-                        }
-                        Some(event) if is_final(&event) => break,
-                        Some(_) => {}
-                    }
+            planner.group.hand_over();
+        }
+        let mut setup = self.setup.take();
+        let watchdog = self.watchdog.clone();
+        let (worker_stopped, ..) = tokio::join!(
+            timeout(
+                limit,
+                stop(worker, std::mem::take(&mut self.worker_cleanups))
+            ),
+            timeout(limit, stop(planner, self.planner_cleanup.take())),
+            timeout(limit, async {
+                if let Some(setup) = &mut setup {
+                    // The dropped task kills its group, and its guard confirms the stop.
+                    setup.task.abort();
+                    let _ = (&mut setup.task).await;
                 }
-            }
-            if let Some(cleanup) = &mut cleanup {
-                let _ = (&mut cleanup.task).await;
-            }
-        })
-        .await;
+                while !watchdog.is_idle() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }),
+        );
+        // Without confirmation the run stays active, so F8 asks for recovery at the next start.
+        if worker_stopped.is_ok() {
+            self.finish_interrupted_run();
+        }
+        self.watchdog.close(WATCHDOG_EXIT_LIMIT).await;
+    }
+
+    fn finish_interrupted_run(&mut self) {
+        let Some(run) = self.queue_owner.as_ref().and_then(|o| o.active_run()) else {
+            return;
+        };
+        let run = run.clone();
+        let outcome = match self.unsaved_outcome.take() {
+            Some((finished, outcome)) if finished == run => outcome,
+            _ => RunOutcome::NeedsAttention(Some(INTERRUPTED.into())),
+        };
+        // If the save fails, the run stays active and F8 recovery covers it.
+        let _ = self.finish_run(&run, &outcome);
     }
 
     pub fn next_action(&mut self) -> Option<Action> {
-        if let Some((rx, _)) = &mut self.setup {
+        if let Some(setup) = &mut self.setup {
             use tokio::sync::oneshot::error::TryRecvError;
-            match rx.try_recv() {
+            match setup.report.try_recv() {
                 Ok(report) => {
                     self.setup = None;
                     return Some(Action::Skills(crate::skills::Action::Report(report)));
@@ -306,10 +363,17 @@ impl Runtime {
         // Alternate the first slot so that a busy process cannot delay the other one.
         self.poll_planner_first = !self.poll_planner_first;
         if self.poll_planner_first {
-            self.poll_planner().or_else(|| poll(&mut self.active))
+            self.poll_planner().or_else(|| self.poll_worker())
         } else {
-            poll(&mut self.active).or_else(|| self.poll_planner())
+            self.poll_worker().or_else(|| self.poll_planner())
         }
+    }
+
+    fn poll_worker(&mut self) -> Option<Action> {
+        self.worker_cleanups.retain(|c| !c.task.is_finished());
+        let (action, cleanup) = poll(&mut self.active)?;
+        self.worker_cleanups.extend(cleanup);
+        Some(action)
     }
 
     fn poll_planner(&mut self) -> Option<Action> {
@@ -320,12 +384,33 @@ impl Runtime {
             self.planner_cleanup = None;
             return Some(Action::Planner(AgentEvent::StopConfirmed));
         }
-        let pgid = self.planner.as_ref()?.pgid.clone();
-        let action = poll(&mut self.planner)?;
-        if matches!(action, Action::Planner(AgentEvent::UnconfirmedStop(_))) {
-            self.planner_cleanup = Some(PlannerCleanup::start(pgid.get().copied()));
-        }
+        let (action, cleanup) = poll(&mut self.planner)?;
+        self.planner_cleanup = cleanup;
         Some(action)
+    }
+}
+
+/// Returns only after a confirmed stop. The caller sets the time limit.
+async fn stop(agent: Option<ActiveAgent>, cleanups: impl IntoIterator<Item = Cleanup>) {
+    let mut cleanups: Vec<_> = cleanups.into_iter().collect();
+    if let Some(mut agent) = agent {
+        // Keep receiving so that a full channel cannot block the final event.
+        loop {
+            match agent.events.recv().await {
+                Some(AgentEvent::UnconfirmedStop(_)) | None => {
+                    cleanups.push(agent.start_cleanup());
+                    break;
+                }
+                Some(event) if is_final(&event) => {
+                    agent.group.hand_over();
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    for cleanup in &mut cleanups {
+        let _ = (&mut cleanup.task).await;
     }
 }
 
@@ -336,7 +421,8 @@ fn cancel(slot: &Option<ActiveAgent>) {
     }
 }
 
-fn poll(slot: &mut Option<ActiveAgent>) -> Option<Action> {
+/// Also returns a cleanup if the process stopped without confirmation.
+fn poll(slot: &mut Option<ActiveAgent>) -> Option<(Action, Option<Cleanup>)> {
     let active = slot.as_mut()?;
     let role = active.role;
     let event = match active.events.try_recv() {
@@ -346,13 +432,19 @@ fn poll(slot: &mut Option<ActiveAgent>) -> Option<Action> {
             AgentEvent::UnconfirmedStop("Agent task stopped without a final event".into())
         }
     };
+    let mut cleanup = None;
+    if matches!(event, AgentEvent::UnconfirmedStop(_)) {
+        cleanup = Some(active.start_cleanup());
+    }
     if is_final(&event) {
+        active.group.hand_over();
         *slot = None;
     }
-    Some(match role {
+    let action = match role {
         ProcessRole::Worker(role) => Action::Agent(role, event),
         ProcessRole::Planner => Action::Planner(event),
-    })
+    };
+    Some((action, cleanup))
 }
 
 fn is_final(event: &AgentEvent) -> bool {

@@ -2,6 +2,15 @@ use super::*;
 use crate::event::AgentRole;
 use tokio::{sync::mpsc, time::timeout};
 
+async fn run_process(
+    command: Command,
+    tx: Events,
+    rx: Receiver<AgentCommand>,
+    role: impl Into<ProcessRole>,
+) {
+    run_tracked(command, tx, rx, role.into(), ProcessGroup::default(), None).await;
+}
+
 async fn reviewer(script: &str, cancel: bool) -> Vec<AgentEvent> {
     agent(AgentRole::Reviewer, script, cancel).await
 }

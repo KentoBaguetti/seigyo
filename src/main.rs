@@ -11,6 +11,7 @@ mod launch;
 mod picker;
 mod planner;
 mod planner_ui;
+mod process_group;
 mod queue_ui;
 mod runtime;
 mod session;
@@ -18,12 +19,14 @@ mod skills;
 mod ui;
 mod usage;
 mod view;
+mod watchdog;
 mod workflow;
 mod workspace;
 use view::View;
 
 use crate::app::{Action, App, QueueOwnershipState};
 use crate::runtime::Runtime;
+use crate::watchdog::WatchdogHandle;
 use crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste, Event},
     execute,
@@ -47,8 +50,19 @@ use std::{
 // Process-group confirmation retries for about two seconds before it gives up.
 const STOP_LIMIT: Duration = Duration::from_secs(3);
 
+fn main() -> io::Result<()> {
+    // The watchdog must never touch the terminal.
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == watchdog::INTERNAL_ARG)
+    {
+        return watchdog::run();
+    }
+    run_tui()
+}
+
 #[tokio::main]
-async fn main() -> io::Result<()> {
+async fn run_tui() -> io::Result<()> {
     let mut terminal = ratatui::init();
     let result = match execute!(io::stdout(), EnableBracketedPaste) {
         Ok(()) => run(&mut terminal).await,
@@ -153,9 +167,16 @@ fn startup(home: Option<&Path>, cwd: &Path) -> (App, Option<QueueStore>) {
 async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let (mut app, queue_store) = startup(env::home_dir().as_deref(), Path::new("."));
     let terminate = termination_flag()?;
-    let mut runtime = Runtime::with_queue_store(queue_store);
+    let watchdog = env::current_exe().and_then(|path| WatchdogHandle::spawn(&path));
+    let watchdog = watchdog.unwrap_or_else(|error| {
+        app.coder.log(&format!(
+            "! Cannot start the process watchdog: {error}. Codex can keep running if Seigyo is killed."
+        ));
+        WatchdogHandle::default()
+    });
+    let mut runtime = Runtime::with_queue_store(queue_store).with_watchdog(watchdog);
     let result = event_loop(terminal, &mut app, &mut runtime, &terminate);
-    runtime.stop_planner(STOP_LIMIT).await;
+    runtime.stop_all(STOP_LIMIT).await;
     result
 }
 
