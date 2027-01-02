@@ -25,17 +25,27 @@ use view::View;
 use crate::app::{Action, App, QueueOwnershipState};
 use crate::runtime::Runtime;
 use crossterm::{
-    event::{DisableBracketedPaste, EnableBracketedPaste},
+    event::{DisableBracketedPaste, EnableBracketedPaste, Event},
     execute,
 };
 use seigyo::{
     assignments::Assignments, profiles::Registry, queue::TaskQueue, queue_store::QueueStore,
     settings::ProjectSettings,
 };
-use std::{env, io, path::Path, time::Duration};
+use std::{
+    env, io,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::Duration,
+};
 
 // Process-group confirmation retries for about two seconds before it gives up.
-const PLANNER_STOP_LIMIT: Duration = Duration::from_secs(3);
+const STOP_LIMIT: Duration = Duration::from_secs(3);
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -45,7 +55,11 @@ async fn main() -> io::Result<()> {
         Err(error) => Err(error),
     };
     let _ = execute!(io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
+    // These can fail only if the terminal is gone. Both `ratatui::restore` and a dropped
+    // `Terminal` then print the error to that same terminal, which panics.
+    if ratatui::try_restore().is_err() {
+        std::mem::forget(terminal);
+    }
     result
 }
 
@@ -138,22 +152,64 @@ fn startup(home: Option<&Path>, cwd: &Path) -> (App, Option<QueueStore>) {
 
 async fn run(terminal: &mut ratatui::DefaultTerminal) -> io::Result<()> {
     let (mut app, queue_store) = startup(env::home_dir().as_deref(), Path::new("."));
+    let terminate = termination_flag()?;
     let mut runtime = Runtime::with_queue_store(queue_store);
-    let result = event_loop(terminal, &mut app, &mut runtime);
-    runtime.stop_planner(PLANNER_STOP_LIMIT).await;
+    let result = event_loop(terminal, &mut app, &mut runtime, &terminate);
+    runtime.stop_planner(STOP_LIMIT).await;
     result
+}
+
+/// Returns a flag that a termination signal sets. In raw mode, Ctrl+C is a key and not a signal.
+fn termination_flag() -> io::Result<Arc<AtomicBool>> {
+    let flag = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        for kind in [
+            SignalKind::hangup(),
+            SignalKind::interrupt(),
+            SignalKind::terminate(),
+            SignalKind::quit(),
+        ] {
+            let mut signals = signal(kind)?;
+            let flag = flag.clone();
+            tokio::spawn(async move {
+                signals.recv().await;
+                flag.store(true, Ordering::Relaxed);
+            });
+        }
+    }
+    Ok(flag)
+}
+
+/// Reads the terminal on its own thread. After a terminal closes, crossterm retries the failed
+/// read forever, so the main loop must never wait inside crossterm.
+fn terminal_events() -> mpsc::Receiver<io::Result<Event>> {
+    let (tx, rx) = mpsc::sync_channel(64);
+    thread::spawn(move || {
+        loop {
+            let event = crossterm::event::read();
+            let failed = event.is_err();
+            if tx.send(event).is_err() || failed {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     runtime: &mut Runtime,
+    terminate: &AtomicBool,
 ) -> io::Result<()> {
+    let events = terminal_events();
     let mut view = View::default();
     let mut workspace = workspace::watch();
 
     dispatch(app, runtime, Action::Skills(skills::Action::Check));
-    while !app.should_quit {
+    while !app.should_quit && !terminate.load(Ordering::Relaxed) {
         while let Some(action) = runtime.next_action() {
             dispatch(app, runtime, action);
         }
@@ -161,10 +217,13 @@ fn event_loop(
             view.workspace = snapshot;
         }
         terminal.draw(|frame| ui::draw(frame, app, &mut view))?;
-        if !crossterm::event::poll(Duration::from_millis(100))? {
-            continue;
-        }
-        let event = crossterm::event::read()?;
+        let event = match events.recv_timeout(Duration::from_millis(100)) {
+            Ok(event) => event?,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("The terminal input reader stopped."));
+            }
+        };
         if let Some(action) = view.event(event, app, terminal.size()?) {
             dispatch(app, runtime, action);
         }
