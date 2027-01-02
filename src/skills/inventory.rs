@@ -70,7 +70,7 @@ async fn query(
     let result = timeout(limit, exchange(&mut child, cwd))
         .await
         .unwrap_or_else(|_| Err("Codex skill discovery timed out".into()));
-    process_group::signal_kill(id).await;
+    process_group::signal("KILL", id).await;
     let _ = child.kill().await;
     // If this fails, the guard keeps trying.
     group.confirm_stopped(StopRule::NothingCanRun).await;

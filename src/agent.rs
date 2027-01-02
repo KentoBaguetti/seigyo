@@ -14,7 +14,7 @@ use tokio::{
 use crate::{
     codex,
     event::{AgentCommand, AgentEvent, AgentRequest, PlannerRequest, ProcessRole},
-    process_group::{self, ProcessGroup, StopRule},
+    process_group::{ProcessGroup, StopRule},
     usage::{CpuSampler, snapshot},
 };
 
@@ -105,8 +105,7 @@ pub(crate) async fn run_tracked(
         && let Some(mut stdin) = stdin.take()
         && let Err(error) = stdin.write_all(b"-").await
     {
-        process_group::signal_kill(pid).await;
-        let _ = child.kill().await;
+        group.stop_leader(&mut child).await;
         let event = if group.confirm_stopped(stop_rule(role)).await {
             failed(error)
         } else {
@@ -146,14 +145,8 @@ pub(crate) async fn run_tracked(
             None,
             AgentEvent::Failed(format!("Codex exited with status: {status}")),
         ),
-        Err(AgentEvent::Cancelled) => {
-            process_group::signal_kill(pid).await;
-            let _ = child.kill().await;
-            (None, AgentEvent::Cancelled)
-        }
         Err(event) => {
-            process_group::signal_kill(pid).await;
-            let _ = child.kill().await;
+            group.stop_leader(&mut child).await;
             (None, event)
         }
     };
@@ -247,4 +240,4 @@ async fn sample_loop(tx: &Events, pid: u32) {
 
 #[cfg(all(test, unix))]
 #[path = "tests/agent_tests.rs"]
-mod tests;
+pub(crate) mod tests;

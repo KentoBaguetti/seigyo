@@ -17,11 +17,17 @@ use std::{
 const WATCHDOG_ARG: &str = "--internal-process-watchdog";
 const LIMIT: Duration = Duration::from_secs(10);
 
-/// Records its own ID and the ID of a helper, then runs until something kills it.
-const FAKE_CODEX: &str = r#"#!/bin/sh
+/// Like Codex, runs a command in a separate process group and stops it only after SIGTERM.
+/// Records its own ID, the command, and a helper in its own group.
+const FAKE_CODEX: &str = r#"#!/bin/bash
+set -m
 sleep 300 </dev/null >/dev/null 2>&1 &
-echo "$$ $!" >> "$HOME/pids"
-wait
+command=$!
+set +m
+sleep 300 </dev/null >/dev/null 2>&1 &
+echo "$$ $command $!" >> "$HOME/pids"
+trap 'kill "$command"; exit 1' TERM
+while :; do wait; done
 "#;
 
 mod pty {
@@ -183,7 +189,7 @@ impl Session {
         sleep(Duration::from_millis(150));
     }
 
-    /// Each launch records two processes: the fake Codex and its helper.
+    /// Each launch records three processes.
     fn pids(&self) -> Vec<u32> {
         fs::read_to_string(self.dir.join("pids"))
             .unwrap_or_default()
@@ -195,14 +201,14 @@ impl Session {
     /// Starts a Planner turn and a queued Coder task.
     fn start_work(&mut self) {
         self.keys("plan\r");
-        until("Planner start", || self.pids().len() == 2);
+        until("Planner start", || self.pids().len() == 3);
         // Ctrl+T selects Direct Queue.
         self.keys("\x14");
         self.keys("task\r");
         // A new queue starts paused. F8 opens it, and `p` resumes it.
         self.keys("\x1b[19~");
         self.keys("p");
-        until("Coder start", || self.pids().len() == 4);
+        until("Coder start", || self.pids().len() == 6);
         assert!(self.pids().into_iter().all(can_run));
         assert!(self.running(), "{}", self.queue());
     }

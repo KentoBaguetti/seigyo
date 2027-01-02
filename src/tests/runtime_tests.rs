@@ -559,3 +559,27 @@ async fn an_unconfirmed_worker_stop_starts_a_cleanup_that_ends_when_the_group_is
     .unwrap();
     assert!(process_group::is_gone(group).await);
 }
+
+/// A panic drops the runtime without `stop_all`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_runtime_lets_codex_stop_commands_in_other_process_groups() {
+    let mut command = tokio::process::Command::new("/bin/bash");
+    command.args(["-c", agent::tests::SEPARATE_COMMAND]);
+    let mut runtime = Runtime::default();
+    runtime.start_process(AgentRole::Coder, command);
+    timeout(Duration::from_secs(8), async {
+        let id = loop {
+            if let Some(Action::Agent(_, AgentEvent::Raw(line))) = runtime.next_action() {
+                break line.strip_prefix("COMMAND=").unwrap().parse().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        drop(runtime);
+        while !process_group::is_gone(id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the command survived");
+}

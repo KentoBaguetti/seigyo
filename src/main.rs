@@ -47,8 +47,8 @@ use std::{
     time::Duration,
 };
 
-// Process-group confirmation retries for about two seconds before it gives up.
-const STOP_LIMIT: Duration = Duration::from_secs(3);
+// Codex gets one second to stop cleanly. Then confirmation retries for about two seconds.
+const STOP_LIMIT: Duration = Duration::from_secs(4);
 
 fn main() -> io::Result<()> {
     // The watchdog must never touch the terminal.

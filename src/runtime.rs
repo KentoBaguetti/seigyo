@@ -82,6 +82,8 @@ impl ActiveAgent {
 
 impl Drop for ActiveAgent {
     fn drop(&mut self) {
+        // The aborted task kills Codex at once, so give Codex its time to stop first.
+        self.group.stop_now();
         self.task.abort();
     }
 }
@@ -241,7 +243,7 @@ impl Runtime {
             commands,
             events,
             task,
-            group: GroupGuard::new(group),
+            group: GroupGuard::with_grace(group),
         });
     }
 
@@ -256,7 +258,7 @@ impl Runtime {
             commands,
             events,
             task,
-            group: GroupGuard::new(group),
+            group: GroupGuard::with_grace(group),
         });
     }
 
@@ -288,7 +290,7 @@ impl Runtime {
             commands,
             events,
             task,
-            group: GroupGuard::new(group),
+            group: GroupGuard::with_grace(group),
         });
     }
 
