@@ -355,8 +355,14 @@ async fn installs_require_confirmation_and_verified_copies_survive_partial_failu
         panic!()
     };
     assert_eq!(plan.destination, destination.join("alpha"));
-    let path = install::run(plan.clone(), accepted).await.unwrap();
-    assert!(install::run(plan, accepted).await.is_err());
+    let path = install::run(plan.clone(), &WatchdogHandle::default(), accepted)
+        .await
+        .unwrap();
+    assert!(
+        install::run(plan, &WatchdogHandle::default(), accepted)
+            .await
+            .is_err()
+    );
     setup(
         &mut app,
         Action::Report(Report {
@@ -369,7 +375,7 @@ async fn installs_require_confirmation_and_verified_copies_survive_partial_failu
     let Some(Effect::Skills(Job::Install(plan))) = setup(&mut app, Action::Confirm) else {
         panic!()
     };
-    let failed = install::run(plan, accepted).await;
+    let failed = install::run(plan, &WatchdogHandle::default(), accepted).await;
     assert!(failed.is_err());
     setup(
         &mut app,
@@ -435,7 +441,9 @@ async fn git_install_reads_the_selected_directory_without_repository_metadata() 
     let Some(Effect::Skills(Job::Install(mut plan))) = setup(&mut app, Action::Confirm) else {
         panic!()
     };
-    let path = install::run(plan.clone(), accepted).await.unwrap();
+    let path = install::run(plan.clone(), &WatchdogHandle::default(), accepted)
+        .await
+        .unwrap();
     assert!(fs::read_to_string(&path).unwrap().ends_with("From Git"));
     assert!(!plan.destination.join(".git").exists());
     setup(
@@ -447,7 +455,11 @@ async fn git_install_reads_the_selected_directory_without_repository_metadata() 
     );
     assert!(!app.skills.open());
     plan.source = format!("{}#../outside", repo.display());
-    assert!(install::run(plan, accepted).await.is_err());
+    assert!(
+        install::run(plan, &WatchdogHandle::default(), accepted)
+            .await
+            .is_err()
+    );
 }
 
 #[test]
@@ -546,6 +558,7 @@ async fn local_install_rejects_links_and_cleans_up_failed_copies() {
             source: source.to_string_lossy().into_owned(),
             destination: destination.clone(),
         },
+        &WatchdogHandle::default(),
         accepted,
     )
     .await;
@@ -630,13 +643,17 @@ async fn rejected_stage_leaves_no_install_and_a_retry_publishes_only_validated_f
         destination: dir.0.join("skills/demo"),
     };
     let mut staged_home = PathBuf::new();
-    let rejected = install::run(plan.clone(), async |home, name| {
-        staged_home = home.to_owned();
-        let copy = home.join(".agents/skills").join(name).join("SKILL.md");
-        assert_eq!(fs::read_to_string(copy).unwrap(), invalid);
-        assert!(!plan.destination.exists());
-        Err("missing description".into())
-    })
+    let rejected = install::run(
+        plan.clone(),
+        &WatchdogHandle::default(),
+        async |home, name| {
+            staged_home = home.to_owned();
+            let copy = home.join(".agents/skills").join(name).join("SKILL.md");
+            assert_eq!(fs::read_to_string(copy).unwrap(), invalid);
+            assert!(!plan.destination.exists());
+            Err("missing description".into())
+        },
+    )
     .await;
     assert_eq!(rejected.unwrap_err(), "missing description");
     assert!(!staged_home.exists());
@@ -644,12 +661,16 @@ async fn rejected_stage_leaves_no_install_and_a_retry_publishes_only_validated_f
 
     let valid = "---\nname: demo\ndescription: valid\n---\nValidated";
     fs::write(&manifest, valid).unwrap();
-    let path = install::run(plan.clone(), async |home, name| {
-        accepted(home, name).await?;
-        assert!(!plan.destination.exists());
-        fs::write(&manifest, invalid).unwrap();
-        Ok(())
-    })
+    let path = install::run(
+        plan.clone(),
+        &WatchdogHandle::default(),
+        async |home, name| {
+            accepted(home, name).await?;
+            assert!(!plan.destination.exists());
+            fs::write(&manifest, invalid).unwrap();
+            Ok(())
+        },
+    )
     .await
     .unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), valid);
@@ -675,7 +696,9 @@ async fn selected_directory_link_is_rejected_before_canonicalization() {
             source: format!("{}{suffix}", alias.display()),
             destination: dir.0.join("skills/demo"),
         };
-        let error = install::run(plan.clone(), accepted).await.unwrap_err();
+        let error = install::run(plan.clone(), &WatchdogHandle::default(), accepted)
+            .await
+            .unwrap_err();
         assert!(error.contains("links are not supported"));
         assert!(!plan.destination.exists());
     }

@@ -1,4 +1,8 @@
 use super::Install;
+use crate::{
+    process_group::{GroupGuard, ProcessGroup, StopRule},
+    watchdog::WatchdogHandle,
+};
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
@@ -37,6 +41,7 @@ impl Drop for Staging {
 
 pub(super) async fn run(
     plan: Install,
+    watchdog: &WatchdogHandle,
     validate: impl AsyncFnOnce(&Path, &str) -> Result<(), String>,
 ) -> Result<String, String> {
     let staging = Staging::new().map_err(|e| e.to_string())?;
@@ -75,10 +80,18 @@ pub(super) async fn run(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-        let status = timeout(Duration::from_secs(60), git.status())
+        #[cfg(unix)]
+        git.process_group(0);
+        let mut child = git.spawn().map_err(|e| e.to_string())?;
+        let group = ProcessGroup::new(watchdog.clone());
+        group.started(child.id().expect("new child has a process ID"));
+        // Kills the group after a timeout, an error, or a cancelled install.
+        let _guard = GroupGuard::new(group.clone());
+        let status = timeout(Duration::from_secs(60), child.wait())
             .await
             .map_err(|_| "Git timed out")?
             .map_err(|e| e.to_string())?;
+        group.confirm_stopped(StopRule::NothingCanRun).await;
         if !status.success() {
             return Err(format!("Git clone failed ({status})"));
         }

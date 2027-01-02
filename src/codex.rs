@@ -51,6 +51,8 @@ pub(super) struct Decoder {
     reported: TokenUsage,
     latest_message: Option<String>,
     pub turn_completed: bool,
+    /// Codex reported the end of its turn, as a success or a failure.
+    pub turn_ended: bool,
 }
 
 impl Decoder {
@@ -60,6 +62,7 @@ impl Decoder {
             reported: TokenUsage::default(),
             latest_message: None,
             turn_completed: false,
+            turn_ended: false,
         }
     }
 
@@ -71,13 +74,18 @@ impl Decoder {
         match json["type"].as_str() {
             Some("thread.started") => {
                 self.turn_completed = false;
+                self.turn_ended = false;
                 if let Some(id) = json["thread_id"].as_str() {
                     events.push(AgentEvent::ThreadStarted(id.to_owned()));
                 }
             }
-            Some("turn.started" | "turn.failed") => self.turn_completed = false,
+            Some(event @ ("turn.started" | "turn.failed")) => {
+                self.turn_completed = false;
+                self.turn_ended = event == "turn.failed";
+            }
             Some("turn.completed") => {
                 self.turn_completed = true;
+                self.turn_ended = true;
                 if let Some(usage) = parse_turn_usage(&json) {
                     events.push(AgentEvent::TokensUsed(new_tokens(
                         &mut self.reported,

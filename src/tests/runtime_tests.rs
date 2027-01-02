@@ -1,5 +1,25 @@
 use super::*;
-use crate::event::AgentRole;
+use crate::{event::AgentRole, process_group};
+
+impl ActiveAgent {
+    fn group_id(&self) -> u32 {
+        self.group.group().running_id().unwrap()
+    }
+
+    fn set_group(&self, id: u32) {
+        self.group.group().started(id);
+    }
+}
+
+fn group(id: u32) -> ProcessGroup {
+    let group = ProcessGroup::default();
+    group.started(id);
+    group
+}
+
+fn cleanup(id: u32) -> Cleanup {
+    Cleanup::start(group(id), StopRule::NothingCanRun)
+}
 
 fn active(
     role: AgentRole,
@@ -16,7 +36,7 @@ fn active(
         commands,
         events,
         task,
-        pgid: ProcessGroup::default(),
+        group: GroupGuard::new(ProcessGroup::default()),
     });
     (
         Runtime {
@@ -135,26 +155,20 @@ async fn stopping_the_planner_kills_its_helpers_even_with_a_full_event_channel()
     })
     .await
     .unwrap();
-    let pgid = *runtime.planner.as_ref().unwrap().pgid.get().unwrap();
-    assert!(!no_helper_can_run(pgid).await);
+    let pgid = runtime.planner.as_ref().unwrap().group_id();
+    assert!(!process_group::nothing_can_run(pgid).await);
 
     timeout(
         Duration::from_secs(5),
-        runtime.stop_planner(Duration::from_secs(3)),
+        runtime.stop_all(Duration::from_secs(3)),
     )
     .await
     .unwrap();
     assert!(runtime.planner.is_none());
-    assert!(no_helper_can_run(pgid).await, "planner helper survived");
-}
-
-/// A parent that does not collect its processes can leave defunct ones in a stopped group.
-#[cfg(unix)]
-async fn no_helper_can_run(pgid: u32) -> bool {
-    agent::process_group_is_gone(pgid).await
-        || crate::defunct::only_defunct_members_remain(pgid).await
-        // The last defunct process can go between the first two checks.
-        || agent::process_group_is_gone(pgid).await
+    assert!(
+        process_group::nothing_can_run(pgid).await,
+        "planner helper survived"
+    );
 }
 
 /// Starts a helper whose group leader has already exited, as after an unconfirmed stop.
@@ -167,7 +181,7 @@ async fn orphaned_group() -> u32 {
     let mut leader = command.spawn().unwrap();
     let pgid = leader.id().unwrap();
     leader.wait().await.unwrap();
-    assert!(!no_helper_can_run(pgid).await);
+    assert!(!process_group::nothing_can_run(pgid).await);
     pgid
 }
 
@@ -181,7 +195,7 @@ async fn unconfirmed_planner_stop_retries_cleanup_then_confirms_once() {
         let (mut runtime, worker, _worker_commands) = active(AgentRole::Coder);
         let mut slot = other.active.take().unwrap();
         slot.role = ProcessRole::Planner;
-        slot.pgid.set(pgid).unwrap();
+        slot.set_group(pgid);
         runtime.planner = Some(slot);
         if let Some(event) = event {
             planner.try_send(event).unwrap();
@@ -207,7 +221,7 @@ async fn unconfirmed_planner_stop_retries_cleanup_then_confirms_once() {
         })
         .await
         .unwrap();
-        assert!(no_helper_can_run(pgid).await);
+        assert!(process_group::nothing_can_run(pgid).await);
         assert!(runtime.planner_cleanup.is_none() && runtime.active.is_some());
         assert!(runtime.next_action().is_none());
     }
@@ -237,11 +251,11 @@ async fn planner_cleanup_ends_when_only_defunct_processes_remain() {
     for (script, live_helper) in [("exit 0", false), (LIVE_HELPER, true)] {
         let mut leader = group_with_defunct_leader(script).await;
         let pgid = leader.id();
-        assert!(!agent::process_group_is_gone(pgid).await);
+        assert!(!process_group::is_gone(pgid).await);
         assert_eq!(only_defunct_members_remain(pgid).await, !live_helper);
 
         let mut runtime = Runtime {
-            planner_cleanup: Some(PlannerCleanup::start(Some(pgid))),
+            planner_cleanup: Some(cleanup(pgid)),
             ..Runtime::default()
         };
         assert!(runtime.next_action().is_none());
@@ -272,11 +286,11 @@ async fn assert_shutdown_stops_helpers(runtime_for: impl Fn(u32) -> Runtime) {
         } else {
             (orphaned_group().await, None)
         };
-        assert!(!no_helper_can_run(pgid).await);
-        runtime_for(pgid).stop_planner(Duration::from_secs(3)).await;
-        assert!(no_helper_can_run(pgid).await);
+        assert!(!process_group::nothing_can_run(pgid).await);
+        runtime_for(pgid).stop_all(Duration::from_secs(3)).await;
+        assert!(process_group::nothing_can_run(pgid).await);
         if let Some(mut leader) = leader {
-            assert!(!agent::process_group_is_gone(pgid).await);
+            assert!(!process_group::is_gone(pgid).await);
             leader.wait().unwrap();
         }
     }
@@ -286,7 +300,7 @@ async fn assert_shutdown_stops_helpers(runtime_for: impl Fn(u32) -> Runtime) {
 #[tokio::test]
 async fn shutdown_waits_for_a_running_planner_cleanup() {
     assert_shutdown_stops_helpers(|pgid| Runtime {
-        planner_cleanup: Some(PlannerCleanup::start(Some(pgid))),
+        planner_cleanup: Some(cleanup(pgid)),
         ..Runtime::default()
     })
     .await;
@@ -300,7 +314,7 @@ async fn shutdown_never_signals_again_when_a_cleanup_owns_the_stop() {
     for finished in [true, false] {
         let (mut runtime, events, _commands) = active(AgentRole::Coder);
         let slot = runtime.active.take().unwrap();
-        slot.pgid.set(unrelated).unwrap();
+        slot.set_group(unrelated);
         runtime.planner = Some(slot);
         drop(events);
         let task = if finished {
@@ -310,16 +324,20 @@ async fn shutdown_never_signals_again_when_a_cleanup_owns_the_stop() {
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(task.is_finished(), finished);
-        runtime.planner_cleanup = Some(PlannerCleanup { task });
+        runtime.planner_cleanup = Some(Cleanup {
+            group: ProcessGroup::default(),
+            rule: StopRule::NothingCanRun,
+            task,
+        });
 
         let start = std::time::Instant::now();
-        runtime.stop_planner(Duration::from_millis(200)).await;
+        runtime.stop_all(Duration::from_millis(200)).await;
         let elapsed = start.elapsed();
         assert_eq!(elapsed < Duration::from_millis(150), finished);
         assert!(elapsed < Duration::from_secs(2));
-        assert!(!no_helper_can_run(unrelated).await);
+        assert!(!process_group::nothing_can_run(unrelated).await);
     }
-    agent::clean_up_planner_group(unrelated).await;
+    assert!(process_group::confirm_stopped(unrelated, StopRule::NothingCanRun).await);
 }
 
 #[cfg(unix)]
@@ -327,8 +345,9 @@ async fn shutdown_never_signals_again_when_a_cleanup_owns_the_stop() {
 async fn shutdown_starts_cleanup_for_an_active_planner_that_cannot_confirm_its_stop() {
     assert_shutdown_stops_helpers(|pgid| {
         let (mut runtime, events, _commands) = active(AgentRole::Coder);
-        let slot = runtime.active.take().unwrap();
-        slot.pgid.set(pgid).unwrap();
+        let mut slot = runtime.active.take().unwrap();
+        slot.role = ProcessRole::Planner;
+        slot.set_group(pgid);
         runtime.planner = Some(slot);
         events
             .try_send(AgentEvent::UnconfirmedStop("lost".into()))
@@ -336,4 +355,369 @@ async fn shutdown_starts_cleanup_for_an_active_planner_that_cannot_confirm_its_s
         runtime
     })
     .await;
+}
+
+const HELPER: &str = "sleep 30 >/dev/null 2>&1 & echo ready; wait";
+
+#[cfg(unix)]
+async fn start_helper(runtime: &mut Runtime, role: ProcessRole) -> u32 {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", HELPER]);
+    runtime.start_process(role, command);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(
+                Action::Agent(_, AgentEvent::Raw(_)) | Action::Planner(AgentEvent::Raw(_)),
+            ) = runtime.next_action()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let slot = match role {
+        ProcessRole::Worker(_) => &runtime.active,
+        ProcessRole::Planner => &runtime.planner,
+    };
+    slot.as_ref().unwrap().group_id()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_stops_the_worker_and_planner_together() {
+    let mut runtime = Runtime::default();
+    let worker = start_helper(&mut runtime, AgentRole::Coder.into()).await;
+    let planner = start_helper(&mut runtime, ProcessRole::Planner).await;
+    assert_eq!(runtime.watchdog.groups().len(), 2);
+    runtime.stop_all(Duration::from_secs(3)).await;
+    assert!(
+        process_group::nothing_can_run(worker).await
+            && process_group::nothing_can_run(planner).await
+    );
+    assert!(runtime.watchdog.is_idle());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_stops_a_running_skill_check() {
+    let id = orphaned_group().await;
+    let mut runtime = Runtime::default();
+    let group = ProcessGroup::new(runtime.watchdog.clone());
+    group.started(id);
+    let guard = GroupGuard::new(group);
+    let (_tx, report) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        std::future::pending().await
+    });
+    runtime.setup = Some(Setup { report, task });
+    runtime.stop_all(Duration::from_secs(3)).await;
+    assert!(runtime.watchdog.is_idle());
+    assert!(process_group::nothing_can_run(id).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_the_runtime_kills_unconfirmed_groups_only() {
+    let mut runtime = Runtime::default();
+    let worker = start_helper(&mut runtime, AgentRole::Coder.into()).await;
+    let watchdog = runtime.watchdog.clone();
+    drop(runtime);
+    timeout(Duration::from_secs(5), async {
+        while !watchdog.is_idle() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(process_group::nothing_can_run(worker).await);
+
+    // The live group stands for an unrelated one that received the old ID.
+    let unrelated = orphaned_group().await;
+    let (mut runtime, events, _commands) = active(AgentRole::Coder);
+    runtime.active.as_ref().unwrap().set_group(unrelated);
+    events.try_send(AgentEvent::Completed).unwrap();
+    assert!(runtime.next_action().is_some() && runtime.active.is_none());
+    drop(runtime);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!process_group::nothing_can_run(unrelated).await);
+    assert!(process_group::confirm_stopped(unrelated, StopRule::NothingCanRun).await);
+}
+
+struct QueueDir(std::path::PathBuf);
+
+impl Drop for QueueDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Returns a runtime that owns a queue with one running task.
+fn with_running_task(name: &str) -> (QueueDir, QueueStore, Runtime, ActiveRun) {
+    use seigyo::queue::TaskSpec;
+    let dir = QueueDir(std::env::temp_dir().join(format!("seigyo-{name}-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let store = QueueStore::discover(&dir.0.join("config"), &dir.0).unwrap();
+    let mut queue = TaskQueue::new();
+    queue
+        .enqueue(
+            TaskSpec::new("task", "goal", vec![]),
+            seigyo::profiles::CODER,
+            seigyo::profiles::REVIEWER,
+        )
+        .unwrap();
+    let mut owner = store.try_claim_new(&queue).unwrap();
+    queue.resume();
+    queue.dequeue_next().unwrap();
+    owner.try_save(&queue).unwrap();
+    let run = owner.active_run().unwrap().clone();
+    let runtime = Runtime {
+        queue_store: Some(store.clone()),
+        queue_owner: Some(owner),
+        ..Runtime::default()
+    };
+    (dir, store, runtime, run)
+}
+
+fn saved_task(store: &QueueStore) -> (seigyo::queue::TaskStatus, Option<String>) {
+    let task = store.inspect().unwrap().queue.tasks()[0].clone();
+    (task.status, task.note)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confirmed_shutdown_marks_the_running_task_as_interrupted() {
+    use seigyo::queue::TaskStatus;
+    let (_dir, store, mut runtime, _) = with_running_task("interrupted");
+    start_helper(&mut runtime, AgentRole::Coder.into()).await;
+    runtime.stop_all(Duration::from_secs(3)).await;
+    assert_eq!(
+        saved_task(&store),
+        (TaskStatus::NeedsAttention, Some(INTERRUPTED.into()))
+    );
+}
+
+#[tokio::test]
+async fn shutdown_saves_the_real_outcome_after_a_failed_save() {
+    use seigyo::queue::TaskStatus;
+    let (_dir, store, mut runtime, run) = with_running_task("unsaved");
+    // The save fails because the runtime still holds the worker slot.
+    let (mut other, events, _commands) = active(AgentRole::Reviewer);
+    runtime.active = other.active.take();
+    let result = runtime.execute(Effect::Queue(QueueEffect::FinishRun(
+        run,
+        RunOutcome::Passed,
+    )));
+    assert!(matches!(
+        result,
+        Some(Action::QueueResult(QueueResult::RunFinished(Err(_))))
+    ));
+    events.try_send(AgentEvent::Completed).unwrap();
+    runtime.stop_all(Duration::from_secs(3)).await;
+    assert_eq!(saved_task(&store), (TaskStatus::Passed, None));
+}
+
+#[tokio::test]
+async fn unconfirmed_worker_stop_keeps_the_task_running_for_recovery() {
+    use seigyo::queue::TaskStatus;
+    for reported in [false, true] {
+        let (_dir, store, mut runtime, _) = with_running_task(&format!("unconfirmed-{reported}"));
+        if reported {
+            // The worker slot is already empty, but its old group can still run.
+            runtime.worker_cleanups.push(Cleanup {
+                group: ProcessGroup::default(),
+                rule: StopRule::Gone,
+                task: tokio::spawn(std::future::pending()),
+            });
+        } else {
+            let (mut other, _events, _commands) = active(AgentRole::Coder);
+            runtime.active = other.active.take();
+            std::mem::forget(_events);
+        }
+        runtime.stop_all(Duration::from_millis(100)).await;
+        assert_eq!(saved_task(&store), (TaskStatus::Running, None));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unconfirmed_worker_stop_starts_a_cleanup_that_ends_when_the_group_is_gone() {
+    let group = orphaned_group().await;
+    let (mut runtime, events, _commands) = active(AgentRole::Coder);
+    runtime.active.as_ref().unwrap().set_group(group);
+    events
+        .try_send(AgentEvent::UnconfirmedStop("lost".into()))
+        .unwrap();
+    assert!(runtime.next_action().is_some());
+    assert_eq!(runtime.worker_cleanups.len(), 1);
+    timeout(Duration::from_secs(5), async {
+        while !runtime.worker_cleanups.is_empty() {
+            assert!(runtime.next_action().is_none());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(process_group::is_gone(group).await);
+}
+
+/// Starts a worker that, like Codex, runs a command in a separate process group. The worker
+/// never stops the command.
+#[cfg(unix)]
+async fn start_separate_command(runtime: &mut Runtime) -> u32 {
+    let mut command = tokio::process::Command::new("/bin/bash");
+    let script = "set -m; sleep 30 >/dev/null 2>&1 & echo $!; while :; do wait; done";
+    command.args(["-c", script]);
+    runtime.start_process(AgentRole::Coder, command);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Action::Agent(_, AgentEvent::Raw(line))) = runtime.next_action() {
+                break line.parse().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_keeps_the_run_active_while_a_codex_command_can_write() {
+    use seigyo::queue::TaskStatus;
+    let (_dir, store, mut runtime, run) = with_running_task("command");
+    let command = start_separate_command(&mut runtime).await;
+    let worker = runtime.active.as_ref().unwrap().group_id();
+    assert_ne!(command, worker);
+    runtime.stop_all(Duration::from_secs(4)).await;
+    assert!(process_group::nothing_can_run(worker).await);
+    assert!(!process_group::nothing_can_run(command).await);
+    assert_eq!(saved_task(&store), (TaskStatus::Running, None));
+    drop(runtime);
+    let snapshot = store.inspect().unwrap();
+    assert!(snapshot.recovery_required && snapshot.active_run == Some(run));
+    assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_is_unconfirmed_until_the_codex_command_ends() {
+    let mut runtime = Runtime::default();
+    let command = start_separate_command(&mut runtime).await;
+    runtime.execute(Effect::CancelAgent);
+    timeout(Duration::from_secs(8), async {
+        loop {
+            match runtime.next_action() {
+                Some(Action::Agent(_, AgentEvent::UnconfirmedStop(_))) => break,
+                Some(Action::Agent(_, AgentEvent::Cancelled)) => panic!("confirmed too early"),
+                _ => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+        assert!(!process_group::nothing_can_run(command).await);
+        assert_eq!(runtime.worker_cleanups.len(), 1);
+        assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
+        while !runtime.worker_cleanups.is_empty() {
+            runtime.next_action();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Starts a command in a separate group, closes its pipes, and exits before a list can show it.
+#[cfg(unix)]
+fn fast_exit(dir: &std::path::Path, last_event: &str, code: u8) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("/bin/bash");
+    let script = r#"set -m
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! > "$0/command"
+[ -z "$1" ] || echo "$1"
+exit "$2""#;
+    command
+        .args(["-c", script])
+        .arg(dir)
+        .args([last_event, &code.to_string()]);
+    command
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fast_codex_exit_without_a_turn_end_keeps_the_run_recoverable() {
+    use seigyo::queue::TaskStatus;
+    for (code, polled) in [(0, false), (0, true), (1, false), (1, true)] {
+        let (dir, store, mut runtime, run) = with_running_task(&format!("fast-{code}-{polled}"));
+        runtime.start_process(AgentRole::Coder, fast_exit(&dir.0, "", code));
+        timeout(Duration::from_secs(5), async {
+            if polled {
+                loop {
+                    match runtime.next_action() {
+                        Some(Action::Agent(_, AgentEvent::UnconfirmedStop(text))) => {
+                            assert!(text.starts_with("Codex exited"), "{text}");
+                            break;
+                        }
+                        Some(Action::Agent(_, AgentEvent::Failed(_))) => panic!("confirmed"),
+                        _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                }
+            } else {
+                while !dir.0.join("command").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            runtime.stop_all(Duration::from_secs(4)).await;
+        })
+        .await
+        .unwrap();
+        let command = std::fs::read_to_string(dir.0.join("command")).unwrap();
+        let command = command.trim().parse().unwrap();
+        assert!(!process_group::nothing_can_run(command).await);
+        assert_eq!(saved_task(&store), (TaskStatus::Running, None));
+        drop(runtime);
+        let snapshot = store.inspect().unwrap();
+        assert!(snapshot.recovery_required && snapshot.active_run == Some(run));
+        assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reported_turn_failure_is_an_ordinary_failure() {
+    let mut runtime = Runtime::default();
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", r#"echo '{"type":"turn.failed"}'; exit 1"#]);
+    runtime.start_process(AgentRole::Coder, command);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match runtime.next_action() {
+                Some(Action::Agent(_, AgentEvent::Failed(_))) => break,
+                Some(Action::Agent(_, AgentEvent::UnconfirmedStop(text))) => panic!("{text}"),
+                _ => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The system no longer links the command to a Codex that exited just before the stop.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_codex_that_exits_just_before_the_stop_gives_no_evidence() {
+    let dir = QueueDir(std::env::temp_dir().join(format!("seigyo-late-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let group = ProcessGroup::default();
+    let mut child = fast_exit(&dir.0, "", 1).process_group(0).spawn().unwrap();
+    group.started(child.id().unwrap());
+    // Nobody collects the child yet, so the process list still shows it.
+    std::thread::sleep(Duration::from_millis(300));
+    group.stop_leader(&mut child).await;
+    assert!(!group.confirm_stopped(StopRule::Gone).await);
+    assert!(!group.stop_is_proven(StopRule::Gone));
+    let command = std::fs::read_to_string(dir.0.join("command")).unwrap();
+    let command = command.trim().parse().unwrap();
+    assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
 }
