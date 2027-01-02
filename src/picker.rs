@@ -31,6 +31,7 @@ pub enum Assignment {
 pub enum PickerTarget {
     Global,
     Task(TaskId),
+    PlannerDraft,
 }
 
 pub struct Picker {
@@ -52,6 +53,10 @@ impl Picker {
 
     pub fn for_task(task_id: TaskId, role: AgentRole, app: &App) -> Self {
         Self::for_target(PickerTarget::Task(task_id), role, app)
+    }
+
+    pub fn for_draft(app: &App) -> Self {
+        Self::for_target(PickerTarget::PlannerDraft, Coder, app)
     }
 
     fn for_target(target: PickerTarget, role: AgentRole, app: &App) -> Self {
@@ -76,6 +81,10 @@ impl Picker {
             PickerTarget::Task(id) => app.queue.get(id).map(|task| match self.role {
                 Coder => task.coder_profile.as_str(),
                 Reviewer => task.reviewer_profile.as_str(),
+            }),
+            PickerTarget::PlannerDraft => app.planner.draft.as_ref().map(|draft| match self.role {
+                Coder => draft.coder_profile.as_str(),
+                Reviewer => draft.reviewer_profile.as_str(),
             }),
         }
     }
@@ -206,6 +215,7 @@ impl Picker {
                         role: self.role,
                         profile_id: id,
                     })),
+                    PickerTarget::PlannerDraft => Some(Action::DraftProfile(self.role, id)),
                 }
             }
             Char('s' | 'S') if self.preview && self.target == PickerTarget::Global => {
@@ -275,7 +285,7 @@ impl Picker {
                     Line::from(format!(" Default: {default}")),
                 ]
             }
-            PickerTarget::Task(task_id) => {
+            PickerTarget::Task(_) | PickerTarget::PlannerDraft => {
                 let task_profile = self.current_target_id(app).map_or_else(
                     || "—".into(),
                     |id| match registry.get(id) {
@@ -283,12 +293,23 @@ impl Picker {
                         None => format!("[missing] {id}"),
                     },
                 );
-                let title = app
-                    .queue
-                    .get(task_id)
-                    .map_or("Task removed", |task| task.title.as_str());
+                let (target, title) = match self.target {
+                    PickerTarget::Task(id) => (
+                        format!("Task #{id}"),
+                        app.queue
+                            .get(id)
+                            .map_or("Task removed", |task| task.title.as_str()),
+                    ),
+                    _ => (
+                        "Draft".into(),
+                        app.planner
+                            .draft
+                            .as_ref()
+                            .map_or("Draft removed", |draft| draft.spec.title.as_str()),
+                    ),
+                };
                 vec![
-                    Line::from(format!(" Profiles · Task #{task_id} · {role}"))
+                    Line::from(format!(" Profiles · {target} · {role}"))
                         .cyan()
                         .bold(),
                     Line::from(format!(" Task: {title}")),
@@ -300,12 +321,13 @@ impl Picker {
         let area = frame.area();
         let controls = match self.target {
             PickerTarget::Global => "Tab Role  C Clear  Esc Back",
-            PickerTarget::Task(_) => "Tab Role  Esc Back",
+            PickerTarget::Task(_) | PickerTarget::PlannerDraft => "Tab Role  Esc Back",
         };
         let mut footer = if self.preview {
             let assign_hint = match self.target {
                 PickerTarget::Global => "U Use session  S Save",
                 PickerTarget::Task(_) => "U Assign to task",
+                PickerTarget::PlannerDraft => "U Assign to draft",
             };
             vec![
                 Line::from("↑↓ Scroll  Enter List"),

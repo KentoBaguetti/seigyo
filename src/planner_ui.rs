@@ -32,7 +32,7 @@ pub fn draw(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let focused = view.mode == Mode::Planner || view.focus == Focus::Planner;
     if area.height < 3 {
         let row = Rect { height: 1, ..area };
-        frame.render_widget(summary(planner, focused, area.width), row);
+        frame.render_widget(summary(app, focused, area.width), row);
         return;
     }
     let paused = view.planner.scroll.top.is_some();
@@ -81,9 +81,14 @@ fn status_lines(planner: &PlannerSession, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-fn summary(planner: &PlannerSession, focused: bool, width: u16) -> Line<'static> {
+fn summary(app: &App, focused: bool, width: u16) -> Line<'static> {
+    let planner = &app.planner;
     let marker = if focused { "▶" } else { " " };
     let (label, color) = state(&planner.agent);
+    // The smallest dashboard has no notice row while the Planner has focus.
+    if focused && let Some(notice) = app.planner_notice(width.saturating_sub(2)) {
+        return Line::from(clip(&format!("{marker} {notice}"), width)).fg(WARN);
+    }
     let detail = if planner.is_running() {
         format!("{label} · {}", planner.agent.activity)
     } else if let Some(draft) = &planner.draft {
@@ -93,6 +98,7 @@ fn summary(planner: &PlannerSession, focused: bool, width: u16) -> Line<'static>
             ChatEntry::User(text) | ChatEntry::Planner(text) => text.clone(),
             ChatEntry::Notice(text) => format!("! {text}"),
             ChatEntry::Draft(spec) => spec.title.clone(),
+            ChatEntry::Queued(id, title) => format!("Queued task #{id}: {title}"),
         }
     } else {
         "· Enter opens the chat".into()
@@ -125,6 +131,7 @@ fn prepare(planner: &PlannerSession, log: &mut LogView, width: u16) {
             ChatEntry::User(text) => (format!("You: {text}"), ACCENT),
             ChatEntry::Planner(text) => (format!("Planner: {text}"), Color::Reset),
             ChatEntry::Notice(text) => (format!("! {text}"), WARN),
+            ChatEntry::Queued(id, title) => (format!("✓ Queued task #{id}: {title}"), Color::Green),
             ChatEntry::Draft(spec) => {
                 let mut text = format!("Draft: {}\n{}", spec.title, spec.goal);
                 for item in &spec.acceptance_criteria {

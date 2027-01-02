@@ -3,7 +3,7 @@ use crate::{
     event::{AgentEvent, PlannerRequest},
     session::{AgentSession, Timer},
 };
-use seigyo::queue::TaskSpec;
+use seigyo::queue::{TaskId, TaskSpec};
 use serde_json::{Value, json};
 
 const MAX_STDERR_LINES: usize = 5;
@@ -19,6 +19,7 @@ pub enum ChatEntry {
     User(String),
     Planner(String),
     Draft(TaskSpec),
+    Queued(TaskId, String),
     Notice(String),
 }
 
@@ -96,6 +97,11 @@ impl PlannerSession {
             .filter_map(|entry| match entry {
                 ChatEntry::User(text) => Some(json!({"role": "developer", "text": text})),
                 ChatEntry::Planner(text) => Some(json!({"role": "planner", "text": text})),
+                // Without this, a cleared draft looks like one that was never written.
+                ChatEntry::Queued(id, title) => Some(json!({
+                    "role": "queue",
+                    "text": format!("The developer queued the draft {title:?} as task #{id}."),
+                })),
                 ChatEntry::Draft(_) | ChatEntry::Notice(_) => None,
             })
             .collect::<Vec<_>>();
@@ -123,6 +129,18 @@ impl PlannerSession {
             .count();
         let omitted = all.len() - kept;
         Some((assemble(&all[omitted..], omitted), omitted))
+    }
+
+    /// Clears the draft after the queue saved it. The chat stays, so planning can continue.
+    pub fn draft_queued(&mut self, id: TaskId) {
+        if let Some(draft) = self.draft.take() {
+            self.chat.push(ChatEntry::Queued(id, draft.spec.title));
+        }
+    }
+
+    /// A new idea waits for old processes, and then discards the draft.
+    pub fn reset_pending(&self) -> bool {
+        self.reset_when_stopped
     }
 
     /// Starts a new idea. Returns true if the caller must cancel the running turn first.
@@ -306,3 +324,7 @@ fn clean_spec(value: &Value) -> Option<TaskSpec> {
 #[cfg(test)]
 #[path = "tests/planner_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/draft_tests.rs"]
+mod draft_tests;

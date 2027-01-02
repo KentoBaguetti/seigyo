@@ -17,19 +17,19 @@ use seigyo::{
     queue::{QueueMode, TaskQueue},
 };
 
-const DRAFT: &str = r#"{"reply":"Drafted it.","draft_spec":{"title":"Add CSV export","goal":"Add --csv","acceptance_criteria":["Header row"]}}"#;
-const QUESTION: &str = r#"{"reply":"Overwrite or fail?","draft_spec":null}"#;
-const PASS: &str = r#"{"verdict":"PASS","findings":""}"#;
+pub(super) const DRAFT: &str = r#"{"reply":"Drafted it.","draft_spec":{"title":"Add CSV export","goal":"Add --csv","acceptance_criteria":["Header row"]}}"#;
+pub(super) const QUESTION: &str = r#"{"reply":"Overwrite or fail?","draft_spec":null}"#;
+pub(super) const PASS: &str = r#"{"verdict":"PASS","findings":""}"#;
 
-fn key(code: KeyCode) -> KeyEvent {
+pub(super) fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
-fn ctrl(c: char) -> KeyEvent {
+pub(super) fn ctrl(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
 }
 
-fn screen(app: &App, view: &mut View, w: u16, h: u16) -> String {
+pub(super) fn screen(app: &App, view: &mut View, w: u16, h: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     terminal.draw(|f| ui::draw(f, app, view)).unwrap();
     let b = terminal.backend().buffer();
@@ -50,7 +50,7 @@ fn planning_app() -> App {
     app
 }
 
-fn ask(app: &mut App, text: &str) -> PlannerRequest {
+pub(super) fn ask(app: &mut App, text: &str) -> PlannerRequest {
     app.planner_input.insert(text);
     match app.update(Action::PromptSubmitted) {
         Some(Effect::StartPlanner(request)) => request,
@@ -58,11 +58,11 @@ fn ask(app: &mut App, text: &str) -> PlannerRequest {
     }
 }
 
-fn send(app: &mut App, event: AgentEvent) {
+pub(super) fn send(app: &mut App, event: AgentEvent) {
     assert_eq!(app.update(Action::Planner(event)), None);
 }
 
-fn answer(app: &mut App, message: &str) {
+pub(super) fn answer(app: &mut App, message: &str) {
     send(app, AgentEvent::ThreadStarted("plan-1".into()));
     send(app, AgentEvent::PlannerReply(message.into()));
     send(app, AgentEvent::Completed);
@@ -80,7 +80,7 @@ fn start_worker(app: &mut App) {
     assert!(app.busy());
 }
 
-fn conversation(request: &PlannerRequest) -> Value {
+pub(super) fn conversation(request: &PlannerRequest) -> Value {
     let (instructions, json) = request.prompt.split_once("\nConversation:\n").unwrap();
     assert!(instructions.starts_with("# Planner instructions"));
     serde_json::from_str(json).unwrap()
@@ -433,7 +433,7 @@ fn planning_works_with_a_read_only_queue_and_during_skill_setup() {
             recovery_required: false,
         },
     );
-    app.update(Action::TogglePromptMode);
+    assert_eq!(app.prompt_mode, PromptMode::Planner);
     ask(&mut app, "Idea");
 
     let dir = std::env::temp_dir().join(format!("seigyo-planner-{}", std::process::id()));

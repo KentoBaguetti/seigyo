@@ -282,7 +282,13 @@ impl View {
             };
         }
         if code == F(7) {
-            self.picker = Some(crate::picker::Picker::new(self.role(app), app));
+            let planning = self.mode == Mode::Planner
+                || (self.mode == Dashboard && self.focus == Focus::Planner);
+            self.picker = Some(if planning && app.planner.draft.is_some() {
+                crate::picker::Picker::for_draft(app)
+            } else {
+                crate::picker::Picker::new(self.role(app), app)
+            });
             return None;
         }
         if code == F(8) {
@@ -310,11 +316,12 @@ impl View {
             return None;
         }
         let planning = typing || (self.mode == Dashboard && self.focus == Focus::Planner);
-        if planning
-            && matches!(code, Char('n' | 'N'))
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
-            return Some(Action::NewIdea);
+        if planning && key.modifiers.contains(KeyModifiers::CONTROL) {
+            match code {
+                Char('n' | 'N') => return Some(Action::NewIdea),
+                Char('e' | 'E') => return Some(Action::EnqueueDraft),
+                _ => {}
+            }
         }
         if self.mode == Mode::Planner && !matches!(code, F(_)) {
             return match code {

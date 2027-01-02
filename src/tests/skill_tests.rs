@@ -92,6 +92,7 @@ fn inherited_names_are_grouped_and_each_duplicate_needs_an_explicit_choice() {
         let mut app = App::with_assignments(
             dir.assignments(&["a", "b", "missing", "other", "unique"], "rule"),
         );
+        app.prompt_mode = crate::app::PromptMode::DirectQueue;
         app.queue.resume();
         app.input.insert("draft");
         assert_eq!(
@@ -213,6 +214,7 @@ fn frozen_profiles_survive_revision_retries_and_changes_to_a_parent() {
         .use_for_session(Reviewer, "builtin.reviewer")
         .unwrap();
     let mut app = App::with_assignments(assignments);
+    app.prompt_mode = crate::app::PromptMode::DirectQueue;
     app.queue.resume();
     setup(&mut app, Action::Check);
     setup(&mut app, inventory(vec![skill("a", "/first")]));
@@ -688,6 +690,7 @@ fn unverified_install_requires_consent_for_a_replacement_after_retry_or_resubmis
         for cancel in [false, true] {
             for restored in [false, true] {
                 let mut app = App::with_assignments(dir.assignments(&["demo"], "rule"));
+                app.prompt_mode = crate::app::PromptMode::DirectQueue;
                 app.skills.directory = Some("/user".into());
                 app.input.insert("draft");
                 setup(&mut app, Action::Check);

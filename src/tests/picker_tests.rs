@@ -37,6 +37,7 @@ impl Fixture {
         let mut app = crate::startup(Some(&self.0), &self.0).0;
         app.queue_ownership = crate::app::QueueOwnershipState::MemoryOnly;
         app.queue.resume();
+        app.prompt_mode = crate::app::PromptMode::DirectQueue;
         app
     }
 }

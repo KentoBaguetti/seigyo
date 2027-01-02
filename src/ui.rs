@@ -273,7 +273,11 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         Some(CancelTarget::Worker) => actions.push("Ctrl+C Cancel worker"),
         None => {}
     }
+    let draft_ready = app.planner.draft.is_some() && !app.planner.is_running();
     if view.mode == Mode::Planner {
+        if draft_ready {
+            actions.push("Ctrl+E Queue draft");
+        }
         actions.extend([
             "Enter Send",
             "Esc Back",
@@ -313,6 +317,9 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         } else if view.focus == Focus::Queue {
             actions.push("Enter Queue");
         } else if view.focus == Focus::Planner {
+            if draft_ready {
+                actions.push("Ctrl+E Queue draft");
+            }
             actions.extend(["Enter Chat", "↑↓ Scroll", "Ctrl+N New idea"]);
         }
         if app.can_revise() {
@@ -327,6 +334,9 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
                 PromptMode::Planner => "Enter Plan",
             });
             actions.push("Ctrl+T Mode");
+            if draft_ready {
+                actions.push("Ctrl+E Queue draft");
+            }
         }
         actions.push(if view.focus == Focus::Prompt {
             "Tab Logs"
@@ -383,7 +393,16 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let planner_focused = view.focus == Focus::Planner;
     // The smallest body has one spare row. The Planner uses it only while focused.
     let planner_only = planner_focused && area.height < 8;
-    let notice = preview.len().min(if area.height < 12 { 1 } else { 2 }) as u16;
+    let notice_rows = if area.height < 12 { 1 } else { 2 };
+    // A Planner notice that does not fit takes one full row, without the tag.
+    let short_notice = app
+        .planner_notice(area.width - 2)
+        .filter(|_| preview.len() > notice_rows);
+    let notice = if short_notice.is_some() {
+        1
+    } else {
+        preview.len().min(notice_rows) as u16
+    };
     let notice = if planner_only { 0 } else { notice };
     let open = u16::from(view.coder.open) + u16::from(view.reviewer.open);
     // An open Coder log carries the handoff arrow on its bottom border.
@@ -446,7 +465,12 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     if planner_height > 0 {
         planner_ui::draw(frame, app, view, planner_area);
     }
-    if notice > 0 {
+    if notice > 0
+        && let Some(text) = short_notice
+    {
+        let text = clip(&format!(" {text}"), info.width);
+        frame.render_widget(Line::from(text).fg(WARN), info);
+    } else if notice > 0 {
         let prefix = if workflow_notice.is_none() {
             " Notice "
         } else if app.busy() {
@@ -480,7 +504,9 @@ fn planner_chat(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     } else {
         2 + (lines as u16).clamp(1, (area.height / 3).min(8))
     };
-    let notice = app.prompt_notice.as_deref();
+    let notice = app
+        .planner_notice(area.width - 1)
+        .or(app.prompt_notice.as_deref());
     let [chat, info, input] =
         Layout::vertical([Min(3), Length(u16::from(notice.is_some())), Length(prompt)]).areas(area);
     planner_ui::draw(frame, app, view, chat);
@@ -989,8 +1015,8 @@ pub(crate) fn draw_rows(
 }
 
 const HELP: &str = "Prompt
-  Enter       Enqueue (Direct Queue) or message Planner
-  Ctrl+T      Toggle [Direct Queue] / [Planner]
+  Enter       Message Planner or enqueue (Direct Queue)
+  Ctrl+T      Toggle [Planner] / [Direct Queue]
   ← →         Move cursor · Home / End jump
   ↑ ↓         Recall requests or restore draft
   Backspace / Delete   Remove character
@@ -1008,6 +1034,8 @@ Workflow
 Planner (reads code, never edits)
   Enter       Open full-size chat from the Planner pane
   PgUp / PgDn Scroll the full-size chat
+  Ctrl+E      Send the draft to the task queue
+  F7          Pick profiles for the draft
   Ctrl+N      New idea: clear chat and draft
 
 Navigation
