@@ -410,3 +410,27 @@ async fn cancellation_kills_a_process_that_ignores_the_first_signal() {
     assert!(crate::process_group::is_gone(line.parse().unwrap()).await);
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
 }
+
+#[tokio::test]
+async fn codex_can_write_while_it_stops_its_commands() {
+    // The output is larger than a pipe buffer, so an unread pipe would block the trap.
+    let script = r#"set -m
+sleep 30 >/dev/null 2>&1 & command=$!
+stop() {
+    for i in 1 2 3; do printf '%0100000d\n' 0; printf '%0100000d\n' 0 >&2; done
+    kill "$command"
+    exit 1
+}
+trap stop TERM
+echo "COMMAND=$command"
+while :; do wait; done"#;
+    let (line, _) = cancel_after_first_line(script).await;
+    let id: u32 = line.strip_prefix("COMMAND=").unwrap().parse().unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !crate::process_group::nothing_can_run(id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the command survived");
+}
