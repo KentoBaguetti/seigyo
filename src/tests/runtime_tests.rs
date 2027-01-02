@@ -149,6 +149,15 @@ async fn stopping_the_planner_kills_its_helpers_even_with_a_full_event_channel()
     assert!(!helper.status.success(), "planner helper survived");
 }
 
+/// A parent that does not collect its processes can leave defunct ones in a stopped group.
+#[cfg(unix)]
+async fn no_helper_can_run(pgid: u32) -> bool {
+    agent::process_group_is_gone(pgid).await
+        || crate::defunct::only_defunct_members_remain(pgid).await
+        // The last defunct process can go between the first two checks.
+        || agent::process_group_is_gone(pgid).await
+}
+
 /// Starts a helper whose group leader has already exited, as after an unconfirmed stop.
 #[cfg(unix)]
 async fn orphaned_group() -> u32 {
@@ -159,7 +168,7 @@ async fn orphaned_group() -> u32 {
     let mut leader = command.spawn().unwrap();
     let pgid = leader.id().unwrap();
     leader.wait().await.unwrap();
-    assert!(!agent::process_group_is_gone(pgid).await);
+    assert!(!no_helper_can_run(pgid).await);
     pgid
 }
 
@@ -199,11 +208,14 @@ async fn unconfirmed_planner_stop_retries_cleanup_then_confirms_once() {
         })
         .await
         .unwrap();
-        assert!(agent::process_group_is_gone(pgid).await);
+        assert!(no_helper_can_run(pgid).await);
         assert!(runtime.planner_cleanup.is_none() && runtime.active.is_some());
         assert!(runtime.next_action().is_none());
     }
 }
+
+#[cfg(unix)]
+const LIVE_HELPER: &str = "sleep 30 >/dev/null 2>&1 & exit 0";
 
 /// Returns a group whose leader exited but stays defunct until the caller waits for it.
 #[cfg(unix)]
@@ -223,10 +235,7 @@ async fn group_with_defunct_leader(script: &str) -> std::process::Child {
 #[tokio::test]
 async fn planner_cleanup_ends_when_only_defunct_processes_remain() {
     use crate::defunct::only_defunct_members_remain;
-    for (script, live_helper) in [
-        ("exit 0", false),
-        ("sleep 30 >/dev/null 2>&1 & exit 0", true),
-    ] {
+    for (script, live_helper) in [("exit 0", false), (LIVE_HELPER, true)] {
         let mut leader = group_with_defunct_leader(script).await;
         let pgid = leader.id();
         assert!(!agent::process_group_is_gone(pgid).await);
@@ -254,16 +263,34 @@ async fn planner_cleanup_ends_when_only_defunct_processes_remain() {
     }
 }
 
+/// Covers a group that can disappear and one that keeps its defunct leader past the assertion.
+#[cfg(unix)]
+async fn assert_shutdown_stops_helpers(runtime_for: impl Fn(u32) -> Runtime) {
+    for hold_leader in [false, true] {
+        let (pgid, leader) = if hold_leader {
+            let leader = group_with_defunct_leader(LIVE_HELPER).await;
+            (leader.id(), Some(leader))
+        } else {
+            (orphaned_group().await, None)
+        };
+        assert!(!no_helper_can_run(pgid).await);
+        runtime_for(pgid).stop_planner(Duration::from_secs(3)).await;
+        assert!(no_helper_can_run(pgid).await);
+        if let Some(mut leader) = leader {
+            assert!(!agent::process_group_is_gone(pgid).await);
+            leader.wait().unwrap();
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn shutdown_waits_for_a_running_planner_cleanup() {
-    let pgid = orphaned_group().await;
-    let mut runtime = Runtime {
+    assert_shutdown_stops_helpers(|pgid| Runtime {
         planner_cleanup: Some(PlannerCleanup::start(Some(pgid))),
         ..Runtime::default()
-    };
-    runtime.stop_planner(Duration::from_secs(3)).await;
-    assert!(agent::process_group_is_gone(pgid).await);
+    })
+    .await;
 }
 
 #[cfg(unix)]
@@ -291,7 +318,7 @@ async fn shutdown_never_signals_again_when_a_cleanup_owns_the_stop() {
         let elapsed = start.elapsed();
         assert_eq!(elapsed < Duration::from_millis(150), finished);
         assert!(elapsed < Duration::from_secs(2));
-        assert!(!agent::process_group_is_gone(unrelated).await);
+        assert!(!no_helper_can_run(unrelated).await);
     }
     agent::clean_up_planner_group(unrelated).await;
 }
@@ -299,14 +326,15 @@ async fn shutdown_never_signals_again_when_a_cleanup_owns_the_stop() {
 #[cfg(unix)]
 #[tokio::test]
 async fn shutdown_starts_cleanup_for_an_active_planner_that_cannot_confirm_its_stop() {
-    let pgid = orphaned_group().await;
-    let (mut runtime, events, _commands) = active(AgentRole::Coder);
-    let slot = runtime.active.take().unwrap();
-    slot.pgid.set(pgid).unwrap();
-    runtime.planner = Some(slot);
-    events
-        .try_send(AgentEvent::UnconfirmedStop("lost".into()))
-        .unwrap();
-    runtime.stop_planner(Duration::from_secs(3)).await;
-    assert!(agent::process_group_is_gone(pgid).await);
+    assert_shutdown_stops_helpers(|pgid| {
+        let (mut runtime, events, _commands) = active(AgentRole::Coder);
+        let slot = runtime.active.take().unwrap();
+        slot.pgid.set(pgid).unwrap();
+        runtime.planner = Some(slot);
+        events
+            .try_send(AgentEvent::UnconfirmedStop("lost".into()))
+            .unwrap();
+        runtime
+    })
+    .await;
 }
