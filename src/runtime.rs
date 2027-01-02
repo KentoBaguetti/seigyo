@@ -107,8 +107,9 @@ impl Runtime {
                     return Some(Action::ResumeQueue);
                 }
                 let (tx, report) = tokio::sync::oneshot::channel();
+                let watchdog = self.watchdog.clone();
                 let task = tokio::spawn(async move {
-                    let _ = tx.send(crate::skills::execute(job).await);
+                    let _ = tx.send(crate::skills::execute(job, &watchdog).await);
                 });
                 self.setup = Some(Setup { report, task });
             }

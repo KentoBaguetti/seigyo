@@ -2,7 +2,7 @@ mod install;
 mod inventory;
 pub mod screen;
 
-use crate::launch::Choices;
+use crate::{launch::Choices, watchdog::WatchdogHandle};
 use seigyo::{
     assignments::{
         AgentRole::{Coder, Reviewer},
@@ -10,7 +10,10 @@ use seigyo::{
     },
     profiles::Registry,
 };
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -60,14 +63,18 @@ impl Report {
     }
 }
 
-pub async fn execute(job: Job) -> Report {
+pub async fn execute(job: Job, watchdog: &WatchdogHandle) -> Report {
     let installation = match job {
-        Job::Install(plan) => Some(install::run(plan, inventory::validate).await),
+        Job::Install(plan) => {
+            let validate =
+                async |home: &Path, name: &str| inventory::validate(home, name, watchdog).await;
+            Some(install::run(plan, watchdog, validate).await)
+        }
         Job::Discover => None,
         Job::Cancel => unreachable!(),
     };
     Report {
-        inventory: inventory::discover().await,
+        inventory: inventory::discover(watchdog).await,
         installation,
     }
 }
