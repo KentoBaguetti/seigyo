@@ -129,7 +129,7 @@ impl ProcessGroup {
     /// confirmation after this, because helpers and commands can remain.
     pub async fn stop_leader(&self, child: &mut Child) {
         if let Some(id) = self.running_id() {
-            self.list_commands(id, child).await;
+            self.list_commands(id).await;
             // The pending SIGTERM takes effect when Codex continues.
             signal("TERM", id).await;
             signal("CONT", id).await;
@@ -137,12 +137,36 @@ impl ProcessGroup {
                 Ok(Some(status)) if is_shutdown(status) => {}
                 Ok(_) => self.ended_without_evidence(),
                 Err(_) => {
-                    self.list_commands(id, child).await;
+                    self.list_commands(id).await;
                     signal("KILL", id).await;
                 }
             }
         }
         let _ = child.kill().await;
+    }
+
+    /// Lists the commands while Codex is suspended, so that it cannot start one during the list.
+    async fn list_commands(&self, id: u32) {
+        self.ended_without_evidence();
+        for _ in 0..20 {
+            // A process that still starts can lose the signal, so send it each time.
+            signal("STOP", id).await;
+            let Some(rows) = usage::snapshot().await else {
+                continue;
+            };
+            if !usage::group_is_suspended(&rows, id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            // The first list can predate the suspension in part. Only a second one is complete.
+            if let Some(rows) = usage::snapshot().await
+                && usage::group_is_suspended(&rows, id)
+                && self.observe(&rows)
+            {
+                self.commands_are_listed();
+            }
+            return;
+        }
     }
 
     /// Waits for Codex, and records the commands that it starts until then.
@@ -163,19 +187,6 @@ impl ProcessGroup {
     fn retire(&self, id: u32) {
         self.0.stopped.store(true, Ordering::Release);
         self.0.watchdog.unregister(id);
-    }
-
-    /// Suspends Codex, so that it cannot start a command during or after the list.
-    async fn list_commands(&self, id: u32, child: &mut Child) {
-        signal("STOP", id).await;
-        let listed = usage::snapshot().await.is_some_and(|r| self.observe(&r));
-        // If Codex exited before the list, the system no longer links its commands to it.
-        let suspended = matches!(child.try_wait(), Ok(None));
-        if listed && suspended {
-            self.commands_are_listed();
-        } else {
-            self.ended_without_evidence();
-        }
     }
 
     fn commands<T>(&self, use_commands: impl FnOnce(&mut Commands) -> T) -> T {
