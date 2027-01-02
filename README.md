@@ -41,7 +41,7 @@ cargo build --locked
 
 Change to the Git checkout you want the agents to work in. It needs at least one commit for automatic review. Run the built binary using its absolute path, for example `/path/to/seigyo/target/debug/seigyo`. To work on Seigyo itself, run `cargo run --locked` from this checkout.
 
-Describe an idea and press **Enter** to talk to the planner. When the draft is ready, press **Ctrl+E** to queue it, then **F8** and **p** to start the queue. To skip planning, press **Ctrl+T** and type the task yourself.
+Describe an idea and press **Enter** to talk to the planner. When the draft is ready, press **Ctrl+E** to queue it, then **F8** and **p** to start the queue. If the project already has a saved queue, first press **F8**, **t** to take ownership and **Esc** to return. To skip planning, press **Ctrl+T** and type the task yourself.
 
 Press **F1** for shortcuts or **F6** for task details. **Ctrl+C** cancels a running agent or quits when idle.
 

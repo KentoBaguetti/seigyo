@@ -37,9 +37,9 @@ Seigyo starts in Planner mode. Describe an idea and press Enter. The Planner rea
 
 1. Send more messages to refine the draft. Press Enter on the Planner panel for a full-size chat.
 2. Press F7 on the Planner panel or in the full-size chat to choose the Coder and Reviewer profiles for the draft. Without a draft, F7 opens the project profiles, which each new draft inherits.
-3. Press Ctrl+E to queue the draft. The chat stays open for the next idea.
+3. Press Ctrl+E to queue the draft. The chat stays open for the next idea. If the queue is read-only, press F8, t to take ownership, and Esc first.
 
-If a profile needs a skill that Seigyo has not resolved, skill setup opens first. The draft joins the queue when setup finishes. If you cancel setup or the queue cannot save the task, the draft stays. Ctrl+E waits until the Planner finishes its current reply.
+If a profile needs a skill that Seigyo has not resolved, skill setup opens first. The draft joins the queue when setup finishes. If you cancel setup or the queue cannot save the task, the draft stays and a notice gives the reason. Ctrl+E does nothing while the Planner is replying, so press it again after the reply.
 
 The chat and draft exist only in memory, and a restart clears them. Codex saves no transcript of planning turns. Seigyo resends the chat on each turn, so the Planner can forget the oldest messages in a long chat.
 
