@@ -131,13 +131,12 @@ fn option_like_prompts_are_literal_on_fresh_and_resumed_threads() {
 
 #[test]
 fn planner_is_read_only_and_publishes_only_its_last_message() {
-    let fresh = args(ProcessRole::Planner, "plan".into(), None);
+    let args = planner_args();
+    assert!(args.contains(&"--ephemeral") && !args.contains(&"resume"));
     assert_eq!(
-        fresh[4..],
-        ["--sandbox", "read-only", "--skip-git-repo-check", "plan"]
+        args[5..],
+        ["--sandbox", "read-only", "--skip-git-repo-check", "-"]
     );
-    let resumed = args(ProcessRole::Planner, "-v flag?".into(), Some("t".into()));
-    assert_eq!(resumed[7..], ["resume", "t", "--", "-v flag?"]);
 
     let mut decoder = Decoder::new(ProcessRole::Planner);
     for (text, activity) in [

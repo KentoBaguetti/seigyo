@@ -238,7 +238,14 @@ impl Runtime {
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
         let pgid = ProcessGroup::default();
-        let task = tokio::spawn(agent::run_tracked(command, tx, rx, role, pgid.clone()));
+        let task = tokio::spawn(agent::run_tracked(
+            command,
+            tx,
+            rx,
+            role,
+            pgid.clone(),
+            None,
+        ));
         *slot = Some(ActiveAgent {
             role,
             commands,

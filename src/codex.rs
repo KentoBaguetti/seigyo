@@ -5,20 +5,33 @@ use crate::{
     usage::{TokenUsage, new_tokens},
 };
 
-pub(super) fn args(
-    role: impl Into<ProcessRole>,
-    prompt: String,
-    thread_id: Option<String>,
-) -> Vec<String> {
-    let sandbox = match role.into() {
-        ProcessRole::Worker(AgentRole::Coder) => "workspace-write",
-        ProcessRole::Worker(AgentRole::Reviewer) | ProcessRole::Planner => "read-only",
+const MODEL: &str = "gpt-6.1-terra";
+
+/// The Planner prompt arrives on stdin. `--ephemeral` keeps Codex from saving the conversation.
+pub(super) fn planner_args() -> [&'static str; 9] {
+    [
+        "exec",
+        "--ephemeral",
+        "--json",
+        "--model",
+        MODEL,
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "-",
+    ]
+}
+
+pub(super) fn args(role: AgentRole, prompt: String, thread_id: Option<String>) -> Vec<String> {
+    let sandbox = match role {
+        AgentRole::Coder => "workspace-write",
+        AgentRole::Reviewer => "read-only",
     };
     let mut args = vec![
         "exec".into(),
         "--json".into(),
         "--model".into(),
-        "gpt-6.1-terra".into(),
+        MODEL.into(),
         "--sandbox".into(),
         sandbox.into(),
         "--skip-git-repo-check".into(),

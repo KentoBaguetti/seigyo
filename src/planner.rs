@@ -4,9 +4,12 @@ use crate::{
     session::{AgentSession, Timer},
 };
 use seigyo::queue::TaskSpec;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const MAX_STDERR_LINES: usize = 5;
+
+/// Bounds the replayed messages so that a long chat cannot fill the model context.
+const MAX_HISTORY_BYTES: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEntry {
@@ -23,7 +26,7 @@ pub struct Draft {
     pub reviewer_profile: String,
 }
 
-/// One planning conversation. Seigyo keeps it in memory only.
+/// One planning conversation. It exists only in memory, and each turn replays it to Codex.
 pub struct PlannerSession {
     pub agent: AgentSession,
     pub chat: Vec<ChatEntry>,
@@ -35,6 +38,7 @@ pub struct PlannerSession {
     stderr: Vec<String>,
     reset_when_stopped: bool,
     cleanup_pending: bool,
+    history_trimmed: bool,
 }
 
 impl PlannerSession {
@@ -50,6 +54,7 @@ impl PlannerSession {
             stderr: Vec::new(),
             reset_when_stopped: false,
             cleanup_pending: false,
+            history_trimmed: false,
         }
     }
 
@@ -62,21 +67,54 @@ impl PlannerSession {
         self.cleanup_pending
     }
 
-    /// The instructions go out once per thread. A failed first turn drops its thread, so the
-    /// next turn sends them again.
     pub fn start_turn(&mut self, message: String) -> PlannerRequest {
         self.agent.timer = Timer::default();
         self.agent.begin_turn();
         self.replied = false;
         self.stderr.clear();
-        let thread_id = self.agent.thread_id.clone();
-        let prompt = if thread_id.is_none() {
-            format!("{PLANNER_INSTRUCTIONS}\nRequest:\n{message}")
-        } else {
-            message.clone()
-        };
+        let (messages, omitted) = self.history();
+        if omitted > 0 && !self.history_trimmed {
+            self.history_trimmed = true;
+            self.notice(
+                "This chat is long. The Planner no longer sees the oldest messages.".into(),
+            );
+        }
+        let conversation = json!({
+            "messages": messages,
+            "omitted_messages": omitted,
+            "current_draft": self.draft.as_ref().map(|draft| &draft.spec),
+            "message": message,
+        });
         self.chat.push(ChatEntry::User(message));
-        PlannerRequest { prompt, thread_id }
+        PlannerRequest {
+            prompt: format!("{PLANNER_INSTRUCTIONS}\nConversation:\n{conversation}"),
+        }
+    }
+
+    /// Returns the newest messages that fit, oldest first, and the number left out.
+    fn history(&self) -> (Vec<Value>, usize) {
+        let all = self
+            .chat
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::User(text) => Some(("developer", text)),
+                ChatEntry::Planner(text) => Some(("planner", text)),
+                ChatEntry::Draft(_) | ChatEntry::Notice(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let mut bytes = 0;
+        let mut kept = all
+            .iter()
+            .rev()
+            .take_while(|(_, text)| {
+                bytes += text.len();
+                bytes <= MAX_HISTORY_BYTES
+            })
+            .map(|(role, text)| json!({"role": role, "text": text}))
+            .collect::<Vec<_>>();
+        kept.reverse();
+        let omitted = all.len() - kept.len();
+        (kept, omitted)
     }
 
     /// Starts a new idea. Returns true if the caller must cancel the running turn first.
@@ -159,10 +197,7 @@ impl PlannerSession {
             _ => None,
         };
         self.agent.handle_event(event);
-        if let Some(mut text) = notice {
-            if !self.is_running() && self.agent.thread_id.is_none() {
-                text.push_str(" The next message starts a new conversation.");
-            }
+        if let Some(text) = notice {
             self.notice(text);
         }
     }

@@ -37,10 +37,10 @@ impl From<AgentRole> for ProcessRole {
     }
 }
 
+/// A complete Planner turn. Each turn replays the conversation because Codex does not store it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlannerRequest {
     pub prompt: String,
-    pub thread_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

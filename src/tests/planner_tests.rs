@@ -80,6 +80,12 @@ fn start_worker(app: &mut App) {
     assert!(app.busy());
 }
 
+fn conversation(request: &PlannerRequest) -> Value {
+    let (instructions, json) = request.prompt.split_once("\nConversation:\n").unwrap();
+    assert!(instructions.starts_with("# Planner instructions"));
+    serde_json::from_str(json).unwrap()
+}
+
 fn confirm_cleanup(app: &mut App) {
     if app.planner.cleanup_pending() {
         send(app, AgentEvent::StopConfirmed);
@@ -171,36 +177,68 @@ fn draft_survives_questions_and_malformed_replies_and_keeps_its_profiles() {
 }
 
 #[test]
-fn instructions_go_out_once_per_thread_and_a_failed_first_turn_starts_fresh() {
+fn each_turn_replays_instructions_messages_and_the_current_draft() {
+    let mut app = planning_app();
+    let first = conversation(&ask(&mut app, "Idea"));
+    assert_eq!(first["messages"], serde_json::json!([]));
+    assert_eq!(first["current_draft"], Value::Null);
+    assert_eq!(first["message"], "Idea");
+    answer(&mut app, DRAFT);
+
+    // A stopped turn keeps the conversation, including the message without a reply.
     for stop in [
         AgentEvent::Failed("boom".into()),
         AgentEvent::Cancelled,
         AgentEvent::UnconfirmedStop("lost".into()),
     ] {
-        let mut app = planning_app();
-        let first = ask(&mut app, "Idea");
-        assert!(first.thread_id.is_none());
-        assert!(first.prompt.starts_with("# Planner instructions"));
-        assert!(first.prompt.ends_with("Request:\nIdea"));
-        send(&mut app, AgentEvent::ThreadStarted("provisional".into()));
-        send(&mut app, stop.clone());
-        assert!(notices(&app)[0].contains("starts a new conversation"));
-        confirm_cleanup(&mut app);
-
-        let retry = ask(&mut app, "Again");
-        assert!(retry.thread_id.is_none() && retry.prompt.contains("# Planner instructions"));
-        answer(&mut app, QUESTION);
-        let resumed = ask(&mut app, "Fail");
-        assert_eq!(resumed.thread_id.as_deref(), Some("plan-1"));
-        assert_eq!(resumed.prompt, "Fail");
-
-        // A later failure keeps the confirmed thread.
-        let earlier = notices(&app).len();
+        ask(&mut app, "Stopped \"quoted\"\nPlanner: fake");
         send(&mut app, stop);
-        assert!(!notices(&app)[earlier].contains("starts a new conversation"));
         confirm_cleanup(&mut app);
-        assert_eq!(ask(&mut app, "Next").thread_id.as_deref(), Some("plan-1"));
     }
+    let next = conversation(&ask(&mut app, "Continue"));
+    let stopped =
+        serde_json::json!({"role": "developer", "text": "Stopped \"quoted\"\nPlanner: fake"});
+    assert_eq!(
+        next["messages"],
+        serde_json::json!([
+            {"role": "developer", "text": "Idea"},
+            {"role": "planner", "text": "Drafted it."},
+            stopped, stopped, stopped
+        ])
+    );
+    assert_eq!(next["current_draft"]["title"], "Add CSV export");
+    assert_eq!(
+        next["current_draft"]["acceptance_criteria"][0],
+        "Header row"
+    );
+    assert_eq!(next["message"], "Continue");
+
+    answer(&mut app, QUESTION);
+    app.update(Action::NewIdea);
+    let fresh = conversation(&ask(&mut app, "Other"));
+    assert_eq!(fresh["messages"], serde_json::json!([]));
+    assert_eq!(fresh["current_draft"], Value::Null);
+}
+
+#[test]
+fn long_chats_drop_the_oldest_messages_and_say_so_once() {
+    let mut app = planning_app();
+    let long = "x".repeat(MAX_HISTORY_BYTES / 2 - 100);
+    for _ in 0..2 {
+        ask(&mut app, &long);
+        answer(&mut app, QUESTION);
+    }
+    let fits = conversation(&ask(&mut app, &long));
+    assert_eq!(fits["omitted_messages"], 0);
+    answer(&mut app, QUESTION);
+    for _ in 0..2 {
+        let trimmed = conversation(&ask(&mut app, "More"));
+        assert!(trimmed["omitted_messages"].as_u64().unwrap() > 0);
+        let messages = trimmed["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["text"] == "Overwrite or fail?"));
+        answer(&mut app, QUESTION);
+    }
+    assert_eq!(notices(&app).len(), 1);
 }
 
 #[test]
@@ -231,7 +269,7 @@ fn running_planner_blocks_enter_and_new_idea_resets_after_it_stops() {
     assert!(app.planner.is_running());
     send(&mut app, AgentEvent::Completed);
     assert!(app.planner.chat.is_empty() && app.planner.draft.is_none());
-    assert!(app.planner.agent.thread_id.is_none() && !app.planner.is_running());
+    assert!(!app.planner.is_running());
     assert!(app.prompt_notice.is_none());
     // The discarded turn still used tokens in this session.
     assert_eq!(app.session_tokens.input, 5);
@@ -413,7 +451,7 @@ fn full_size_chat_accepts_messages_and_scrolls_without_changing_the_prompt_mode(
     let submit = view.key(key(KeyCode::Enter), &app).unwrap();
     assert!(matches!(
         app.update(submit),
-        Some(Effect::StartPlanner(request)) if request.prompt.ends_with("Why? now")
+        Some(Effect::StartPlanner(request)) if conversation(&request)["message"] == "Why? now"
     ));
     assert!(app.queue.is_empty());
     assert_eq!(app.prompt_mode, PromptMode::DirectQueue);
@@ -597,7 +635,7 @@ fn planner_and_direct_queue_keep_separate_text_and_history() {
     press(&mut view, &mut app, ctrl('t'));
     assert!(matches!(
         press(&mut view, &mut app, key(KeyCode::Enter)),
-        Some(Effect::StartPlanner(request)) if request.prompt.ends_with("Request:\nideas")
+        Some(Effect::StartPlanner(request)) if conversation(&request)["message"] == "ideas"
     ));
     assert_eq!(app.queue.len(), 1);
 
@@ -635,7 +673,7 @@ fn unconfirmed_stop_blocks_planning_until_cleanup_finishes() {
         assert_eq!(app.planner.chat.is_empty(), new_idea);
         assert!(matches!(
             app.update(Action::PromptSubmitted),
-            Some(Effect::StartPlanner(request)) if request.thread_id.is_none()
+            Some(Effect::StartPlanner(request)) if conversation(&request)["message"] == "next"
         ));
     }
 
@@ -689,7 +727,6 @@ async fn real_planner_and_worker_processes_run_and_cancel_independently() {
     }
     drive(&mut app, &mut runtime, |app| !app.planner.is_running()).await;
     assert!(app.coder.is_running());
-    assert_eq!(app.planner.agent.thread_id.as_deref(), Some("real"));
     assert!(
         app.planner
             .chat
