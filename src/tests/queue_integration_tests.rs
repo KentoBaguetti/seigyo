@@ -12,7 +12,7 @@ use ratatui::{Terminal, backend::TestBackend, layout::Size};
 use seigyo::{
     assignments::Assignments,
     profiles::{CODER, REVIEWER, Registry},
-    queue::{QueueMode, TaskId, TaskSpec, TaskStatus},
+    queue::{QueueMode, TaskId, TaskQueue, TaskSpec, TaskStatus},
     queue_store::{OWNERSHIP_LOST_MESSAGE, QueueStore},
 };
 use std::{
@@ -682,6 +682,106 @@ fn f8_queue_view_pagination_editor_per_task_f7_and_layout_breakpoints() {
     assert_eq!(view.mode, Mode::Dashboard);
     assert_eq!(view.focus, Focus::Queue);
     assert_eq!(app.input.text(), "keep my prompt draft");
+}
+
+fn seed_queue_for_controls(home: &Path, project: &Path) -> QueueStore {
+    fs::create_dir_all(project).unwrap();
+    let (_, store) = crate::startup(Some(home), project);
+    let store = store.unwrap();
+    let mut queue = TaskQueue::new();
+    for title in ["Retry me", "Keep me", "Delete me", "Already skipped"] {
+        queue
+            .enqueue(TaskSpec::new(title, "Goal", vec![]), CODER, REVIEWER)
+            .unwrap();
+    }
+    queue
+        .mark_needs_attention(TaskId(1), Some("Review failed".into()))
+        .unwrap();
+    queue.skip(TaskId(4)).unwrap();
+    store.try_claim_new(&queue).unwrap();
+    store
+}
+
+#[test]
+fn queue_mutation_shortcuts_persist_changes_and_keep_the_reordered_task_selected() {
+    let dir = TempDir::new();
+    let project = dir.path().join("project");
+    let store = seed_queue_for_controls(dir.path(), &project);
+    let (mut app, _) = crate::startup(Some(dir.path()), &project);
+    let mut runtime = Runtime::with_queue_store(Some(store.clone()));
+    let mut view = View::default();
+    view.key(key(KeyCode::F(8)), &app);
+    screen(&app, &mut view, 80, 24);
+
+    let mut press = |shortcut, app: &mut App, view: &mut View| {
+        let action = view.key(key(KeyCode::Char(shortcut)), app).unwrap();
+        let effect = app.update(action);
+        assert_eq!(run_queue_effects(app, &mut runtime, effect), None);
+        let persisted = store.load().unwrap();
+        assert_eq!(persisted, app.queue, "shortcut {shortcut}");
+        persisted
+    };
+
+    press('t', &mut app, &mut view);
+    let retried = press('r', &mut app, &mut view);
+    let task = retried.get(TaskId(1)).unwrap();
+    assert_eq!(task.status, TaskStatus::Queued);
+    assert_eq!(task.note, None);
+
+    let moved_down = press(']', &mut app, &mut view);
+    assert_eq!(moved_down.tasks()[0].id, TaskId(2));
+    assert_eq!(moved_down.tasks()[1].id, TaskId(1));
+    assert_eq!(view.queue.selected_task(&app).unwrap().id, TaskId(1));
+
+    let moved_up = press('[', &mut app, &mut view);
+    assert_eq!(moved_up, retried);
+    assert_eq!(view.queue.selected_task(&app).unwrap().id, TaskId(1));
+
+    let skipped = press('s', &mut app, &mut view);
+    assert_eq!(skipped.get(TaskId(1)).unwrap().status, TaskStatus::Skipped);
+
+    view.key(key(KeyCode::Down), &app);
+    view.key(key(KeyCode::Down), &app);
+    assert_eq!(view.queue.selected_task(&app).unwrap().id, TaskId(3));
+    let deleted = press('d', &mut app, &mut view);
+    assert!(deleted.get(TaskId(3)).is_none());
+
+    let cleared = press('c', &mut app, &mut view);
+    assert_eq!(cleared.tasks(), &[retried.get(TaskId(2)).unwrap().clone()]);
+}
+
+#[test]
+fn read_only_queue_shortcuts_leave_the_queue_unchanged() {
+    let dir = TempDir::new();
+    let project = dir.path().join("project");
+    let store = seed_queue_for_controls(dir.path(), &project);
+    let (_owner, original) = store.try_take_ownership().unwrap();
+    let (mut app, _) = crate::startup(Some(dir.path()), &project);
+    let mut view = View::default();
+    view.key(key(KeyCode::F(8)), &app);
+    screen(&app, &mut view, 80, 24);
+    assert!(matches!(
+        app.queue_ownership,
+        QueueOwnershipState::ReadOnly { .. }
+    ));
+
+    for (shortcut, selected) in [('r', 1), ('s', 1), ('d', 1), ('c', 1), ('[', 2)] {
+        if selected == 2 {
+            view.key(key(KeyCode::Down), &app);
+        }
+        let action = view.key(key(KeyCode::Char(shortcut)), &app).unwrap();
+        assert_eq!(app.update(action), None, "shortcut {shortcut}");
+        assert_eq!(app.queue, original, "shortcut {shortcut}");
+        assert_eq!(store.load().unwrap(), original, "shortcut {shortcut}");
+        assert_eq!(view.queue.selected_task(&app).unwrap().id, TaskId(selected));
+        let rendered = screen(&app, &mut view, 80, 24);
+        assert!(rendered.contains("Queue is read-only"), "{rendered}");
+    }
+
+    assert!(view.key(key(KeyCode::Char('e')), &app).is_none());
+    assert!(!view.queue.editor_open());
+    let rendered = screen(&app, &mut view, 80, 24);
+    assert!(rendered.contains("Queue is read-only"), "{rendered}");
 }
 
 #[test]
