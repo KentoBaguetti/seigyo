@@ -229,10 +229,17 @@ fn event_loop(
     let mut view = View::default();
     let mut workspace = workspace::watch();
 
-    dispatch(app, runtime, Action::Skills(skills::Action::Check));
+    dispatch(
+        app,
+        runtime,
+        Action::Skills(skills::Action::Check),
+        terminate,
+    );
     while !app.should_quit && !terminate.load(Ordering::Relaxed) {
-        while let Some(action) = runtime.next_action() {
-            dispatch(app, runtime, action);
+        while !terminate.load(Ordering::Relaxed)
+            && let Some(action) = runtime.next_action()
+        {
+            dispatch(app, runtime, action, terminate);
         }
         if let Ok(snapshot) = workspace.try_recv() {
             view.workspace = snapshot;
@@ -245,18 +252,29 @@ fn event_loop(
                 return Err(io::Error::other("The terminal input reader stopped."));
             }
         };
+        if terminate.load(Ordering::Relaxed) {
+            break;
+        }
         if let Some(action) = view.event(event, app, terminal.size()?) {
-            dispatch(app, runtime, action);
+            dispatch(app, runtime, action, terminate);
         }
     }
     Ok(())
 }
 
-fn dispatch(app: &mut App, runtime: &mut Runtime, mut action: Action) {
+fn dispatch(app: &mut App, runtime: &mut Runtime, mut action: Action, terminate: &AtomicBool) {
     while let Some(effect) = app.update(action) {
+        // A finished run can still save its result, but nothing new can start.
+        if terminate.load(Ordering::Relaxed) && effect.starts_work() {
+            break;
+        }
         let Some(next) = runtime.execute(effect) else {
             break;
         };
         action = next;
     }
 }
+
+#[cfg(test)]
+#[path = "tests/dispatch_tests.rs"]
+mod tests;

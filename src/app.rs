@@ -201,6 +201,24 @@ pub enum Effect {
     CancelPlanner,
 }
 
+impl Effect {
+    /// Returns true if the effect starts a process or records that a task starts.
+    pub fn starts_work(&self) -> bool {
+        match self {
+            Self::Skills(job) => *job != crate::skills::Job::Cancel,
+            Self::StartAgent { .. }
+            | Self::StartPlanner(_)
+            | Self::Queue(QueueEffect::SaveRunning(_)) => true,
+            Self::CaptureBaseline
+            | Self::SaveProjectDefault(..)
+            | Self::SaveProfile(_)
+            | Self::Queue(_)
+            | Self::CancelAgent
+            | Self::CancelPlanner => false,
+        }
+    }
+}
+
 enum PendingQueueAction {
     Dequeue(TaskId),
     EnqueueDraft,
