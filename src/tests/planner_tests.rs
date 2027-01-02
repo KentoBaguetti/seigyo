@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     app::{
-        Action, App, CancelTarget, Effect, PLANNER_BUSY_NOTICE, PLANNER_CLEANUP_NOTICE, PromptMode,
-        QueueOwnershipState,
+        Action, App, CancelTarget, Effect, PLANNER_BUSY_NOTICE, PLANNER_CLEANUP_NOTICE,
+        PLANNER_TOO_LONG_NOTICE, PromptMode, QueueOwnershipState,
     },
     event::{AgentRole, ProcessRole},
     runtime::Runtime,
@@ -223,22 +223,82 @@ fn each_turn_replays_instructions_messages_and_the_current_draft() {
 #[test]
 fn long_chats_drop_the_oldest_messages_and_say_so_once() {
     let mut app = planning_app();
-    let long = "x".repeat(MAX_HISTORY_BYTES / 2 - 100);
-    for _ in 0..2 {
-        ask(&mut app, &long);
+    let long = "x".repeat(MAX_REQUEST_BYTES / 4);
+    for _ in 0..3 {
+        assert_eq!(conversation(&ask(&mut app, &long))["omitted_messages"], 0);
         answer(&mut app, QUESTION);
     }
-    let fits = conversation(&ask(&mut app, &long));
-    assert_eq!(fits["omitted_messages"], 0);
-    answer(&mut app, QUESTION);
     for _ in 0..2 {
-        let trimmed = conversation(&ask(&mut app, "More"));
+        let request = ask(&mut app, &long);
+        assert!(request.prompt.len() <= MAX_REQUEST_BYTES);
+        let trimmed = conversation(&request);
         assert!(trimmed["omitted_messages"].as_u64().unwrap() > 0);
         let messages = trimmed["messages"].as_array().unwrap();
-        assert!(messages.iter().any(|m| m["text"] == "Overwrite or fail?"));
+        assert_eq!(messages.last().unwrap()["text"], "Overwrite or fail?");
         answer(&mut app, QUESTION);
     }
     assert_eq!(notices(&app).len(), 1);
+}
+
+#[test]
+fn escaped_history_and_a_large_draft_stay_inside_the_request_budget() {
+    let mut app = planning_app();
+    ask(&mut app, "Export");
+    let goal = "g\n".repeat(MAX_REQUEST_BYTES / 10);
+    answer(
+        &mut app,
+        &json!({
+            "reply": "Drafted it.",
+            "draft_spec": {"title": "Big", "goal": goal, "acceptance_criteria": []},
+        })
+        .to_string(),
+    );
+    // Each of these bytes needs six in JSON.
+    let escaped = "\u{1}".repeat(MAX_REQUEST_BYTES / 20);
+    let mut omitted = 0;
+    for _ in 0..4 {
+        let request = ask(&mut app, &escaped);
+        assert!(request.prompt.len() <= MAX_REQUEST_BYTES);
+        let conversation = conversation(&request);
+        assert_eq!(conversation["message"], escaped);
+        assert_eq!(conversation["current_draft"]["title"], "Big");
+        omitted = conversation["omitted_messages"].as_u64().unwrap();
+        answer(&mut app, QUESTION);
+    }
+    assert!(omitted > 0);
+}
+
+#[test]
+fn a_message_that_cannot_fit_stays_in_the_editor_and_starts_no_turn() {
+    let mut app = planning_app();
+    ask(&mut app, "Export");
+    answer(&mut app, DRAFT);
+    let chat = app.planner.chat.clone();
+    let paste = "x".repeat(MAX_REQUEST_BYTES);
+    app.planner_input.insert(&paste);
+    assert_eq!(app.update(Action::PromptSubmitted), None);
+    assert_eq!(app.planner_input.text(), paste);
+    assert_eq!(app.prompt_notice.as_deref(), Some(PLANNER_TOO_LONG_NOTICE));
+    assert!(!app.planner.is_running());
+    assert_eq!(app.planner.chat, chat);
+    app.workflow.notice = Some("Old finding".into());
+    assert!(screen(&app, &mut View::default(), 80, 24).contains("too long"));
+
+    // The exact limit fits, and one more byte does not.
+    app.planner_input.take();
+    let overhead = app.planner.request("").unwrap().0.len();
+    let history = serde_json::to_string(
+        &conversation(&PlannerRequest {
+            prompt: app.planner.request("").unwrap().0,
+        })["messages"],
+    )
+    .unwrap()
+    .len()
+        - 2;
+    let limit = MAX_REQUEST_BYTES - (overhead - history);
+    assert!(app.planner.request(&"x".repeat(limit + 1)).is_none());
+    let (prompt, omitted) = app.planner.request(&"x".repeat(limit)).unwrap();
+    assert_eq!((prompt.len(), omitted), (MAX_REQUEST_BYTES, 2));
 }
 
 #[test]

@@ -19,6 +19,7 @@ use crate::{
 
 pub const PLANNER_BUSY_NOTICE: &str = "Planner is still working. Your text is kept.";
 pub const PLANNER_CLEANUP_NOTICE: &str = "Waiting for old Planner processes to stop.";
+pub const PLANNER_TOO_LONG_NOTICE: &str = "Message and draft are too long. Your text is kept.";
 
 /// The process that Ctrl+C stops first. The other one is the fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,8 +691,12 @@ impl App {
             self.prompt_notice = Some(notice.into());
             return None;
         }
-        let message = self.planner_input.take();
-        Some(Effect::StartPlanner(self.planner.start_turn(message)))
+        let Some(request) = self.planner.start_turn(self.planner_input.text()) else {
+            self.prompt_notice = Some(PLANNER_TOO_LONG_NOTICE.into());
+            return None;
+        };
+        self.planner_input.take();
+        Some(Effect::StartPlanner(request))
     }
 
     /// Planner events must not change the workflow, the queue, or the worker stop guard.
@@ -716,7 +721,7 @@ impl App {
     pub fn has_planner_notice(&self) -> bool {
         matches!(
             self.prompt_notice.as_deref(),
-            Some(PLANNER_BUSY_NOTICE | PLANNER_CLEANUP_NOTICE)
+            Some(PLANNER_BUSY_NOTICE | PLANNER_CLEANUP_NOTICE | PLANNER_TOO_LONG_NOTICE)
         )
     }
 

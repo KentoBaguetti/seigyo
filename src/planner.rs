@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 const MAX_STDERR_LINES: usize = 5;
 
-/// Bounds the replayed messages so that a long chat cannot fill the model context.
-const MAX_HISTORY_BYTES: usize = 200_000;
+/// Bounds the complete request so that a long chat or paste cannot fill the model context.
+const MAX_REQUEST_BYTES: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEntry {
@@ -67,54 +67,59 @@ impl PlannerSession {
         self.cleanup_pending
     }
 
-    pub fn start_turn(&mut self, message: String) -> PlannerRequest {
+    /// Returns `None` and changes nothing if the message and draft do not fit in one request.
+    pub fn start_turn(&mut self, message: &str) -> Option<PlannerRequest> {
+        let (prompt, omitted) = self.request(message)?;
         self.agent.timer = Timer::default();
         self.agent.begin_turn();
         self.replied = false;
         self.stderr.clear();
-        let (messages, omitted) = self.history();
         if omitted > 0 && !self.history_trimmed {
             self.history_trimmed = true;
             self.notice(
                 "This chat is long. The Planner no longer sees the oldest messages.".into(),
             );
         }
-        let conversation = json!({
-            "messages": messages,
-            "omitted_messages": omitted,
-            "current_draft": self.draft.as_ref().map(|draft| &draft.spec),
-            "message": message,
-        });
-        self.chat.push(ChatEntry::User(message));
-        PlannerRequest {
-            prompt: format!("{PLANNER_INSTRUCTIONS}\nConversation:\n{conversation}"),
-        }
+        self.chat.push(ChatEntry::User(message.to_owned()));
+        Some(PlannerRequest { prompt })
     }
 
-    /// Returns the newest messages that fit, oldest first, and the number left out.
-    fn history(&self) -> (Vec<Value>, usize) {
+    /// Builds the prompt with the newest messages that fit, oldest first. Also returns the
+    /// number of messages left out.
+    fn request(&self, message: &str) -> Option<(String, usize)> {
         let all = self
             .chat
             .iter()
             .filter_map(|entry| match entry {
-                ChatEntry::User(text) => Some(("developer", text)),
-                ChatEntry::Planner(text) => Some(("planner", text)),
+                ChatEntry::User(text) => Some(json!({"role": "developer", "text": text})),
+                ChatEntry::Planner(text) => Some(json!({"role": "planner", "text": text})),
                 ChatEntry::Draft(_) | ChatEntry::Notice(_) => None,
             })
             .collect::<Vec<_>>();
-        let mut bytes = 0;
-        let mut kept = all
+        let assemble = |messages: &[Value], omitted: usize| {
+            let conversation = json!({
+                "messages": messages,
+                "omitted_messages": omitted,
+                "current_draft": self.draft.as_ref().map(|draft| &draft.spec),
+                "message": message,
+            });
+            format!("{PLANNER_INSTRUCTIONS}\nConversation:\n{conversation}")
+        };
+        // The full count has the most digits, so the real one cannot make the prompt longer.
+        let mut room = MAX_REQUEST_BYTES.checked_sub(assemble(&[], all.len()).len())?;
+        let kept = all
             .iter()
             .rev()
-            .take_while(|(_, text)| {
-                bytes += text.len();
-                bytes <= MAX_HISTORY_BYTES
+            .take_while(|message| {
+                // Count the JSON form, because escapes can make it longer than the text.
+                let separator = 1;
+                let fits = room.checked_sub(message.to_string().len() + separator);
+                room = fits.unwrap_or(room);
+                fits.is_some()
             })
-            .map(|(role, text)| json!({"role": role, "text": text}))
-            .collect::<Vec<_>>();
-        kept.reverse();
-        let omitted = all.len() - kept.len();
-        (kept, omitted)
+            .count();
+        let omitted = all.len() - kept;
+        Some((assemble(&all[omitted..], omitted), omitted))
     }
 
     /// Starts a new idea. Returns true if the caller must cancel the running turn first.
