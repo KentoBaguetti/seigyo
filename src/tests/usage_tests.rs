@@ -155,7 +155,11 @@ fn a_group_is_suspended_only_if_no_member_can_run() {
         state,
         ..row(pid, 1, 0, 0)
     };
-    let suspended = |rows: &[ProcRow]| group_is_suspended(rows, 100);
+    let listed = |rows: &[ProcRow], complete| {
+        let rows = rows.to_vec();
+        group_is_suspended(&Listing { rows, complete }, 100)
+    };
+    let suspended = |rows: &[ProcRow]| listed(rows, true);
     let other = row(900, 1, 0, 0);
     assert!(suspended(&[member(100, 'T'), member(200, 'T'), other]));
     assert!(suspended(&[member(100, 'T'), member(200, 'Z')]));
@@ -164,4 +168,54 @@ fn a_group_is_suspended_only_if_no_member_can_run() {
     // An exited leader no longer links its commands to the group.
     assert!(!suspended(&[member(100, 'Z'), member(200, 'T')]));
     assert!(!suspended(&[member(200, 'T')]) && !suspended(&[]));
+    // The missing record can belong to a member that runs.
+    assert!(!listed(&[member(100, 'T')], false));
+}
+
+fn stat(name: &[u8], fields: &str) -> std::io::Result<Vec<u8>> {
+    Ok([b"77 (", name, b") ", fields.as_bytes()].concat())
+}
+
+const STAT_FIELDS: &str = "S 1 77 77 0 -1 0 0 0 0 0 150 50 0 0 20 0 1 0 1 1 300 1";
+
+#[test]
+fn a_command_name_with_any_bytes_stays_in_the_listing() {
+    let listing = parse_stats([stat(b"\xff\xfe) S (", STAT_FIELDS)].into_iter(), 4);
+    assert_eq!(listing.rows, [row(77, 1, 2_000, 1200)]);
+    assert!(listing.complete);
+}
+
+#[test]
+fn only_a_process_that_ended_can_be_absent_from_a_complete_listing() {
+    use std::io::{Error, ErrorKind};
+    for (record, complete) in [
+        (Err(Error::from(ErrorKind::NotFound)), true),
+        (Err(Error::from_raw_os_error(3)), true),
+        (Err(Error::from(ErrorKind::PermissionDenied)), false),
+        (Err(Error::from_raw_os_error(5)), false),
+        (stat(b"short", "S 1"), false),
+        (Ok(Vec::new()), false),
+    ] {
+        let text = format!("{record:?}");
+        let listing = parse_stats([stat(b"ok", STAT_FIELDS), record].into_iter(), 4);
+        assert_eq!(listing.complete, complete, "{text}");
+        // Usage figures still show the readable processes.
+        assert_eq!(listing.rows.len(), 1, "{text}");
+    }
+}
+
+#[test]
+fn ps_output_is_complete_only_if_each_line_parses() {
+    let good = "  100     1   100  Ss  0:00.03  20000\n";
+    assert!(parse_ps(good).complete);
+    let partial = parse_ps(&format!("{good}  200  100  garbage\n"));
+    assert!(!partial.complete && partial.rows.len() == 1);
+}
+
+#[tokio::test]
+async fn the_system_process_list_is_complete() {
+    let listing = snapshot().await.unwrap();
+    assert!(listing.complete);
+    let own = std::process::id();
+    assert!(listing.rows.iter().any(|row| row.pid == own));
 }

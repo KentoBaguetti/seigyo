@@ -248,11 +248,11 @@ async fn sample_loop(tx: &Events, pid: u32, group: &ProcessGroup) {
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        let Some(rows) = snapshot().await else {
+        let Some(listing) = snapshot().await else {
             continue;
         };
-        group.observe(&rows);
-        if let Some(usage) = sampler.sample(&rows, pid, Instant::now())
+        group.observe(&listing);
+        if let Some(usage) = sampler.sample(&listing.rows, pid, Instant::now())
             && tx.send(AgentEvent::ProcessSampled(usage)).await.is_err()
         {
             return;

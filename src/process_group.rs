@@ -14,7 +14,7 @@ use tokio::process::{Child, Command};
 
 use crate::{
     defunct::only_defunct_members_remain,
-    usage::{self, ProcRow},
+    usage::{self, Listing},
     watchdog::WatchdogHandle,
 };
 
@@ -81,8 +81,9 @@ impl ProcessGroup {
         (!self.0.stopped.load(Ordering::Acquire)).then_some(id)
     }
 
-    /// Records the command groups that run now and forgets those that ended.
-    pub fn observe(&self, rows: &[ProcRow]) -> bool {
+    /// Records the command groups that run now. Only a complete listing proves that one ended.
+    pub fn observe(&self, listing: &Listing) -> bool {
+        let rows = &listing.rows;
         let Some(id) = self.running_id() else {
             return false;
         };
@@ -92,7 +93,9 @@ impl ProcessGroup {
         current.remove(&id);
         self.commands(|commands| {
             let listed = |group: &u32| rows.iter().any(|row| row.pgid == *group);
-            commands.groups.retain(listed);
+            if listing.complete {
+                commands.groups.retain(listed);
+            }
             commands.groups.append(&mut current);
         });
         true
@@ -130,17 +133,17 @@ impl ProcessGroup {
         for _ in 0..20 {
             // A process that still starts can lose the signal, so send it each time.
             signal("STOP", id).await;
-            let Some(rows) = usage::snapshot().await else {
+            let Some(listing) = usage::snapshot().await else {
                 continue;
             };
-            if !usage::group_is_suspended(&rows, id) {
+            if !usage::group_is_suspended(&listing, id) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
             // The first list can predate the suspension in part. Only a second one is complete.
-            if let Some(rows) = usage::snapshot().await
-                && usage::group_is_suspended(&rows, id)
-                && self.observe(&rows)
+            if let Some(listing) = usage::snapshot().await
+                && usage::group_is_suspended(&listing, id)
+                && self.observe(&listing)
             {
                 self.commands_are_listed();
             }
@@ -319,3 +322,7 @@ pub async fn confirm_stopped(id: u32, rule: StopRule) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+#[path = "tests/command_tests.rs"]
+mod command_tests;
