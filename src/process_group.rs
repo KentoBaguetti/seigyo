@@ -118,22 +118,33 @@ impl ProcessGroup {
     /// Kills the group and its leader. A stop still needs confirmation after this.
     pub async fn stop_leader(&self, child: &mut Child) {
         if let Some(id) = self.running_id() {
-            self.list_commands(id, child).await;
+            self.list_commands(id).await;
             signal("KILL", id).await;
         }
         let _ = child.kill().await;
     }
 
-    /// Suspends Codex, so that it cannot start a command during or after the list.
-    async fn list_commands(&self, id: u32, child: &mut Child) {
-        signal("STOP", id).await;
-        let listed = usage::snapshot().await.is_some_and(|r| self.observe(&r));
-        // If Codex exited before the list, the system no longer links its commands to it.
-        let suspended = matches!(child.try_wait(), Ok(None));
-        if listed && suspended {
-            self.commands_are_listed();
-        } else {
-            self.ended_without_evidence();
+    /// Lists the commands while Codex is suspended, so that it cannot start one during the list.
+    async fn list_commands(&self, id: u32) {
+        self.ended_without_evidence();
+        for _ in 0..20 {
+            // A process that still starts can lose the signal, so send it each time.
+            signal("STOP", id).await;
+            let Some(rows) = usage::snapshot().await else {
+                continue;
+            };
+            if !usage::group_is_suspended(&rows, id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            // The first list can predate the suspension in part. Only a second one is complete.
+            if let Some(rows) = usage::snapshot().await
+                && usage::group_is_suspended(&rows, id)
+                && self.observe(&rows)
+            {
+                self.commands_are_listed();
+            }
+            return;
         }
     }
 

@@ -17,6 +17,8 @@ pub struct ProcRow {
     pub pid: u32,
     pub ppid: u32,
     pub pgid: u32,
+    /// The first letter of the system's process state.
+    pub state: char,
     pub cpu_time: Duration,
     pub rss_kib: u64,
 }
@@ -57,6 +59,16 @@ pub fn descendant_groups(rows: &[ProcRow], root: u32) -> Option<BTreeSet<u32>> {
     Some(members.iter().map(|row| row.pgid).collect())
 }
 
+/// Returns true if the group leader is suspended and no other member can run.
+pub fn group_is_suspended(rows: &[ProcRow], group: u32) -> bool {
+    let suspended = |row: &ProcRow| matches!(row.state, 'T' | 't');
+    rows.iter().any(|row| row.pid == group && suspended(row))
+        && rows
+            .iter()
+            .filter(|row| row.pgid == group)
+            .all(|row| suspended(row) || matches!(row.state, 'Z' | 'X'))
+}
+
 fn tree_members(rows: &[ProcRow], root: u32) -> Option<Vec<&ProcRow>> {
     if !rows.iter().any(|row| row.pid == root) {
         return None;
@@ -88,6 +100,7 @@ fn parse_ps_row(line: &str) -> Option<ProcRow> {
         pid: fields.next()?.parse().ok()?,
         ppid: fields.next()?.parse().ok()?,
         pgid: fields.next()?.parse().ok()?,
+        state: fields.next()?.chars().next()?,
         cpu_time: parse_cpu_time(fields.next()?)?,
         rss_kib: fields.next()?.parse().ok()?,
     };
@@ -117,7 +130,7 @@ fn parse_cpu_time(field: &str) -> Option<Duration> {
 #[cfg(not(target_os = "linux"))]
 pub async fn snapshot() -> Option<Vec<ProcRow>> {
     let output = tokio::process::Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,pgid=,time=,rss="])
+        .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,time=,rss="])
         .env("LC_ALL", "C")
         .output()
         .await
@@ -141,6 +154,7 @@ fn parse_stat(line: &str, page_kib: u64) -> Option<ProcRow> {
         pid: head.split_once('(')?.0.trim().parse().ok()?,
         ppid: field(4)?.try_into().ok()?,
         pgid: field(5)?.try_into().ok()?,
+        state: fields.first()?.chars().next()?,
         cpu_time: Duration::from_millis(ticks * 10),
         rss_kib: field(24)? * page_kib,
     })
