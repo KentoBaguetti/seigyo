@@ -1,14 +1,18 @@
 use serde_json::Value;
 
 use crate::{
-    event::{AgentEvent, AgentRole},
+    event::{AgentEvent, AgentRole, ProcessRole},
     usage::{TokenUsage, new_tokens},
 };
 
-pub(super) fn args(role: AgentRole, prompt: String, thread_id: Option<String>) -> Vec<String> {
-    let sandbox = match role {
-        AgentRole::Coder => "workspace-write",
-        AgentRole::Reviewer => "read-only",
+pub(super) fn args(
+    role: impl Into<ProcessRole>,
+    prompt: String,
+    thread_id: Option<String>,
+) -> Vec<String> {
+    let sandbox = match role.into() {
+        ProcessRole::Worker(AgentRole::Coder) => "workspace-write",
+        ProcessRole::Worker(AgentRole::Reviewer) | ProcessRole::Planner => "read-only",
     };
     let mut args = vec![
         "exec".into(),
@@ -30,16 +34,16 @@ pub(super) fn args(role: AgentRole, prompt: String, thread_id: Option<String>) -
 }
 
 pub(super) struct Decoder {
-    role: AgentRole,
+    role: ProcessRole,
     reported: TokenUsage,
     latest_message: Option<String>,
     pub turn_completed: bool,
 }
 
 impl Decoder {
-    pub(super) fn new(role: AgentRole) -> Self {
+    pub(super) fn new(role: impl Into<ProcessRole>) -> Self {
         Self {
-            role,
+            role: role.into(),
             reported: TokenUsage::default(),
             latest_message: None,
             turn_completed: false,
@@ -69,7 +73,8 @@ impl Decoder {
                 }
             }
             Some("item.completed")
-                if self.role == AgentRole::Reviewer && json["item"]["type"] == "agent_message" =>
+                if self.role != AgentRole::Coder.into()
+                    && json["item"]["type"] == "agent_message" =>
             {
                 self.latest_message = json["item"]["text"].as_str().map(str::to_owned);
             }
@@ -81,8 +86,14 @@ impl Decoder {
         events
     }
 
-    pub(super) fn review(self) -> Option<AgentEvent> {
-        self.latest_message.map(AgentEvent::ReviewReady)
+    /// The Reviewer verdict or Planner reply, published only after a successful exit.
+    pub(super) fn final_message(self) -> Option<AgentEvent> {
+        let message = self.latest_message?;
+        match self.role {
+            ProcessRole::Worker(AgentRole::Coder) => None,
+            ProcessRole::Worker(AgentRole::Reviewer) => Some(AgentEvent::ReviewReady(message)),
+            ProcessRole::Planner => Some(AgentEvent::PlannerReply(message)),
+        }
     }
 }
 
@@ -96,7 +107,8 @@ fn parse_turn_usage(json: &Value) -> Option<TokenUsage> {
     })
 }
 
-fn describe_event(json: &Value, role: AgentRole) -> Option<String> {
+fn describe_event(json: &Value, role: impl Into<ProcessRole>) -> Option<String> {
+    let role = role.into();
     let item = &json["item"];
     let kind = json["type"].as_str()?;
     let completed = kind == "item.completed";
@@ -118,7 +130,13 @@ fn describe_event(json: &Value, role: AgentRole) -> Option<String> {
             }
             "agent_message" if completed => {
                 let text = item["text"].as_str()?;
-                if role == AgentRole::Coder {
+                if role == ProcessRole::Planner {
+                    if text.trim_start().starts_with('{') {
+                        "Reply ready · awaiting exit".into()
+                    } else {
+                        text.to_owned()
+                    }
+                } else if role == AgentRole::Coder.into() {
                     text.to_owned()
                 } else if text.trim_start().starts_with('{')
                     || text.contains("\"verdict\"")

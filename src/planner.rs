@@ -1,0 +1,235 @@
+use crate::{
+    consts::PLANNER_INSTRUCTIONS,
+    event::{AgentEvent, PlannerRequest},
+    session::{AgentSession, Timer},
+};
+use seigyo::queue::TaskSpec;
+use serde_json::Value;
+
+const MAX_STDERR_LINES: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatEntry {
+    User(String),
+    Planner(String),
+    Draft(TaskSpec),
+    Notice(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub spec: TaskSpec,
+    pub coder_profile: String,
+    pub reviewer_profile: String,
+}
+
+/// One planning conversation. Seigyo keeps it in memory only.
+pub struct PlannerSession {
+    pub agent: AgentSession,
+    pub chat: Vec<ChatEntry>,
+    pub draft: Option<Draft>,
+    /// Changes when a new idea replaces the chat, so views can discard cached rows.
+    pub generation: usize,
+    replied: bool,
+    /// Codex also writes routine warnings here, so the chat shows these lines only on failure.
+    stderr: Vec<String>,
+    reset_when_stopped: bool,
+}
+
+impl PlannerSession {
+    pub fn new() -> Self {
+        let mut agent = AgentSession::new();
+        agent.activity.clear();
+        Self {
+            agent,
+            chat: Vec::new(),
+            draft: None,
+            generation: 0,
+            replied: false,
+            stderr: Vec::new(),
+            reset_when_stopped: false,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.agent.is_running()
+    }
+
+    /// The instructions go out once per thread. A failed first turn drops its thread, so the
+    /// next turn sends them again.
+    pub fn start_turn(&mut self, message: String) -> PlannerRequest {
+        self.agent.timer = Timer::default();
+        self.agent.begin_turn();
+        self.replied = false;
+        self.stderr.clear();
+        let thread_id = self.agent.thread_id.clone();
+        let prompt = if thread_id.is_none() {
+            format!("{PLANNER_INSTRUCTIONS}\nRequest:\n{message}")
+        } else {
+            message.clone()
+        };
+        self.chat.push(ChatEntry::User(message));
+        PlannerRequest { prompt, thread_id }
+    }
+
+    /// Starts a new idea. Returns true if the running turn must stop first.
+    pub fn new_idea(&mut self) -> bool {
+        if self.is_running() {
+            self.reset_when_stopped = true;
+            self.agent.activity = "Stopping before a new idea…".into();
+            return true;
+        }
+        self.reset();
+        false
+    }
+
+    fn reset(&mut self) {
+        *self = Self {
+            generation: self.generation + 1,
+            ..Self::new()
+        };
+    }
+
+    /// `profiles` holds the Coder and Reviewer IDs that a first draft inherits.
+    pub fn handle_event(&mut self, event: AgentEvent, profiles: (&str, &str)) {
+        if self.reset_when_stopped {
+            match event {
+                AgentEvent::Completed | AgentEvent::Cancelled | AgentEvent::Failed(_) => {
+                    self.reset()
+                }
+                AgentEvent::UnconfirmedStop(reason) => {
+                    self.reset();
+                    self.notice(reason);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let AgentEvent::Activity(text) = &event
+            && let Some(line) = text.strip_prefix("stderr: ")
+        {
+            if self.stderr.len() == MAX_STDERR_LINES {
+                self.stderr.remove(0);
+            }
+            self.stderr.push(line.to_owned());
+            return;
+        }
+        if matches!(
+            event,
+            AgentEvent::Failed(_) | AgentEvent::UnconfirmedStop(_)
+        ) {
+            for line in std::mem::take(&mut self.stderr) {
+                self.notice(format!("stderr: {line}"));
+            }
+        }
+        let notice = match &event {
+            AgentEvent::PlannerReply(message) => {
+                self.receive(message, profiles);
+                None
+            }
+            AgentEvent::Activity(text) if is_error(text) => Some(text.clone()),
+            AgentEvent::Failed(reason) | AgentEvent::UnconfirmedStop(reason) => {
+                Some(reason.clone())
+            }
+            AgentEvent::Cancelled => Some("Planner cancelled.".into()),
+            AgentEvent::Completed if !self.replied => {
+                Some("Planner finished without a reply; draft unchanged.".into())
+            }
+            _ => None,
+        };
+        self.agent.handle_event(event);
+        if let Some(mut text) = notice {
+            if !self.is_running() && self.agent.thread_id.is_none() {
+                text.push_str(" The next message starts a new conversation.");
+            }
+            self.notice(text);
+        }
+    }
+
+    fn receive(&mut self, message: &str, (coder, reviewer): (&str, &str)) {
+        self.replied = true;
+        let (reply, draft) = parse_planner_json(message);
+        self.chat.push(ChatEntry::Planner(reply));
+        match draft {
+            DraftUpdate::Unchanged => {}
+            DraftUpdate::Invalid(reason) => self.notice(reason.into()),
+            DraftUpdate::Set(spec) => {
+                if self.draft.as_ref().is_some_and(|draft| draft.spec == spec) {
+                    return;
+                }
+                self.chat.push(ChatEntry::Draft(spec.clone()));
+                match &mut self.draft {
+                    // Keep the profiles that belong to this idea.
+                    Some(draft) => draft.spec = spec,
+                    None => {
+                        self.draft = Some(Draft {
+                            spec,
+                            coder_profile: coder.to_owned(),
+                            reviewer_profile: reviewer.to_owned(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    fn notice(&mut self, text: String) {
+        let text = text.trim_start_matches("! ").to_owned();
+        let entry = ChatEntry::Notice(text);
+        if self.chat.last() != Some(&entry) {
+            self.chat.push(entry);
+        }
+    }
+}
+
+/// A failed search command is normal research, so its exit code stays out of the chat.
+fn is_error(activity: &str) -> bool {
+    activity.starts_with("! ") && !activity.starts_with("! Exit ")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DraftUpdate {
+    Unchanged,
+    Set(TaskSpec),
+    Invalid(&'static str),
+}
+
+pub fn parse_planner_json(message: &str) -> (String, DraftUpdate) {
+    const MALFORMED: &str = "Planner reply was not valid JSON; draft unchanged.";
+    const INCOMPLETE: &str = "Planner draft was incomplete or invalid; draft unchanged.";
+    let parsed = serde_json::from_str::<Value>(message).ok();
+    let Some((json, reply)) = parsed.as_ref().and_then(|json| {
+        let reply = json["reply"].as_str()?;
+        (!reply.trim().is_empty()).then_some((json, reply))
+    }) else {
+        return (message.to_owned(), DraftUpdate::Invalid(MALFORMED));
+    };
+    let draft = match json.get("draft_spec") {
+        None | Some(Value::Null) => DraftUpdate::Unchanged,
+        Some(value) => clean_spec(value).map_or(DraftUpdate::Invalid(INCOMPLETE), DraftUpdate::Set),
+    };
+    (reply.trim().to_owned(), draft)
+}
+
+fn clean_spec(value: &Value) -> Option<TaskSpec> {
+    let spec = serde_json::from_value::<TaskSpec>(value.clone()).ok()?;
+    let title = spec.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let goal = spec.goal.trim().to_owned();
+    let criteria = spec
+        .acceptance_criteria
+        .iter()
+        .map(|item| item.trim().to_owned())
+        .filter(|item| !item.is_empty())
+        .collect::<Vec<_>>();
+    // A NUL byte cannot reach Codex as a command argument.
+    let has_nul = [&title, &goal]
+        .into_iter()
+        .chain(&criteria)
+        .any(|text| text.contains('\0'));
+    (!title.is_empty() && !goal.is_empty() && !has_nul)
+        .then(|| TaskSpec::new(title, goal, criteria))
+}
+
+#[cfg(test)]
+#[path = "tests/planner_tests.rs"]
+mod tests;

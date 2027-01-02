@@ -1,8 +1,5 @@
 use crate::{
-    app::{
-        Action, App, Effect, PLANNER_PLACEHOLDER_NOTICE, PromptMode, QueueAction,
-        QueueOwnershipState,
-    },
+    app::{Action, App, CancelTarget, Effect, PromptMode, QueueAction, QueueOwnershipState},
     event::{AgentEvent, AgentRole},
     launch::{Choices, MissingProfile, TaskProfiles},
     runtime::Runtime,
@@ -171,7 +168,7 @@ fn startup_loads_queue_paused_logs_warnings_and_never_autostarts_or_creates_file
 }
 
 #[test]
-fn direct_queue_mode_toggles_with_planner_placeholder_and_preserves_draft() {
+fn direct_queue_mode_toggles_with_planner_and_preserves_draft() {
     let mut app = App::new();
     let mut view = View::default();
     assert_eq!(app.prompt_mode, PromptMode::DirectQueue);
@@ -182,14 +179,7 @@ fn direct_queue_mode_toggles_with_planner_placeholder_and_preserves_draft() {
     assert_eq!(app.prompt_mode, PromptMode::Planner);
     assert!(screen(&app, &mut view, 80, 24).contains("Prompt [Planner]"));
 
-    let submit = view.key(key(KeyCode::Enter), &app).unwrap();
-    assert_eq!(app.update(submit), None);
     assert_eq!(app.input.text(), "Plan CSV export");
-    assert_eq!(
-        app.prompt_notice.as_deref(),
-        Some(PLANNER_PLACEHOLDER_NOTICE)
-    );
-    assert!(screen(&app, &mut view, 80, 24).contains("Planner coming in next phase"));
     assert!(app.queue.is_empty());
 
     let toggle_back = view.key(ctrl('t'), &app).unwrap();
@@ -598,7 +588,8 @@ fn f8_queue_view_pagination_editor_per_task_f7_and_layout_breakpoints() {
         assert!(dash.contains("Queue [Paused"), "{w}x{h}\n{dash}");
     }
 
-    // Tab -> Enter on Queue strip opens Mode::Queue and preserves draft + focus on Esc.
+    // Tab past the Planner -> Enter on Queue strip opens Mode::Queue and preserves draft + focus on Esc.
+    view.key(key(KeyCode::Tab), &app);
     view.key(key(KeyCode::Tab), &app);
     assert_eq!(view.focus, Focus::Queue);
     view.key(key(KeyCode::Enter), &app);
@@ -1138,7 +1129,7 @@ async fn persistent_two_session_real_child_cancellation_stops_helper_before_fini
     );
 
     // Cancel via App + Runtime and drive events until Cancelled arrives.
-    let cancel_eff = app.update(Action::CancelOrQuit);
+    let cancel_eff = app.update(Action::CancelOrQuit(CancelTarget::Worker));
     assert_eq!(cancel_eff, Some(Effect::CancelAgent));
     runtime.execute(Effect::CancelAgent);
 

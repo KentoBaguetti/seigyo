@@ -1,4 +1,5 @@
 use super::*;
+use crate::event::AgentRole;
 
 fn active(
     role: AgentRole,
@@ -11,7 +12,7 @@ fn active(
     let (commands, rx) = mpsc::channel(1);
     let task = tokio::spawn(std::future::pending());
     let active = Some(ActiveAgent {
-        role,
+        role: role.into(),
         commands,
         events,
         task,
@@ -19,9 +20,7 @@ fn active(
     (
         Runtime {
             active,
-            setup: None,
-            queue_store: None,
-            queue_owner: None,
+            ..Runtime::default()
         },
         tx,
         rx,
@@ -76,4 +75,75 @@ async fn unexpected_disconnect_reports_one_unconfirmed_stop_for_the_active_role(
     ));
     assert!(runtime.next_action().is_none());
     assert!(runtime.active.is_none());
+}
+
+#[tokio::test]
+async fn planner_and_worker_events_alternate_and_cancel_separately() {
+    let (mut runtime, worker, mut worker_commands) = active(AgentRole::Coder);
+    let (mut other, planner, mut planner_commands) = active(AgentRole::Coder);
+    let mut slot = other.active.take().unwrap();
+    slot.role = ProcessRole::Planner;
+    runtime.planner = Some(slot);
+    for i in 0..4 {
+        worker.try_send(AgentEvent::Raw(format!("w{i}"))).unwrap();
+        planner.try_send(AgentEvent::Raw(format!("p{i}"))).unwrap();
+    }
+    let mut order = vec![];
+    while let Some(action) = runtime.next_action() {
+        match action {
+            Action::Agent(AgentRole::Coder, AgentEvent::Raw(line))
+            | Action::Planner(AgentEvent::Raw(line)) => order.push(line),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(order.len(), 8);
+    for pair in order.chunks(2) {
+        assert_ne!(pair[0].as_bytes()[0], pair[1].as_bytes()[0], "{order:?}");
+    }
+
+    runtime.execute(Effect::CancelPlanner);
+    assert!(planner_commands.try_recv().is_ok() && worker_commands.try_recv().is_err());
+    planner.try_send(AgentEvent::Cancelled).unwrap();
+    while runtime.next_action().is_some() {}
+    assert!(runtime.planner.is_none() && runtime.active.is_some());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_the_planner_kills_its_helpers_even_with_a_full_event_channel() {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    // The helper holds the process group. The loop fills the undrained event channel.
+    command.args([
+        "-c",
+        "sleep 30 >/dev/null 2>&1 & echo HELPER=$!; while :; do echo noise; done",
+    ]);
+    let mut runtime = Runtime::default();
+    runtime.start_process(ProcessRole::Planner, command);
+    let helper = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Action::Planner(AgentEvent::Raw(line))) = runtime.next_action()
+                && let Some(pid) = line.strip_prefix("HELPER=")
+            {
+                break pid.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    timeout(
+        Duration::from_secs(5),
+        runtime.stop_planner(Duration::from_secs(3)),
+    )
+    .await
+    .unwrap();
+    assert!(runtime.planner.is_none());
+    let helper = tokio::process::Command::new("/bin/kill")
+        .args(["-s", "0", "--", &helper])
+        .output()
+        .await
+        .unwrap();
+    assert!(!helper.status.success(), "planner helper survived");
 }

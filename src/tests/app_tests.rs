@@ -89,7 +89,7 @@ fn submission_waits_for_git_and_enqueues_next_task_while_busy() {
 
 #[test]
 fn quit_keys_exit_while_idle_and_escape_always_exits() {
-    for action in [Action::CancelOrQuit, Action::Quit] {
+    for action in [Action::CancelOrQuit(CancelTarget::Worker), Action::Quit] {
         let mut app = App::new();
         assert_eq!(app.update(action), None);
         assert!(app.should_quit);
@@ -99,7 +99,10 @@ fn quit_keys_exit_while_idle_and_escape_always_exits() {
         app.update(Action::ManualReview),
         launch(AgentRole::Reviewer, &manual_review_prompt(), None)
     );
-    assert_eq!(app.update(Action::CancelOrQuit), Some(Effect::CancelAgent));
+    assert_eq!(
+        app.update(Action::CancelOrQuit(CancelTarget::Worker)),
+        Some(Effect::CancelAgent)
+    );
     assert!(!app.should_quit);
     assert!(app.reviewer.is_running());
     assert_eq!(app.update(Action::Quit), None);
@@ -287,7 +290,10 @@ fn cancellation_waits_for_confirmation_and_failures_stop_both_roles() {
             let event = if failed {
                 AgentEvent::Failed("exit 1".into())
             } else {
-                assert_eq!(app.update(Action::CancelOrQuit), Some(Effect::CancelAgent));
+                assert_eq!(
+                    app.update(Action::CancelOrQuit(CancelTarget::Worker)),
+                    Some(Effect::CancelAgent)
+                );
                 assert!(app.session(role).is_running());
                 AgentEvent::Cancelled
             };

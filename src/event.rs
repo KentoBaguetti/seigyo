@@ -10,6 +10,7 @@ pub enum AgentEvent {
     Failed(String),
     ThreadStarted(String),
     ReviewReady(String),
+    PlannerReply(String),
     Cancelled,
     UnconfirmedStop(String),
     TokensUsed(TokenUsage),
@@ -19,6 +20,25 @@ pub enum AgentEvent {
 #[derive(Debug, Clone)]
 pub enum AgentCommand {
     Cancel,
+}
+
+/// A Codex process role. Profiles and queued tasks use only the two `AgentRole` workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessRole {
+    Worker(AgentRole),
+    Planner,
+}
+
+impl From<AgentRole> for ProcessRole {
+    fn from(role: AgentRole) -> Self {
+        Self::Worker(role)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlannerRequest {
+    pub prompt: String,
+    pub thread_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

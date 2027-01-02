@@ -194,7 +194,7 @@ impl AgentSession {
                 self.log("Cancelled by user");
             }
 
-            AgentEvent::ReviewReady(_) => {}
+            AgentEvent::ReviewReady(_) | AgentEvent::PlannerReply(_) => {}
 
             AgentEvent::TokensUsed(usage) => {
                 self.tokens += usage;

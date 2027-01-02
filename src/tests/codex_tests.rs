@@ -102,12 +102,12 @@ fn only_completed_agent_messages_can_become_a_review() {
     ] {
         decoder.decode(line);
     }
-    assert!(matches!(decoder.review(), Some(AgentEvent::ReviewReady(msg)) if msg == "last"));
+    assert!(matches!(decoder.final_message(), Some(AgentEvent::ReviewReady(msg)) if msg == "last"));
 
     let mut coder = Decoder::new(AgentRole::Coder);
     coder.decode(r#"{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#);
-    assert!(coder.review().is_none());
-    assert!(Decoder::new(AgentRole::Reviewer).review().is_none());
+    assert!(coder.final_message().is_none());
+    assert!(Decoder::new(AgentRole::Reviewer).final_message().is_none());
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn malformed_final_message_cannot_reuse_a_previous_result() {
     let proposal = json!({"type":"item.completed","item":{"type":"agent_message","text":r#"{"verdict":"PASS","findings":""}"#}});
     decoder.decode(&proposal.to_string());
     decoder.decode(r#"{"type":"item.completed","item":{"type":"agent_message","text":null}}"#);
-    assert!(decoder.review().is_none());
+    assert!(decoder.final_message().is_none());
 }
 
 #[test]
@@ -127,4 +127,34 @@ fn option_like_prompts_are_literal_on_fresh_and_resumed_threads() {
             assert!(argv.ends_with(&["--".into(), prompt.into()]));
         }
     }
+}
+
+#[test]
+fn planner_is_read_only_and_publishes_only_its_last_message() {
+    let fresh = args(ProcessRole::Planner, "plan".into(), None);
+    assert_eq!(
+        fresh[4..],
+        ["--sandbox", "read-only", "--skip-git-repo-check", "plan"]
+    );
+    let resumed = args(ProcessRole::Planner, "-v flag?".into(), Some("t".into()));
+    assert_eq!(resumed[7..], ["resume", "t", "--", "-v flag?"]);
+
+    let mut decoder = Decoder::new(ProcessRole::Planner);
+    for (text, activity) in [
+        ("Reading the parser", "Reading the parser"),
+        (
+            r#"{"reply":"Done","draft_spec":null}"#,
+            "Reply ready · awaiting exit",
+        ),
+    ] {
+        let line = json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+        assert!(matches!(
+            decoder.decode(&line.to_string()).as_slice(),
+            [AgentEvent::Activity(shown)] if shown == activity
+        ));
+    }
+    assert!(matches!(
+        decoder.final_message(),
+        Some(AgentEvent::PlannerReply(text)) if text.contains("Done")
+    ));
 }

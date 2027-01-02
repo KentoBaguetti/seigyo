@@ -1,4 +1,5 @@
 use super::*;
+use crate::event::AgentRole;
 use tokio::{sync::mpsc, time::timeout};
 
 async fn reviewer(script: &str, cancel: bool) -> Vec<AgentEvent> {

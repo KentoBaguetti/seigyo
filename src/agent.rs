@@ -13,7 +13,7 @@ use tokio::{
 
 use crate::{
     codex,
-    event::{AgentCommand, AgentEvent, AgentRequest, AgentRole},
+    event::{AgentCommand, AgentEvent, AgentRequest, PlannerRequest, ProcessRole},
     usage::{CpuSampler, snapshot},
 };
 
@@ -50,12 +50,23 @@ pub async fn run_agent(
     run_process(command, tx, rx, role).await;
 }
 
+pub async fn run_planner(tx: Events, rx: Receiver<AgentCommand>, request: PlannerRequest) {
+    let mut command = Command::new("codex");
+    command.args(codex::args(
+        ProcessRole::Planner,
+        request.prompt,
+        request.thread_id,
+    ));
+    run_process(command, tx, rx, ProcessRole::Planner).await;
+}
+
 pub(crate) async fn run_process(
     mut command: Command,
     tx: Events,
     mut rx: Receiver<AgentCommand>,
-    role: AgentRole,
+    role: impl Into<ProcessRole>,
 ) {
+    let role = role.into();
     let lone_hyphen = command
         .as_std()
         .get_args()
@@ -90,9 +101,7 @@ pub(crate) async fn run_process(
         let event = if confirm_process_group_stopped(pid).await {
             failed(error)
         } else {
-            AgentEvent::UnconfirmedStop(format!(
-                "Worker process group {pid} could not be confirmed stopped."
-            ))
+            unconfirmed_stop(role, pid)
         };
         let _ = tx.send(event).await;
         return;
@@ -118,12 +127,14 @@ pub(crate) async fn run_process(
         } => result,
     };
 
-    let (review, event) = match result {
+    let (message, event) = match result {
         Ok((status, decoder, ())) if status.success() && !decoder.turn_completed => (
             None,
             AgentEvent::Failed("Codex exited before a successful turn".into()),
         ),
-        Ok((status, decoder, ())) if status.success() => (decoder.review(), AgentEvent::Completed),
+        Ok((status, decoder, ())) if status.success() => {
+            (decoder.final_message(), AgentEvent::Completed)
+        }
         Ok((status, ..)) => (
             None,
             AgentEvent::Failed(format!("Codex exited with status: {status}")),
@@ -140,14 +151,12 @@ pub(crate) async fn run_process(
         }
     };
     let event = if confirm_process_group_stopped(pid).await {
-        if let Some(review) = review {
-            let _ = tx.send(review).await;
+        if let Some(message) = message {
+            let _ = tx.send(message).await;
         }
         event
     } else {
-        AgentEvent::UnconfirmedStop(format!(
-            "Worker process group {pid} could not be confirmed stopped."
-        ))
+        unconfirmed_stop(role, pid)
     };
     let _ = tx.send(event).await;
 }
@@ -206,6 +215,16 @@ async fn confirm_process_group_stopped(pgid: u32) -> bool {
     false
 }
 
+fn unconfirmed_stop(role: ProcessRole, pgid: u32) -> AgentEvent {
+    let name = match role {
+        ProcessRole::Worker(_) => "Worker",
+        ProcessRole::Planner => "Planner",
+    };
+    AgentEvent::UnconfirmedStop(format!(
+        "{name} process group {pgid} could not be confirmed stopped."
+    ))
+}
+
 fn failed(error: io::Error) -> AgentEvent {
     AgentEvent::Failed(error.to_string())
 }
@@ -213,7 +232,7 @@ fn failed(error: io::Error) -> AgentEvent {
 async fn read_stdout(
     stdout: ChildStdout,
     tx: &Events,
-    role: AgentRole,
+    role: ProcessRole,
 ) -> Result<codex::Decoder, AgentEvent> {
     let mut lines = BufReader::new(stdout).lines();
     let mut decoder = codex::Decoder::new(role);
