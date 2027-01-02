@@ -169,11 +169,7 @@ async fn every_exit_path_stops_the_server_and_its_helpers() {
             while !watchdog.is_idle() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            assert!(
-                process_group::is_gone(group).await
-                    || crate::defunct::only_defunct_members_remain(group).await
-                    || process_group::is_gone(group).await
-            );
+            assert!(process_group::nothing_can_run(group).await);
         })
         .await
         .unwrap();

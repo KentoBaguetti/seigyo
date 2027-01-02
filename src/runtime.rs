@@ -76,7 +76,9 @@ impl Drop for Cleanup {
 
 impl ActiveAgent {
     fn start_cleanup(&mut self) -> Cleanup {
-        Cleanup::start(self.group.hand_over(), agent::stop_rule(self.role))
+        let group = self.group.hand_over();
+        group.require_commands_stopped();
+        Cleanup::start(group, agent::stop_rule(self.role))
     }
 }
 
@@ -344,6 +346,11 @@ impl Runtime {
         };
         // If the save fails, the run stays active and F8 recovery covers it.
         let _ = self.finish_run(&run, &outcome);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.active.is_none() && self.planner.is_none() && self.setup.is_none()
     }
 
     pub fn next_action(&mut self) -> Option<Action> {

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     time::{Duration, Instant},
 };
 
@@ -49,6 +49,12 @@ impl CpuSampler {
             rss_kib,
         })
     }
+}
+
+/// Returns every process group below `root`, or `None` if `root` is not listed.
+pub fn descendant_groups(rows: &[ProcRow], root: u32) -> Option<BTreeSet<u32>> {
+    let members = tree_members(rows, root)?;
+    Some(members.iter().map(|row| row.pgid).collect())
 }
 
 fn tree_members(rows: &[ProcRow], root: u32) -> Option<Vec<&ProcRow>> {

@@ -156,7 +156,7 @@ async fn stopping_the_planner_kills_its_helpers_even_with_a_full_event_channel()
     .await
     .unwrap();
     let pgid = runtime.planner.as_ref().unwrap().group_id();
-    assert!(!no_helper_can_run(pgid).await);
+    assert!(!process_group::nothing_can_run(pgid).await);
 
     timeout(
         Duration::from_secs(5),
@@ -165,16 +165,10 @@ async fn stopping_the_planner_kills_its_helpers_even_with_a_full_event_channel()
     .await
     .unwrap();
     assert!(runtime.planner.is_none());
-    assert!(no_helper_can_run(pgid).await, "planner helper survived");
-}
-
-/// A parent that does not collect its processes can leave defunct ones in a stopped group.
-#[cfg(unix)]
-async fn no_helper_can_run(pgid: u32) -> bool {
-    process_group::is_gone(pgid).await
-        || crate::defunct::only_defunct_members_remain(pgid).await
-        // The last defunct process can go between the first two checks.
-        || process_group::is_gone(pgid).await
+    assert!(
+        process_group::nothing_can_run(pgid).await,
+        "planner helper survived"
+    );
 }
 
 /// Starts a helper whose group leader has already exited, as after an unconfirmed stop.
@@ -187,7 +181,7 @@ async fn orphaned_group() -> u32 {
     let mut leader = command.spawn().unwrap();
     let pgid = leader.id().unwrap();
     leader.wait().await.unwrap();
-    assert!(!no_helper_can_run(pgid).await);
+    assert!(!process_group::nothing_can_run(pgid).await);
     pgid
 }
 
@@ -227,7 +221,7 @@ async fn unconfirmed_planner_stop_retries_cleanup_then_confirms_once() {
         })
         .await
         .unwrap();
-        assert!(no_helper_can_run(pgid).await);
+        assert!(process_group::nothing_can_run(pgid).await);
         assert!(runtime.planner_cleanup.is_none() && runtime.active.is_some());
         assert!(runtime.next_action().is_none());
     }
@@ -292,9 +286,9 @@ async fn assert_shutdown_stops_helpers(runtime_for: impl Fn(u32) -> Runtime) {
         } else {
             (orphaned_group().await, None)
         };
-        assert!(!no_helper_can_run(pgid).await);
+        assert!(!process_group::nothing_can_run(pgid).await);
         runtime_for(pgid).stop_all(Duration::from_secs(3)).await;
-        assert!(no_helper_can_run(pgid).await);
+        assert!(process_group::nothing_can_run(pgid).await);
         if let Some(mut leader) = leader {
             assert!(!process_group::is_gone(pgid).await);
             leader.wait().unwrap();
@@ -337,7 +331,7 @@ async fn shutdown_never_signals_again_when_a_cleanup_owns_the_stop() {
         let elapsed = start.elapsed();
         assert_eq!(elapsed < Duration::from_millis(150), finished);
         assert!(elapsed < Duration::from_secs(2));
-        assert!(!no_helper_can_run(unrelated).await);
+        assert!(!process_group::nothing_can_run(unrelated).await);
     }
     assert!(process_group::confirm_stopped(unrelated, StopRule::NothingCanRun).await);
 }
@@ -394,7 +388,10 @@ async fn shutdown_stops_the_worker_and_planner_together() {
     let planner = start_helper(&mut runtime, ProcessRole::Planner).await;
     assert_eq!(runtime.watchdog.groups().len(), 2);
     runtime.stop_all(Duration::from_secs(3)).await;
-    assert!(no_helper_can_run(worker).await && no_helper_can_run(planner).await);
+    assert!(
+        process_group::nothing_can_run(worker).await
+            && process_group::nothing_can_run(planner).await
+    );
     assert!(runtime.watchdog.is_idle());
 }
 
@@ -414,7 +411,7 @@ async fn shutdown_stops_a_running_skill_check() {
     runtime.setup = Some(Setup { report, task });
     runtime.stop_all(Duration::from_secs(3)).await;
     assert!(runtime.watchdog.is_idle());
-    assert!(no_helper_can_run(id).await);
+    assert!(process_group::nothing_can_run(id).await);
 }
 
 #[cfg(unix)]
@@ -431,7 +428,7 @@ async fn dropping_the_runtime_kills_unconfirmed_groups_only() {
     })
     .await
     .unwrap();
-    assert!(no_helper_can_run(worker).await);
+    assert!(process_group::nothing_can_run(worker).await);
 
     // The live group stands for an unrelated one that received the old ID.
     let unrelated = orphaned_group().await;
@@ -441,7 +438,7 @@ async fn dropping_the_runtime_kills_unconfirmed_groups_only() {
     assert!(runtime.next_action().is_some() && runtime.active.is_none());
     drop(runtime);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!no_helper_can_run(unrelated).await);
+    assert!(!process_group::nothing_can_run(unrelated).await);
     assert!(process_group::confirm_stopped(unrelated, StopRule::NothingCanRun).await);
 }
 
@@ -576,10 +573,74 @@ async fn dropping_the_runtime_lets_codex_stop_commands_in_other_process_groups()
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
         drop(runtime);
-        while !process_group::is_gone(id).await {
+        while !process_group::nothing_can_run(id).await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("the command survived");
+}
+
+/// Starts a worker that, like Codex, runs a command in a separate process group. The worker
+/// never stops the command.
+#[cfg(unix)]
+async fn start_separate_command(runtime: &mut Runtime) -> u32 {
+    let mut command = tokio::process::Command::new("/bin/bash");
+    let script = "set -m; sleep 30 >/dev/null 2>&1 & echo $!; while :; do wait; done";
+    command.args(["-c", script]);
+    runtime.start_process(AgentRole::Coder, command);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Action::Agent(_, AgentEvent::Raw(line))) = runtime.next_action() {
+                break line.parse().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_keeps_the_run_active_while_a_codex_command_can_write() {
+    use seigyo::queue::TaskStatus;
+    let (_dir, store, mut runtime, run) = with_running_task("command");
+    let command = start_separate_command(&mut runtime).await;
+    let worker = runtime.active.as_ref().unwrap().group_id();
+    assert_ne!(command, worker);
+    runtime.stop_all(Duration::from_secs(4)).await;
+    assert!(process_group::nothing_can_run(worker).await);
+    assert!(!process_group::nothing_can_run(command).await);
+    assert_eq!(saved_task(&store), (TaskStatus::Running, None));
+    drop(runtime);
+    let snapshot = store.inspect().unwrap();
+    assert!(snapshot.recovery_required && snapshot.active_run == Some(run));
+    assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_is_unconfirmed_until_the_codex_command_ends() {
+    let mut runtime = Runtime::default();
+    let command = start_separate_command(&mut runtime).await;
+    runtime.execute(Effect::CancelAgent);
+    timeout(Duration::from_secs(8), async {
+        loop {
+            match runtime.next_action() {
+                Some(Action::Agent(_, AgentEvent::UnconfirmedStop(_))) => break,
+                Some(Action::Agent(_, AgentEvent::Cancelled)) => panic!("confirmed too early"),
+                _ => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+        assert!(!process_group::nothing_can_run(command).await);
+        assert_eq!(runtime.worker_cleanups.len(), 1);
+        assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
+        while !runtime.worker_cleanups.is_empty() {
+            runtime.next_action();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

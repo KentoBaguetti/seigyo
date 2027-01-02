@@ -381,7 +381,7 @@ async fn cancellation_lets_codex_stop_commands_in_other_process_groups() {
     let id: u32 = line.strip_prefix("COMMAND=").unwrap().parse().unwrap();
     // The command leads its own group, so the group ID is its process ID.
     timeout(Duration::from_secs(2), async {
-        while !crate::process_group::is_gone(id).await {
+        while !crate::process_group::nothing_can_run(id).await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

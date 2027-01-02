@@ -122,7 +122,7 @@ pub(crate) async fn run_tracked(
         // The child can close stdout before exiting.
         Some(AgentCommand::Cancel) = rx.recv() => Err(AgentEvent::Cancelled),
         // The runtime dropped its receiver. Nobody reads the result, but the group must stop.
-        () = sample_loop(&tx, pid) => Err(AgentEvent::Cancelled),
+        () = sample_loop(&tx, pid, &group) => Err(AgentEvent::Cancelled),
         result = async {
             tokio::try_join!(
                 async { child.wait().await.map_err(failed) },
@@ -141,10 +141,13 @@ pub(crate) async fn run_tracked(
         Ok((status, (), decoder, ())) if status.success() => {
             (decoder.final_message(), AgentEvent::Completed)
         }
-        Ok((status, ..)) => (
-            None,
-            AgentEvent::Failed(format!("Codex exited with status: {status}")),
-        ),
+        Ok((status, ..)) => {
+            group.require_commands_stopped();
+            (
+                None,
+                AgentEvent::Failed(format!("Codex exited with status: {status}")),
+            )
+        }
         Err(event) => {
             group.stop_leader(&mut child).await;
             (None, event)
@@ -175,7 +178,7 @@ fn unconfirmed_stop(role: ProcessRole, pgid: u32) -> AgentEvent {
         ProcessRole::Planner => "Planner",
     };
     AgentEvent::UnconfirmedStop(format!(
-        "{name} process group {pgid} could not be confirmed stopped."
+        "{name} process group {pgid} or one of its commands could not be confirmed stopped."
     ))
 }
 
@@ -223,14 +226,17 @@ async fn read_stderr(stderr: ChildStderr, tx: &Events) -> Result<(), AgentEvent>
     Ok(())
 }
 
-async fn sample_loop(tx: &Events, pid: u32) {
+async fn sample_loop(tx: &Events, pid: u32, group: &ProcessGroup) {
     let mut sampler = CpuSampler::default();
     let mut ticks = interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        if let Some(rows) = snapshot().await
-            && let Some(usage) = sampler.sample(&rows, pid, Instant::now())
+        let Some(rows) = snapshot().await else {
+            continue;
+        };
+        group.observe(&rows);
+        if let Some(usage) = sampler.sample(&rows, pid, Instant::now())
             && tx.send(AgentEvent::ProcessSampled(usage)).await.is_err()
         {
             return;
