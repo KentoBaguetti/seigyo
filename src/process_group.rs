@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeSet,
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -55,10 +55,19 @@ struct State {
 #[derive(Default)]
 struct Commands {
     groups: BTreeSet<u32>,
-    /// Codex ended early, so it possibly left a command behind.
-    required: bool,
-    /// The process list was not readable, so a command can be missing from `groups`.
-    unknown: bool,
+    evidence: Evidence,
+}
+
+/// Shows if `Commands::groups` can prove that no command remains.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    /// Codex did not end early, so nobody needs the proof.
+    #[default]
+    NotNeeded,
+    /// The list is complete.
+    Complete,
+    /// Codex ended before a complete list. The system no longer links its commands to it.
+    Missing,
 }
 
 impl ProcessGroup {
@@ -99,37 +108,74 @@ impl ProcessGroup {
         true
     }
 
-    /// Records that Codex ended early. A later confirmation then also covers its commands.
-    pub fn require_commands_stopped(&self) {
-        self.commands(|commands| commands.required = true);
+    /// Records that the observed commands are complete.
+    pub fn commands_are_listed(&self) {
+        self.commands(|commands| commands.evidence = Evidence::Complete);
+    }
+
+    /// Records that Codex ended with no sign that it stopped its commands. A fast exit can hide a
+    /// command from every list, so an empty list proves nothing.
+    pub fn ended_without_evidence(&self) {
+        self.commands(|commands| commands.evidence = Evidence::Missing);
+    }
+
+    /// Returns false if the rule covers commands and no later check can prove that they stopped.
+    pub fn stop_is_proven(&self, rule: StopRule) -> bool {
+        rule == StopRule::NothingCanRun
+            || self.commands(|commands| commands.evidence != Evidence::Missing)
     }
 
     /// Asks the group to stop, and kills it after the grace period. A stop still needs
     /// confirmation after this, because helpers and commands can remain.
     pub async fn stop_leader(&self, child: &mut Child) {
-        self.require_commands_stopped();
         if let Some(id) = self.running_id() {
-            self.list_commands().await;
+            self.list_commands(id, child).await;
+            // The pending SIGTERM takes effect when Codex continues.
             signal("TERM", id).await;
-            if timeout(GRACE, child.wait()).await.is_err() {
-                // A suspended Codex cannot start a command between the list and the kill.
-                signal("STOP", id).await;
-                self.list_commands().await;
-                signal("KILL", id).await;
+            signal("CONT", id).await;
+            match timeout(GRACE, self.exit_status(child)).await {
+                Ok(Some(status)) if is_shutdown(status) => {}
+                Ok(_) => self.ended_without_evidence(),
+                Err(_) => {
+                    self.list_commands(id, child).await;
+                    signal("KILL", id).await;
+                }
             }
         }
         let _ = child.kill().await;
     }
 
-    async fn list_commands(&self) {
-        let seen = usage::snapshot().await.is_some_and(|r| self.observe(&r));
-        self.commands(|commands| commands.unknown = !seen);
+    /// Waits for Codex, and records the commands that it starts until then.
+    async fn exit_status(&self, child: &mut Child) -> Option<ExitStatus> {
+        loop {
+            tokio::select! {
+                status = child.wait() => return status.ok(),
+                () = tokio::time::sleep(POLL) => {
+                    if let Some(rows) = usage::snapshot().await {
+                        self.observe(&rows);
+                    }
+                }
+            }
+        }
     }
 
     /// Ends all use of a stopped group's ID, because the system can reuse it.
     fn retire(&self, id: u32) {
         self.0.stopped.store(true, Ordering::Release);
         self.0.watchdog.unregister(id);
+    }
+
+    /// Suspends Codex, so that it cannot start a command during or after the list.
+    async fn list_commands(&self, id: u32, child: &mut Child) {
+        signal("STOP", id).await;
+        let listed = usage::snapshot().await.is_some_and(|r| self.observe(&r));
+        // If Codex exited before the list, the system no longer links its commands to it.
+        let suspended = matches!(child.try_wait(), Ok(None));
+        if listed && suspended {
+            self.commands_are_listed();
+        } else {
+            self.ended_without_evidence();
+        }
     }
 
     fn commands<T>(&self, use_commands: impl FnOnce(&mut Commands) -> T) -> T {
@@ -142,12 +188,10 @@ impl ProcessGroup {
     }
 
     async fn commands_stopped(&self) -> bool {
-        let groups = self.commands(|commands| match commands {
-            Commands {
-                required: false, ..
-            } => Some(BTreeSet::new()),
-            Commands { unknown: true, .. } => None,
-            Commands { groups, .. } => Some(groups.clone()),
+        let groups = self.commands(|commands| match commands.evidence {
+            Evidence::NotNeeded => Some(BTreeSet::new()),
+            Evidence::Complete => Some(commands.groups.clone()),
+            Evidence::Missing => None,
         });
         let Some(groups) = groups else { return false };
         for group in groups {
@@ -178,12 +222,27 @@ impl ProcessGroup {
         rule == StopRule::NothingCanRun || self.commands_stopped().await
     }
 
-    /// Retries until the group stops. The caller sets any time limit.
+    /// Retries until the group stops. The caller sets any time limit, and must also check
+    /// `stop_is_proven`.
     pub async fn clean_up(&self, rule: StopRule) {
         while !self.confirm_stopped(rule).await {
+            if self.running_id().is_none() && !self.stop_is_proven(rule) {
+                return;
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
+}
+
+/// Returns true if Codex handled SIGTERM, or if SIGTERM ended it at once. Codex 0.180.0 stops its
+/// commands and exits with code 1. Any other result, such as a panic, proves nothing.
+pub(crate) fn is_shutdown(status: ExitStatus) -> bool {
+    const SIGTERM: i32 = 15;
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal = None;
+    signal == Some(SIGTERM) || matches!(status.code(), Some(0 | 1 | 143))
 }
 
 /// Kills the process group if its owner goes away early, such as after a timeout or a panic.

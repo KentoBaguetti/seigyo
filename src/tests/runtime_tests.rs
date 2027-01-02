@@ -324,7 +324,11 @@ async fn shutdown_never_signals_again_when_a_cleanup_owns_the_stop() {
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(task.is_finished(), finished);
-        runtime.planner_cleanup = Some(Cleanup { task });
+        runtime.planner_cleanup = Some(Cleanup {
+            group: ProcessGroup::default(),
+            rule: StopRule::NothingCanRun,
+            task,
+        });
 
         let start = std::time::Instant::now();
         runtime.stop_all(Duration::from_millis(200)).await;
@@ -523,6 +527,8 @@ async fn unconfirmed_worker_stop_keeps_the_task_running_for_recovery() {
         if reported {
             // The worker slot is already empty, but its old group can still run.
             runtime.worker_cleanups.push(Cleanup {
+                group: ProcessGroup::default(),
+                rule: StopRule::Gone,
                 task: tokio::spawn(std::future::pending()),
             });
         } else {
@@ -643,4 +649,154 @@ async fn cancel_is_unconfirmed_until_the_codex_command_ends() {
     })
     .await
     .unwrap();
+}
+
+/// Starts a command in a separate group, closes its pipes, and exits before a list can show it.
+#[cfg(unix)]
+fn fast_exit(dir: &std::path::Path, last_event: &str, code: u8) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("/bin/bash");
+    let script = r#"set -m
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! > "$0/command"
+[ -z "$1" ] || echo "$1"
+exit "$2""#;
+    command
+        .args(["-c", script])
+        .arg(dir)
+        .args([last_event, &code.to_string()]);
+    command
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fast_codex_exit_without_a_turn_end_keeps_the_run_recoverable() {
+    use seigyo::queue::TaskStatus;
+    for (code, polled) in [(0, false), (0, true), (1, false), (1, true)] {
+        let (dir, store, mut runtime, run) = with_running_task(&format!("fast-{code}-{polled}"));
+        runtime.start_process(AgentRole::Coder, fast_exit(&dir.0, "", code));
+        timeout(Duration::from_secs(5), async {
+            if polled {
+                loop {
+                    match runtime.next_action() {
+                        Some(Action::Agent(_, AgentEvent::UnconfirmedStop(text))) => {
+                            assert!(text.starts_with("Codex exited"), "{text}");
+                            break;
+                        }
+                        Some(Action::Agent(_, AgentEvent::Failed(_))) => panic!("confirmed"),
+                        _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                }
+            } else {
+                while !dir.0.join("command").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            runtime.stop_all(Duration::from_secs(4)).await;
+        })
+        .await
+        .unwrap();
+        let command = std::fs::read_to_string(dir.0.join("command")).unwrap();
+        let command = command.trim().parse().unwrap();
+        assert!(!process_group::nothing_can_run(command).await);
+        assert_eq!(saved_task(&store), (TaskStatus::Running, None));
+        drop(runtime);
+        let snapshot = store.inspect().unwrap();
+        assert!(snapshot.recovery_required && snapshot.active_run == Some(run));
+        assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reported_turn_failure_is_an_ordinary_failure() {
+    let mut runtime = Runtime::default();
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", r#"echo '{"type":"turn.failed"}'; exit 1"#]);
+    runtime.start_process(AgentRole::Coder, command);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match runtime.next_action() {
+                Some(Action::Agent(_, AgentEvent::Failed(_))) => break,
+                Some(Action::Agent(_, AgentEvent::UnconfirmedStop(text))) => panic!("{text}"),
+                _ => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The system no longer links the command to a Codex that exited just before the stop.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_codex_that_exits_just_before_the_stop_gives_no_evidence() {
+    let dir = QueueDir(std::env::temp_dir().join(format!("seigyo-late-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let group = ProcessGroup::default();
+    let mut child = fast_exit(&dir.0, "", 1).process_group(0).spawn().unwrap();
+    group.started(child.id().unwrap());
+    // Nobody collects the child yet, so the process list still shows it.
+    std::thread::sleep(Duration::from_millis(300));
+    group.stop_leader(&mut child).await;
+    assert!(!group.confirm_stopped(StopRule::Gone).await);
+    assert!(!group.stop_is_proven(StopRule::Gone));
+    let command = std::fs::read_to_string(dir.0.join("command")).unwrap();
+    let command = command.trim().parse().unwrap();
+    assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
+}
+
+/// Codex crashes during the grace period, after it started another command.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_crash_during_the_grace_period_keeps_the_run_recoverable() {
+    use seigyo::queue::TaskStatus;
+    for (name, crash) in [("panic", "exit 101"), ("signal", "kill -ABRT $$")] {
+        let (dir, store, mut runtime, _) = with_running_task(&format!("grace-{name}"));
+        let mut command = tokio::process::Command::new("/bin/bash");
+        let script = format!(
+            r#"ulimit -c 0
+crash() {{
+    set -m
+    sleep 30 </dev/null >/dev/null 2>&1 &
+    echo $! > "$0/command"
+    {crash}
+}}
+trap crash TERM
+echo ready
+while :; do sleep 0.01; done"#
+        );
+        command.args(["-c", &script]).arg(&dir.0);
+        runtime.start_process(AgentRole::Coder, command);
+        timeout(Duration::from_secs(8), async {
+            while !matches!(
+                runtime.next_action(),
+                Some(Action::Agent(_, AgentEvent::Raw(_)))
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            runtime.stop_all(Duration::from_secs(4)).await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(saved_task(&store), (TaskStatus::Running, None), "{name}");
+        let command = std::fs::read_to_string(dir.0.join("command")).unwrap();
+        let command = command.trim().parse().unwrap();
+        assert!(!process_group::nothing_can_run(command).await);
+        assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_deliberate_exit_counts_as_a_shutdown() {
+    use std::os::unix::process::ExitStatusExt;
+    let code = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+    let signal = std::process::ExitStatus::from_raw;
+    for status in [code(0), code(1), code(143), signal(15)] {
+        assert!(process_group::is_shutdown(status), "{status}");
+    }
+    for status in [code(101), code(2), signal(6), signal(9), signal(11)] {
+        assert!(!process_group::is_shutdown(status), "{status}");
+    }
 }

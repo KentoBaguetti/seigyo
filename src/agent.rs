@@ -106,11 +106,10 @@ pub(crate) async fn run_tracked(
         && let Err(error) = stdin.write_all(b"-").await
     {
         group.stop_leader(&mut child).await;
-        let event = if group.confirm_stopped(stop_rule(role)).await {
-            failed(error)
-        } else {
-            unconfirmed_stop(role, pid)
-        };
+        let mut event = failed(error);
+        if !group.confirm_stopped(stop_rule(role)).await {
+            event = unconfirmed_stop(role, pid, &event);
+        }
         let _ = tx.send(event).await;
         return;
     }
@@ -134,15 +133,18 @@ pub(crate) async fn run_tracked(
     };
 
     let (message, event) = match result {
-        Ok((status, (), decoder, ())) if status.success() && !decoder.turn_completed => (
-            None,
-            AgentEvent::Failed("Codex exited before a successful turn".into()),
-        ),
+        Ok((status, (), decoder, ())) if status.success() && !decoder.turn_completed => {
+            record_early_exit(&group, &decoder);
+            (
+                None,
+                AgentEvent::Failed("Codex exited before a successful turn".into()),
+            )
+        }
         Ok((status, (), decoder, ())) if status.success() => {
             (decoder.final_message(), AgentEvent::Completed)
         }
-        Ok((status, ..)) => {
-            group.require_commands_stopped();
+        Ok((status, (), decoder, ())) => {
+            record_early_exit(&group, &decoder);
             (
                 None,
                 AgentEvent::Failed(format!("Codex exited with status: {status}")),
@@ -159,7 +161,7 @@ pub(crate) async fn run_tracked(
         }
         event
     } else {
-        unconfirmed_stop(role, pid)
+        unconfirmed_stop(role, pid, &event)
     };
     let _ = tx.send(event).await;
 }
@@ -172,13 +174,27 @@ pub fn stop_rule(role: ProcessRole) -> StopRule {
     }
 }
 
-fn unconfirmed_stop(role: ProcessRole, pgid: u32) -> AgentEvent {
+/// Codex reports the end of a failed turn, such as after a service error. Without that report, a
+/// crash can leave a command that Seigyo never saw.
+fn record_early_exit(group: &ProcessGroup, decoder: &codex::Decoder) {
+    if decoder.turn_ended {
+        group.commands_are_listed();
+    } else {
+        group.ended_without_evidence();
+    }
+}
+
+fn unconfirmed_stop(role: ProcessRole, pgid: u32, cause: &AgentEvent) -> AgentEvent {
     let name = match role {
         ProcessRole::Worker(_) => "Worker",
         ProcessRole::Planner => "Planner",
     };
+    let cause = match cause {
+        AgentEvent::Failed(cause) => format!("{cause}. "),
+        _ => String::new(),
+    };
     AgentEvent::UnconfirmedStop(format!(
-        "{name} process group {pgid} or one of its commands could not be confirmed stopped."
+        "{cause}{name} process group {pgid} or one of its commands could not be confirmed stopped."
     ))
 }
 
