@@ -120,19 +120,23 @@ async fn stopping_the_planner_kills_its_helpers_even_with_a_full_event_channel()
     ]);
     let mut runtime = Runtime::default();
     runtime.start_process(ProcessRole::Planner, command);
-    let helper = timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(Action::Planner(AgentEvent::Raw(line))) = runtime.next_action()
-                && let Some(pid) = line.strip_prefix("HELPER=")
-            {
-                break pid.to_owned();
+    timeout(Duration::from_secs(5), async {
+        let mut helper_started = false;
+        while !helper_started {
+            if let Some(Action::Planner(AgentEvent::Raw(line))) = runtime.next_action() {
+                helper_started = line.starts_with("HELPER=");
             }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let events = &runtime.planner.as_ref().unwrap().events;
+        while events.len() < events.max_capacity() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pgid = *runtime.planner.as_ref().unwrap().pgid.get().unwrap();
+    assert!(!no_helper_can_run(pgid).await);
 
     timeout(
         Duration::from_secs(5),
@@ -141,12 +145,7 @@ async fn stopping_the_planner_kills_its_helpers_even_with_a_full_event_channel()
     .await
     .unwrap();
     assert!(runtime.planner.is_none());
-    let helper = tokio::process::Command::new("/bin/kill")
-        .args(["-s", "0", "--", &helper])
-        .output()
-        .await
-        .unwrap();
-    assert!(!helper.status.success(), "planner helper survived");
+    assert!(no_helper_can_run(pgid).await, "planner helper survived");
 }
 
 /// A parent that does not collect its processes can leave defunct ones in a stopped group.
