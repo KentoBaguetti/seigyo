@@ -23,6 +23,15 @@ pub struct ProcRow {
     pub rss_kib: u64,
 }
 
+/// The processes at one time. Usage figures can use any listing, but a missing process proves
+/// something only if the listing is complete.
+#[derive(Debug, Default, PartialEq)]
+pub struct Listing {
+    pub rows: Vec<ProcRow>,
+    /// False if a process was present but its record was not readable.
+    pub complete: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct CpuSampler {
     prev: HashMap<u32, Duration>,
@@ -59,10 +68,12 @@ pub fn descendant_groups(rows: &[ProcRow], root: u32) -> Option<BTreeSet<u32>> {
     Some(members.iter().map(|row| row.pgid).collect())
 }
 
-/// Returns true if the group leader is suspended and no other member can run.
-pub fn group_is_suspended(rows: &[ProcRow], group: u32) -> bool {
+/// Returns true if a complete listing shows that the group leader is suspended and that no other member can run.
+pub fn group_is_suspended(listing: &Listing, group: u32) -> bool {
+    let rows = &listing.rows;
     let suspended = |row: &ProcRow| matches!(row.state, 'T' | 't');
-    rows.iter().any(|row| row.pid == group && suspended(row))
+    listing.complete
+        && rows.iter().any(|row| row.pid == group && suspended(row))
         && rows
             .iter()
             .filter(|row| row.pgid == group)
@@ -128,19 +139,50 @@ fn parse_cpu_time(field: &str) -> Option<Duration> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn snapshot() -> Option<Vec<ProcRow>> {
+pub async fn snapshot() -> Option<Listing> {
     let output = tokio::process::Command::new("ps")
         .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,time=,rss="])
         .env("LC_ALL", "C")
         .output()
         .await
         .ok()?;
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(parse_ps_row)
-            .collect(),
-    )
+    let mut listing = parse_ps(&String::from_utf8_lossy(&output.stdout));
+    listing.complete &= output.status.success();
+    Some(listing)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn parse_ps(output: &str) -> Listing {
+    let rows: Vec<_> = output.lines().filter_map(parse_ps_row).collect();
+    Listing {
+        complete: rows.len() == output.lines().count(),
+        rows,
+    }
+}
+
+/// Reads `/proc/<pid>/stat` records. A process can end during the listing, but any other failure
+/// can hide a live process.
+#[cfg(any(target_os = "linux", test))]
+fn parse_stats(records: impl Iterator<Item = std::io::Result<Vec<u8>>>, page_kib: u64) -> Listing {
+    const ESRCH: i32 = 3;
+    let mut listing = Listing {
+        rows: Vec::new(),
+        complete: true,
+    };
+    for record in records {
+        match record {
+            // A command name can hold any bytes, and the other fields are ASCII.
+            Ok(stat) => match parse_stat(&String::from_utf8_lossy(&stat), page_kib) {
+                Some(row) => listing.rows.push(row),
+                None => listing.complete = false,
+            },
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(ESRCH) => {}
+            Err(_) => listing.complete = false,
+        }
+    }
+    listing
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -161,7 +203,7 @@ fn parse_stat(line: &str, page_kib: u64) -> Option<ProcRow> {
 }
 
 #[cfg(target_os = "linux")]
-pub async fn snapshot() -> Option<Vec<ProcRow>> {
+pub async fn snapshot() -> Option<Listing> {
     use std::sync::OnceLock;
 
     static PAGE_KIB: OnceLock<u64> = OnceLock::new();
@@ -180,19 +222,16 @@ pub async fn snapshot() -> Option<Vec<ProcRow>> {
                 .unwrap_or(4096)
                 / 1024
         });
-        let rows = std::fs::read_dir("/proc")
-            .ok()?
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
-            })
-            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
-            .filter_map(|stat| parse_stat(&stat, page_kib))
-            .collect();
-        Some(rows)
+        let records = std::fs::read_dir("/proc").ok()?.filter_map(|entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return Some(Err(error)),
+            };
+            let name = entry.file_name();
+            let is_process = name.as_encoded_bytes().iter().all(u8::is_ascii_digit);
+            is_process.then(|| std::fs::read(entry.path().join("stat")))
+        });
+        Some(parse_stats(records, page_kib))
     })
     .await
     .ok()?
