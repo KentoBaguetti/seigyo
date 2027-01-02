@@ -114,8 +114,8 @@ pub(crate) async fn run_tracked(
         return;
     }
     let _ = tx.send(AgentEvent::Started).await;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
 
     let result = tokio::select! {
         // The child can close stdout before exiting.
@@ -126,8 +126,8 @@ pub(crate) async fn run_tracked(
             tokio::try_join!(
                 async { child.wait().await.map_err(failed) },
                 write_input(stdin, input),
-                read_stdout(stdout, &tx, role),
-                read_stderr(stderr, &tx),
+                read_stdout(&mut stdout, &tx, role),
+                read_stderr(&mut stderr, &tx),
             )
         } => result,
     };
@@ -151,7 +151,10 @@ pub(crate) async fn run_tracked(
             )
         }
         Err(event) => {
-            group.stop_leader(&mut child).await;
+            tokio::select! {
+                () = group.stop_leader(&mut child) => {}
+                () = discard_output(&mut stdout, &mut stderr) => {}
+            }
             (None, event)
         }
     };
@@ -212,7 +215,7 @@ async fn write_input(stdin: Option<ChildStdin>, input: Option<String>) -> Result
 }
 
 async fn read_stdout(
-    stdout: ChildStdout,
+    stdout: &mut ChildStdout,
     tx: &Events,
     role: ProcessRole,
 ) -> Result<codex::Decoder, AgentEvent> {
@@ -231,7 +234,7 @@ async fn read_stdout(
     Ok(decoder)
 }
 
-async fn read_stderr(stderr: ChildStderr, tx: &Events) -> Result<(), AgentEvent> {
+async fn read_stderr(stderr: &mut ChildStderr, tx: &Events) -> Result<(), AgentEvent> {
     let mut lines = BufReader::new(stderr).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let event = AgentEvent::Activity(format!("stderr: {line}"));
@@ -240,6 +243,17 @@ async fn read_stderr(stderr: ChildStderr, tx: &Events) -> Result<(), AgentEvent>
         }
     }
     Ok(())
+}
+
+/// Keeps the pipes open and empty while Codex stops. A write to a closed or full pipe could end
+/// or block Codex before it stops its commands. This never returns.
+async fn discard_output(stdout: &mut ChildStdout, stderr: &mut ChildStderr) {
+    let (mut out, mut err) = (tokio::io::sink(), tokio::io::sink());
+    let _ = tokio::join!(
+        tokio::io::copy(stdout, &mut out),
+        tokio::io::copy(stderr, &mut err),
+    );
+    std::future::pending().await
 }
 
 async fn sample_loop(tx: &Events, pid: u32, group: &ProcessGroup) {
@@ -262,4 +276,4 @@ async fn sample_loop(tx: &Events, pid: u32, group: &ProcessGroup) {
 
 #[cfg(all(test, unix))]
 #[path = "tests/agent_tests.rs"]
-mod tests;
+pub(crate) mod tests;

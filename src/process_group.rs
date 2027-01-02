@@ -2,21 +2,29 @@
 
 use std::{
     collections::BTreeSet,
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use tokio::process::{Child, Command};
+use tokio::{
+    process::{Child, Command},
+    time::timeout,
+};
 
 use crate::{
     defunct::only_defunct_members_remain,
     usage::{self, Listing},
     watchdog::WatchdogHandle,
 };
+
+/// The time that Codex gets to stop its own commands before SIGKILL. It runs each command in a
+/// separate process group, so only Codex can stop them. Codex 0.180.0 needs about 200 ms.
+const GRACE: Duration = Duration::from_secs(1);
+const POLL: Duration = Duration::from_millis(25);
 
 /// The evidence that proves a process group stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +43,8 @@ pub struct ProcessGroup(Arc<State>);
 #[derive(Default)]
 struct State {
     id: OnceLock<u32>,
+    /// The group had its time to stop cleanly.
+    forced: AtomicBool,
     stopped: AtomicBool,
     commands: Mutex<Commands>,
     watchdog: WatchdogHandle,
@@ -118,11 +128,22 @@ impl ProcessGroup {
             || self.commands(|commands| commands.evidence != Evidence::Missing)
     }
 
-    /// Kills the group and its leader. A stop still needs confirmation after this.
+    /// Asks the group to stop, and kills it after the grace period. A stop still needs
+    /// confirmation after this, because helpers and commands can remain.
     pub async fn stop_leader(&self, child: &mut Child) {
         if let Some(id) = self.running_id() {
             self.list_commands(id).await;
-            signal("KILL", id).await;
+            // The pending SIGTERM takes effect when Codex continues.
+            signal("TERM", id).await;
+            signal("CONT", id).await;
+            match timeout(GRACE, self.exit_status(child)).await {
+                Ok(Some(status)) if is_shutdown(status) => {}
+                Ok(_) => self.ended_without_evidence(),
+                Err(_) => {
+                    self.list_commands(id).await;
+                    signal("KILL", id).await;
+                }
+            }
         }
         let _ = child.kill().await;
     }
@@ -149,6 +170,26 @@ impl ProcessGroup {
             }
             return;
         }
+    }
+
+    /// Waits for Codex, and records the commands that it starts until then.
+    async fn exit_status(&self, child: &mut Child) -> Option<ExitStatus> {
+        loop {
+            tokio::select! {
+                status = child.wait() => return status.ok(),
+                () = tokio::time::sleep(POLL) => {
+                    if let Some(listing) = usage::snapshot().await {
+                        self.observe(&listing);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ends all use of a stopped group's ID, because the system can reuse it.
+    fn retire(&self, id: u32) {
+        self.0.stopped.store(true, Ordering::Release);
+        self.0.watchdog.unregister(id);
     }
 
     fn commands<T>(&self, use_commands: impl FnOnce(&mut Commands) -> T) -> T {
@@ -186,11 +227,11 @@ impl ProcessGroup {
     pub async fn confirm_stopped(&self, rule: StopRule) -> bool {
         // No ID means that no process started.
         if let Some(id) = self.running_id() {
+            self.0.forced.store(true, Ordering::Release);
             if !confirm_stopped(id, rule).await {
                 return false;
             }
-            self.0.stopped.store(true, Ordering::Release);
-            self.0.watchdog.unregister(id);
+            self.retire(id);
         }
         rule == StopRule::NothingCanRun || self.commands_stopped().await
     }
@@ -207,15 +248,63 @@ impl ProcessGroup {
     }
 }
 
+/// Returns true if Codex handled SIGTERM, or if SIGTERM ended it at once. Codex 0.180.0 stops its
+/// commands and exits with code 1. Any other result, such as a panic, proves nothing.
+pub(crate) fn is_shutdown(status: ExitStatus) -> bool {
+    const SIGTERM: i32 = 15;
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal = None;
+    signal == Some(SIGTERM) || matches!(status.code(), Some(0 | 1 | 143))
+}
+
 /// Kills the process group if its owner goes away early, such as after a timeout or a panic.
 pub struct GroupGuard {
     group: ProcessGroup,
     armed: bool,
+    grace: Duration,
 }
 
 impl GroupGuard {
     pub fn new(group: ProcessGroup) -> Self {
-        Self { group, armed: true }
+        Self {
+            group,
+            armed: true,
+            grace: Duration::ZERO,
+        }
+    }
+
+    /// Like `new`, but lets Codex stop its own commands first. The drop can block for that time.
+    pub fn with_grace(group: ProcessGroup) -> Self {
+        let mut guard = Self::new(group);
+        guard.grace = GRACE;
+        guard
+    }
+
+    /// Stops the group from code that cannot await, if this guard still owns the stop.
+    pub fn stop_now(&mut self) {
+        let Some(id) = self.group.running_id().filter(|_| self.armed) else {
+            return;
+        };
+        self.armed = false;
+        if !self.grace.is_zero() && !self.group.0.forced.load(Ordering::Acquire) {
+            signal_now("TERM", id);
+            let start = Instant::now();
+            while start.elapsed() < self.grace {
+                if is_gone_now(id) {
+                    self.group.retire(id);
+                    return;
+                }
+                std::thread::sleep(POLL);
+            }
+        }
+        signal_now("KILL", id);
+        // The watchdog keeps the group until this confirms the stop.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let group = self.group.clone();
+            runtime.spawn(async move { group.clean_up(StopRule::NothingCanRun).await });
+        }
     }
 
     #[cfg(test)]
@@ -232,15 +321,7 @@ impl GroupGuard {
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        let Some(id) = self.group.running_id().filter(|_| self.armed) else {
-            return;
-        };
-        kill_now(id);
-        // The watchdog keeps the group until this confirms the stop.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let group = self.group.clone();
-            runtime.spawn(async move { group.clean_up(StopRule::NothingCanRun).await });
-        }
+        self.stop_now();
     }
 }
 
@@ -251,9 +332,9 @@ fn kill_args(signal: &str, id: u32) -> [String; 4] {
 
 /// Blocks for the short time that `kill` needs, because `Drop` cannot await.
 #[cfg(unix)]
-fn kill_now(id: u32) {
+fn signal_now(name: &str, id: u32) {
     let _ = std::process::Command::new("/bin/kill")
-        .args(kill_args("KILL", id))
+        .args(kill_args(name, id))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -261,7 +342,29 @@ fn kill_now(id: u32) {
 }
 
 #[cfg(not(unix))]
-fn kill_now(_id: u32) {}
+fn signal_now(_name: &str, _id: u32) {}
+
+/// The blocking form of `is_gone`.
+#[cfg(unix)]
+fn is_gone_now(id: u32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .env("LC_ALL", "C")
+        .args(kill_args("0", id))
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|output| reports_no_group(&output))
+}
+
+#[cfg(not(unix))]
+fn is_gone_now(_id: u32) -> bool {
+    true
+}
+
+/// A probe can fail for other reasons, so only this message confirms that the group is gone.
+#[cfg(unix)]
+fn reports_no_group(output: &std::process::Output) -> bool {
+    !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("No such process")
+}
 
 #[cfg(unix)]
 pub async fn signal(name: &str, id: u32) {
@@ -277,23 +380,31 @@ pub async fn signal(name: &str, id: u32) {
 #[cfg(not(unix))]
 pub async fn signal(_name: &str, _id: u32) {}
 
+/// Stops a group that is not a child of this process.
+pub async fn stop_unowned(id: u32) -> bool {
+    if is_gone(id).await {
+        return true;
+    }
+    signal("TERM", id).await;
+    let start = Instant::now();
+    while start.elapsed() < GRACE {
+        if nothing_can_run(id).await {
+            return true;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    confirm_stopped(id, StopRule::NothingCanRun).await
+}
+
 #[cfg(unix)]
 pub async fn is_gone(id: u32) -> bool {
-    let Ok(output) = Command::new("/bin/kill")
+    Command::new("/bin/kill")
         .env("LC_ALL", "C")
         .args(kill_args("0", id))
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
         .output()
         .await
-    else {
-        return false;
-    };
-    if output.status.success() {
-        return false;
-    }
-    String::from_utf8_lossy(&output.stderr).contains("No such process")
+        .is_ok_and(|output| reports_no_group(&output))
 }
 
 #[cfg(not(unix))]
@@ -315,13 +426,17 @@ pub async fn confirm_stopped(id: u32, rule: StopRule) -> bool {
     }
     for _ in 0..80 {
         signal("KILL", id).await;
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(POLL).await;
         if is_gone(id).await || (rule == StopRule::NothingCanRun && nothing_can_run(id).await) {
             return true;
         }
     }
     false
 }
+
+#[cfg(all(test, unix))]
+#[path = "tests/process_group_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "tests/command_tests.rs"]

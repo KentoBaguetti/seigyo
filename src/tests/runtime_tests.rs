@@ -563,6 +563,30 @@ async fn an_unconfirmed_worker_stop_starts_a_cleanup_that_ends_when_the_group_is
     assert!(process_group::is_gone(group).await);
 }
 
+/// A panic drops the runtime without `stop_all`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_runtime_lets_codex_stop_commands_in_other_process_groups() {
+    let mut command = tokio::process::Command::new("/bin/bash");
+    command.args(["-c", agent::tests::SEPARATE_COMMAND]);
+    let mut runtime = Runtime::default();
+    runtime.start_process(AgentRole::Coder, command);
+    timeout(Duration::from_secs(8), async {
+        let id = loop {
+            if let Some(Action::Agent(_, AgentEvent::Raw(line))) = runtime.next_action() {
+                break line.strip_prefix("COMMAND=").unwrap().parse().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        drop(runtime);
+        while !process_group::nothing_can_run(id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the command survived");
+}
+
 /// Starts a worker that, like Codex, runs a command in a separate process group. The worker
 /// never stops the command.
 #[cfg(unix)]
@@ -720,4 +744,59 @@ async fn a_codex_that_exits_just_before_the_stop_gives_no_evidence() {
     let command = std::fs::read_to_string(dir.0.join("command")).unwrap();
     let command = command.trim().parse().unwrap();
     assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
+}
+
+/// Codex crashes during the grace period, after it started another command.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_crash_during_the_grace_period_keeps_the_run_recoverable() {
+    use seigyo::queue::TaskStatus;
+    for (name, crash) in [("panic", "exit 101"), ("signal", "kill -ABRT $$")] {
+        let (dir, store, mut runtime, _) = with_running_task(&format!("grace-{name}"));
+        let mut command = tokio::process::Command::new("/bin/bash");
+        let script = format!(
+            r#"ulimit -c 0
+crash() {{
+    set -m
+    sleep 30 </dev/null >/dev/null 2>&1 &
+    echo $! > "$0/command"
+    {crash}
+}}
+trap crash TERM
+echo ready
+while :; do sleep 0.01; done"#
+        );
+        command.args(["-c", &script]).arg(&dir.0);
+        runtime.start_process(AgentRole::Coder, command);
+        timeout(Duration::from_secs(8), async {
+            while !matches!(
+                runtime.next_action(),
+                Some(Action::Agent(_, AgentEvent::Raw(_)))
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            runtime.stop_all(Duration::from_secs(4)).await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(saved_task(&store), (TaskStatus::Running, None), "{name}");
+        let command = std::fs::read_to_string(dir.0.join("command")).unwrap();
+        let command = command.trim().parse().unwrap();
+        assert!(!process_group::nothing_can_run(command).await);
+        assert!(process_group::confirm_stopped(command, StopRule::NothingCanRun).await);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_deliberate_exit_counts_as_a_shutdown() {
+    use std::os::unix::process::ExitStatusExt;
+    let code = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+    let signal = std::process::ExitStatus::from_raw;
+    for status in [code(0), code(1), code(143), signal(15)] {
+        assert!(process_group::is_shutdown(status), "{status}");
+    }
+    for status in [code(101), code(2), signal(6), signal(9), signal(11)] {
+        assert!(!process_group::is_shutdown(status), "{status}");
+    }
 }

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::process_group::{StopRule, confirm_stopped};
+use crate::process_group::stop_unowned;
 
 pub const INTERNAL_ARG: &str = "--internal-process-watchdog";
 
@@ -119,7 +119,7 @@ pub async fn run() -> io::Result<()> {
     let groups = read_groups(io::stdin().lock());
     let tasks: Vec<_> = groups
         .into_iter()
-        .map(|group| tokio::spawn(confirm_stopped(group, StopRule::NothingCanRun)))
+        .map(|group| tokio::spawn(stop_unowned(group)))
         .collect();
     for task in tasks {
         let _ = task.await;
