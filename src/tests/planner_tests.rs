@@ -433,7 +433,7 @@ fn planning_works_with_a_read_only_queue_and_during_skill_setup() {
             recovery_required: false,
         },
     );
-    app.update(Action::TogglePromptMode);
+    assert_eq!(app.prompt_mode, PromptMode::Planner);
     ask(&mut app, "Idea");
 
     let dir = std::env::temp_dir().join(format!("seigyo-planner-{}", std::process::id()));

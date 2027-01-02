@@ -874,6 +874,7 @@ fn narrow_startup_shows_reviewer_fallback_without_hiding_the_coder_log() {
     assert!(!wide.contains("Reviewer profile unavailable"));
     assert!(!screen(&App::new(), &mut view, 60, 19).contains("Reviewer profile unavailable"));
     app.queue.resume();
+    app.prompt_mode = PromptMode::DirectQueue;
     submit(&mut app, "task".into(), None);
     let active = screen(&app, &mut view, 60, 19);
     assert!(active.contains("Coding"));

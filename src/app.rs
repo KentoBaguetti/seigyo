@@ -30,8 +30,8 @@ pub enum CancelTarget {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PromptMode {
-    Planner,
     #[default]
+    Planner,
     DirectQueue,
 }
 
@@ -230,6 +230,7 @@ impl App {
     pub fn new() -> Self {
         let mut app = Self::with_assignments(Assignments::default());
         app.queue.resume();
+        app.prompt_mode = PromptMode::DirectQueue;
         app
     }
 
@@ -257,7 +258,7 @@ impl App {
             queue_ownership,
             queue_message: None,
             queue_edit_result: None,
-            prompt_mode: PromptMode::DirectQueue,
+            prompt_mode: PromptMode::default(),
             prompt_notice: None,
             pending_run_completion: None,
             active_queue_task: None,

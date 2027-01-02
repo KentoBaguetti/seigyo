@@ -202,6 +202,7 @@ fn dequeue_captures_fresh_baseline_reuses_or_invalidates_threads_and_persists_ru
     .unwrap();
 
     let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    app.prompt_mode = PromptMode::DirectQueue;
     let store = store.unwrap();
     let mut runtime = Runtime::with_queue_store(Some(store.clone()));
 
@@ -373,6 +374,7 @@ fn dequeue_reverifies_skills_and_pauses_into_setup_if_skill_becomes_missing() {
         .unwrap();
 
     let mut app = App::with_assignments(assignments);
+    app.prompt_mode = PromptMode::DirectQueue;
     // Queue starts Paused; enqueue triggers initial skill check.
     app.input.insert("Use skill");
     assert_eq!(
@@ -513,6 +515,7 @@ fn ownership_loss_restores_draft_and_explicit_recovery_unblocks_takeover() {
     drop(dead_owner);
 
     let (mut app, queue_store) = crate::startup(Some(dir.path()), &project);
+    app.prompt_mode = PromptMode::DirectQueue;
     let mut runtime = Runtime::with_queue_store(queue_store);
     assert_eq!(
         app.queue.get(TaskId(1)).unwrap().status,
@@ -791,6 +794,7 @@ fn failed_completion_save_keeps_takeover_blocked_until_retry_succeeds() {
     fs::create_dir_all(&project).unwrap();
 
     let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    app.prompt_mode = PromptMode::DirectQueue;
     let store = store.unwrap();
     let mut runtime = Runtime::with_queue_store(Some(store.clone()));
 
@@ -851,6 +855,7 @@ fn transient_lock_contention_on_finish_run_retries_without_pausing() {
     fs::create_dir_all(&project).unwrap();
 
     let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    app.prompt_mode = PromptMode::DirectQueue;
     let store = store.unwrap();
     let mut runtime = Runtime::with_queue_store(Some(store.clone()));
 
@@ -907,6 +912,7 @@ fn persistent_two_session_manual_f2_and_f3_recovery_acquires_run_guard_and_block
         fs::create_dir_all(&project).unwrap();
 
         let (mut app, store) = crate::startup(Some(dir.path()), &project);
+        app.prompt_mode = PromptMode::DirectQueue;
         let store = store.unwrap();
         let mut runtime = Runtime::with_queue_store(Some(store.clone()));
 
@@ -1032,6 +1038,7 @@ fn task_editor_stays_open_with_draft_on_save_failure_and_closes_on_success() {
     fs::create_dir_all(&project).unwrap();
 
     let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    app.prompt_mode = PromptMode::DirectQueue;
     let store = store.unwrap();
     let mut runtime = Runtime::with_queue_store(Some(store.clone()));
 
@@ -1083,6 +1090,7 @@ fn busy_enqueue_checks_skills_and_still_delivers_running_agent_events() {
     )
     .unwrap();
     let mut app = App::with_assignments(Assignments::new(Registry::load(&agents), None, None));
+    app.prompt_mode = PromptMode::DirectQueue;
     app.queue.resume();
 
     // Start Task 1 (built-in profiles, no skills).
@@ -1135,6 +1143,7 @@ fn unconfirmed_worker_stop_keeps_queue_guard_and_blocks_takeover() {
     fs::create_dir_all(&project).unwrap();
 
     let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    app.prompt_mode = PromptMode::DirectQueue;
     let store = store.unwrap();
     let mut runtime = Runtime::with_queue_store(Some(store.clone()));
 
@@ -1184,6 +1193,7 @@ async fn persistent_two_session_real_child_cancellation_stops_helper_before_fini
     let helper_pid_file = dir.path().join("helper.pid");
 
     let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    app.prompt_mode = PromptMode::DirectQueue;
     let store = store.unwrap();
     let mut runtime = Runtime::with_queue_store(Some(store.clone()));
 
@@ -1286,6 +1296,7 @@ fn persistent_f2_review_on_passed_task_guards_auto_revision_and_blocks_unguarded
     fs::create_dir_all(&project).unwrap();
 
     let (mut app, store) = crate::startup(Some(dir.path()), &project);
+    app.prompt_mode = PromptMode::DirectQueue;
     let store = store.unwrap();
     let mut runtime = Runtime::with_queue_store(Some(store.clone()));
 
@@ -1450,6 +1461,7 @@ fn cancelling_skill_setup_after_a_task_passes_starts_the_next_queued_task() {
         )
         .unwrap();
         let (mut app, store) = crate::startup(Some(dir.path()), &project);
+        app.prompt_mode = PromptMode::DirectQueue;
         let mut runtime = Runtime::with_queue_store(store);
 
         for text in ["Task 1", "Task 2"] {
