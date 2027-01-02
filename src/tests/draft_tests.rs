@@ -228,26 +228,26 @@ fn a_blocked_draft_stays_and_the_reason_is_visible_at_every_size() {
         run_id: "run".into(),
     };
     type Block<'a> = &'a dyn Fn(&mut App);
-    let cases: [(&str, Block); 4] = [
-        ("still working", &|app| {
+    let cases: [(&str, &str, Block); 4] = [
+        ("Press Ctrl+E again", "Busy. Ctrl+E after reply.", &|app| {
             ask(app, "Refine");
         }),
-        ("new idea", &|app| {
+        ("a new idea", "New idea pending. Wait.", &|app| {
             ask(app, "Refine");
             send(app, AgentEvent::UnconfirmedStop("Lost.".into()));
             assert_eq!(app.update(Action::NewIdea), None);
         }),
-        ("read-only", &|app| {
+        ("read-only", "Read-only: F8, then t.", &|app| {
             app.queue_ownership = QueueOwnershipState::ReadOnly {
                 active_run: None,
                 recovery_required: false,
             };
         }),
-        ("Save the completed", &|app| {
+        ("F8 then S", "Save result: F8, then S.", &|app| {
             app.pending_run_completion = Some((completion.clone(), RunOutcome::Passed));
         }),
     ];
-    for (reason, block) in cases {
+    for (reason, short, block) in cases {
         let mut session = Session::new();
         session.plan("Export", DRAFT);
         block(&mut session.app);
@@ -260,14 +260,22 @@ fn a_blocked_draft_stays_and_the_reason_is_visible_at_every_size() {
         assert!(notice.contains(reason), "{notice}");
         // A finding from the worker must not hide the answer to this key press.
         session.app.workflow.notice = Some("Old finding".into());
-        for (w, h, mode) in [
-            (80, 24, Mode::Dashboard),
-            (28, 10, Mode::Dashboard),
-            (28, 10, Mode::Planner),
-        ] {
-            session.view.mode = mode;
-            let text = screen(&session.app, &mut session.view, w, h);
-            assert!(text.contains("Draft not queued"), "{w}x{h}\n{text}");
+        for (w, h) in [(80, 24), (60, 19), (28, 10), (28, 24)] {
+            for (focus, mode) in [
+                (Focus::Planner, Mode::Dashboard),
+                (Focus::Prompt, Mode::Dashboard),
+                (Focus::Planner, Mode::Planner),
+            ] {
+                (session.view.focus, session.view.mode) = (focus, mode);
+                let text = screen(&session.app, &mut session.view, w, h);
+                // The full reason can wrap inside a word, so compare without spaces.
+                let squash = |text: &str| text.split_whitespace().collect::<String>();
+                let full = squash(&text).contains(&squash(reason));
+                assert!(
+                    text.contains(short) || (w > 28 && full),
+                    "{w}x{h} {focus:?} {mode:?}\n{text}"
+                );
+            }
         }
     }
 
@@ -294,6 +302,69 @@ fn a_failed_save_keeps_the_draft_and_removes_the_task() {
     assert!(session.app.queue_ownership.is_read_only());
     let notice = session.app.prompt_notice.as_deref().unwrap();
     assert!(notice.starts_with("Draft not queued: "), "{notice}");
+    let text = screen(&session.app, &mut session.view, 28, 10);
+    assert!(text.contains("Not saved. F8 for details."), "{text}");
+}
+
+#[test]
+fn cancelling_draft_skill_setup_lets_an_auto_queue_continue() {
+    for during_check in [true, false] {
+        let mut session = Session::new();
+        session.start_task("Task 1");
+        session.app.prompt_mode = PromptMode::DirectQueue;
+        session.app.input.insert("Task 2");
+        assert_eq!(session.act(Action::PromptSubmitted), None);
+        session.app.prompt_mode = PromptMode::Planner;
+        session.plan("Export", DRAFT);
+        session.need_skill();
+        session.press(ctrl('e'));
+        if !during_check {
+            session.act(skills_found(false));
+        }
+        assert_eq!(session.pass_task(), None);
+        assert_eq!(
+            session.act(Action::Skills(SkillAction::Cancel)),
+            Some(Effect::CaptureBaseline)
+        );
+        assert_eq!(session.status(1), TaskStatus::Running);
+        assert_eq!(session.app.queue.len(), 2);
+        assert!(session.app.planner.draft.is_some());
+        let notice = session.app.prompt_notice.as_deref().unwrap();
+        assert!(notice.starts_with("Draft not queued: "), "{notice}");
+    }
+}
+
+/// Follows the steps in README.md and docs/usage.md.
+#[test]
+fn documented_keys_queue_and_start_a_draft_in_a_new_and_a_reopened_project() {
+    let mut session = Session::new();
+    for reopened in [false, true] {
+        if reopened {
+            let (app, store) = crate::startup(Some(&session.dir), &session.dir.join("project"));
+            session.app = app;
+            session.view = View::default();
+            session.runtime = Runtime::with_queue_store(store);
+        }
+        ask(&mut session.app, "Export");
+        // A press during the reply does nothing later. The user must press again.
+        session.press(ctrl('e'));
+        answer(&mut session.app, DRAFT);
+        let before = session.app.queue.len();
+        assert!(session.app.planner.draft.is_some());
+        if reopened {
+            session.press(ctrl('e'));
+            assert_eq!(session.app.queue.len(), before);
+            session.keys(&[KeyCode::F(8), KeyCode::Char('t'), KeyCode::Esc]);
+        }
+        session.press(ctrl('e'));
+        assert_eq!(session.app.queue.len(), before + 1);
+        assert!(session.app.planner.draft.is_none());
+    }
+    session.keys(&[KeyCode::F(8)]);
+    assert_eq!(
+        session.press(key(KeyCode::Char('p'))),
+        Some(Effect::CaptureBaseline)
+    );
 }
 
 #[test]
@@ -314,6 +385,7 @@ fn skill_setup_queues_the_draft_when_it_finishes_and_keeps_it_when_cancelled() {
             session.act(Action::Skills(SkillAction::Source(false)));
             session.act(Action::Skills(SkillAction::Cancel));
             assert!(session.app.skills.open());
+            assert!(session.app.prompt_notice.is_none());
             session.act(Action::Skills(SkillAction::Continue));
         }
         assert!(!session.app.skills.open());
@@ -335,6 +407,10 @@ fn skill_setup_queues_the_draft_when_it_finishes_and_keeps_it_when_cancelled() {
         assert!(!session.app.skills.open());
         assert!(session.app.planner.draft.is_some());
         assert!(session.app.queue.is_empty());
+        let text = screen(&session.app, &mut session.view, 80, 24);
+        assert!(text.contains("Draft not queued: skill setup was"), "{text}");
+        let text = screen(&session.app, &mut session.view, 28, 10);
+        assert!(text.contains("Not queued: setup closed."), "{text}");
         // A later setup for something else must not queue the cancelled draft.
         session.app.prompt_mode = PromptMode::DirectQueue;
         session

@@ -86,10 +86,10 @@ fn summary(app: &App, focused: bool, width: u16) -> Line<'static> {
     let marker = if focused { "▶" } else { " " };
     let (label, color) = state(&planner.agent);
     // The smallest dashboard has no notice row while the Planner has focus.
-    let notice = app.prompt_notice.as_deref().filter(|_| focused);
-    let detail = if let Some(notice) = notice.filter(|_| app.has_planner_notice()) {
-        format!("! {notice}")
-    } else if planner.is_running() {
+    if focused && let Some(notice) = app.planner_notice(width.saturating_sub(2)) {
+        return Line::from(clip(&format!("{marker} {notice}"), width)).fg(WARN);
+    }
+    let detail = if planner.is_running() {
         format!("{label} · {}", planner.agent.activity)
     } else if let Some(draft) = &planner.draft {
         format!("Draft ready: {:?}", draft.spec.title)

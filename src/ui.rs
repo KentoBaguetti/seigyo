@@ -393,7 +393,16 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let planner_focused = view.focus == Focus::Planner;
     // The smallest body has one spare row. The Planner uses it only while focused.
     let planner_only = planner_focused && area.height < 8;
-    let notice = preview.len().min(if area.height < 12 { 1 } else { 2 }) as u16;
+    let notice_rows = if area.height < 12 { 1 } else { 2 };
+    // A Planner notice that does not fit takes one full row, without the tag.
+    let short_notice = app
+        .planner_notice(area.width - 2)
+        .filter(|_| preview.len() > notice_rows);
+    let notice = if short_notice.is_some() {
+        1
+    } else {
+        preview.len().min(notice_rows) as u16
+    };
     let notice = if planner_only { 0 } else { notice };
     let open = u16::from(view.coder.open) + u16::from(view.reviewer.open);
     // An open Coder log carries the handoff arrow on its bottom border.
@@ -456,7 +465,12 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     if planner_height > 0 {
         planner_ui::draw(frame, app, view, planner_area);
     }
-    if notice > 0 {
+    if notice > 0
+        && let Some(text) = short_notice
+    {
+        let text = clip(&format!(" {text}"), info.width);
+        frame.render_widget(Line::from(text).fg(WARN), info);
+    } else if notice > 0 {
         let prefix = if workflow_notice.is_none() {
             " Notice "
         } else if app.busy() {
@@ -490,7 +504,9 @@ fn planner_chat(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     } else {
         2 + (lines as u16).clamp(1, (area.height / 3).min(8))
     };
-    let notice = app.prompt_notice.as_deref();
+    let notice = app
+        .planner_notice(area.width - 1)
+        .or(app.prompt_notice.as_deref());
     let [chat, info, input] =
         Layout::vertical([Min(3), Length(u16::from(notice.is_some())), Length(prompt)]).areas(area);
     planner_ui::draw(frame, app, view, chat);

@@ -22,6 +22,34 @@ pub const PLANNER_CLEANUP_NOTICE: &str = "Waiting for old Planner processes to s
 pub const PLANNER_TOO_LONG_NOTICE: &str = "Message and draft are too long. Your text is kept.";
 const DRAFT_NOT_QUEUED: &str = "Draft not queued: ";
 
+/// A full reason, and a short form that fits the smallest terminal.
+type Reason = (&'static str, &'static str);
+const RESULT_UNSAVED: Reason = (
+    "Save the completed task result first. Press F8 then S.",
+    "Save result: F8, then S.",
+);
+const QUEUE_READ_ONLY: Reason = (
+    "Queue is read-only. Press F8 then t to take ownership.",
+    "Read-only: F8, then t.",
+);
+const PLANNER_WORKING: Reason = (
+    "the Planner is working. Press Ctrl+E again after it replies.",
+    "Busy. Ctrl+E after reply.",
+);
+const NEW_IDEA_PENDING: Reason = (
+    "a new idea will replace it when old processes stop.",
+    "New idea pending. Wait.",
+);
+const NO_DRAFT: Reason = (
+    "describe an idea to the Planner first.",
+    "No draft. Ask Planner.",
+);
+const SETUP_CANCELLED: Reason = (
+    "skill setup was cancelled. Press Ctrl+E to try again.",
+    "Not queued: setup closed.",
+);
+const SAVE_FAILED: &str = "Not saved. F8 for details.";
+
 /// The process that Ctrl+C stops first. The other one is the fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelTarget {
@@ -639,8 +667,11 @@ impl App {
         }
         let job = self.skills.update(input, &self.assignments);
         // Cancel can also return to an earlier setup screen, which keeps the draft waiting.
-        if cancelled && !self.skills.open() {
-            self.pending_queue_action = None;
+        if cancelled
+            && !self.skills.open()
+            && let Some(PendingQueueAction::EnqueueDraft) = self.pending_queue_action.take()
+        {
+            self.draft_not_queued(SETUP_CANCELLED.0);
         }
         if self.skills.needs_user_input()
             && matches!(
@@ -680,7 +711,7 @@ impl App {
         if self.input.text().trim().is_empty() {
             return None;
         }
-        if let Some(message) = self.enqueue_blocked() {
+        if let Some((message, _)) = self.enqueue_blocked() {
             self.queue_message = Some(message.into());
             self.prompt_notice = Some(message.into());
             return None;
@@ -749,6 +780,30 @@ impl App {
             .is_some_and(|notice| notice.starts_with(DRAFT_NOT_QUEUED))
     }
 
+    /// Returns the Planner notice, or its short form if the full text does not fit.
+    pub fn planner_notice(&self, width: u16) -> Option<&str> {
+        let notice = self.prompt_notice.as_deref()?;
+        if !self.has_planner_notice() {
+            return None;
+        }
+        let Some(reason) = notice.strip_prefix(DRAFT_NOT_QUEUED) else {
+            return Some(notice);
+        };
+        if notice.chars().count() <= width.into() {
+            return Some(notice);
+        }
+        let known = [
+            RESULT_UNSAVED,
+            QUEUE_READ_ONLY,
+            PLANNER_WORKING,
+            NEW_IDEA_PENDING,
+            NO_DRAFT,
+            SETUP_CANCELLED,
+        ];
+        let short = known.iter().find(|(full, _)| *full == reason);
+        Some(short.map_or(SAVE_FAILED, |(_, short)| short))
+    }
+
     pub fn input_for(&self, mode: PromptMode) -> &Input {
         match mode {
             PromptMode::DirectQueue => &self.input,
@@ -756,11 +811,11 @@ impl App {
         }
     }
 
-    fn enqueue_blocked(&self) -> Option<&'static str> {
+    fn enqueue_blocked(&self) -> Option<Reason> {
         if self.pending_run_completion.is_some() {
-            Some("Save the completed task result before changing the queue.")
+            Some(RESULT_UNSAVED)
         } else if !self.queue_ownership.can_mutate() {
-            Some("Queue is read-only. Press F8 then t to take ownership.")
+            Some(QUEUE_READ_ONLY)
         } else {
             None
         }
@@ -780,15 +835,15 @@ impl App {
     fn enqueue_draft(&mut self, check_skills: bool) -> Option<Effect> {
         self.prompt_notice = None;
         let blocked = if self.planner.is_running() {
-            Some("the Planner is still working.")
+            Some(PLANNER_WORKING)
         } else if self.planner.reset_pending() {
-            Some("a new idea will discard it.")
+            Some(NEW_IDEA_PENDING)
         } else if self.planner.draft.is_none() {
-            Some("describe an idea to the Planner first.")
+            Some(NO_DRAFT)
         } else {
             self.enqueue_blocked()
         };
-        if let Some(reason) = blocked {
+        if let Some((reason, _)) = blocked {
             self.draft_not_queued(reason);
             return None;
         }
