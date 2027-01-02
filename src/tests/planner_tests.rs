@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
     app::{
-        Action, App, CancelTarget, Effect, PLANNER_BUSY_NOTICE, PromptMode, QueueOwnershipState,
+        Action, App, CancelTarget, Effect, PLANNER_BUSY_NOTICE, PLANNER_CLEANUP_NOTICE, PromptMode,
+        QueueOwnershipState,
     },
     event::{AgentRole, ProcessRole},
     runtime::Runtime,
@@ -50,7 +51,7 @@ fn planning_app() -> App {
 }
 
 fn ask(app: &mut App, text: &str) -> PlannerRequest {
-    app.input.insert(text);
+    app.planner_input.insert(text);
     match app.update(Action::PromptSubmitted) {
         Some(Effect::StartPlanner(request)) => request,
         other => panic!("expected a planner launch, got {other:?}"),
@@ -77,6 +78,12 @@ fn start_worker(app: &mut App) {
     app.prompt_mode = mode;
     app.update(Action::BaselineCaptured(Some("head".into())));
     assert!(app.busy());
+}
+
+fn confirm_cleanup(app: &mut App) {
+    if app.planner.cleanup_pending() {
+        send(app, AgentEvent::StopConfirmed);
+    }
 }
 
 fn notices(app: &App) -> Vec<&str> {
@@ -178,6 +185,7 @@ fn instructions_go_out_once_per_thread_and_a_failed_first_turn_starts_fresh() {
         send(&mut app, AgentEvent::ThreadStarted("provisional".into()));
         send(&mut app, stop.clone());
         assert!(notices(&app)[0].contains("starts a new conversation"));
+        confirm_cleanup(&mut app);
 
         let retry = ask(&mut app, "Again");
         assert!(retry.thread_id.is_none() && retry.prompt.contains("# Planner instructions"));
@@ -187,8 +195,10 @@ fn instructions_go_out_once_per_thread_and_a_failed_first_turn_starts_fresh() {
         assert_eq!(resumed.prompt, "Fail");
 
         // A later failure keeps the confirmed thread.
+        let earlier = notices(&app).len();
         send(&mut app, stop);
-        assert!(!notices(&app)[1].contains("starts a new conversation"));
+        assert!(!notices(&app)[earlier].contains("starts a new conversation"));
+        confirm_cleanup(&mut app);
         assert_eq!(ask(&mut app, "Next").thread_id.as_deref(), Some("plan-1"));
     }
 }
@@ -199,9 +209,9 @@ fn running_planner_blocks_enter_and_new_idea_resets_after_it_stops() {
     ask(&mut app, "Export");
     answer(&mut app, DRAFT);
     ask(&mut app, "Refine");
-    app.input.insert("typed");
+    app.planner_input.insert("typed");
     assert_eq!(app.update(Action::PromptSubmitted), None);
-    assert_eq!(app.input.text(), "typed");
+    assert_eq!(app.planner_input.text(), "typed");
     assert_eq!(app.prompt_notice.as_deref(), Some(PLANNER_BUSY_NOTICE));
     // Findings must not hide the answer to this key press.
     app.workflow.notice = Some("Old finding".into());
@@ -225,7 +235,7 @@ fn running_planner_blocks_enter_and_new_idea_resets_after_it_stops() {
     assert!(app.prompt_notice.is_none());
     // The discarded turn still used tokens in this session.
     assert_eq!(app.session_tokens.input, 5);
-    assert_eq!(app.input.text(), "typed");
+    assert_eq!(app.planner_input.text(), "typed");
     assert!(ask(&mut app, "").prompt.contains("# Planner instructions"));
 
     answer(&mut app, DRAFT);
@@ -247,6 +257,8 @@ fn planner_stops_never_touch_the_worker_or_the_queue() {
         assert!(app.busy() && app.coder.is_running());
         assert_eq!(app.queue.mode(), QueueMode::Auto);
         assert!(app.queue_message.is_none() && app.workflow.notice.is_none());
+
+        confirm_cleanup(&mut app);
 
         // The worker can still pass, and the queue can still dequeue while planning continues.
         app.input.insert("Task 2");
@@ -396,7 +408,8 @@ fn full_size_chat_accepts_messages_and_scrolls_without_changing_the_prompt_mode(
         .event(Event::Paste("ow".into()), &app, Size::new(80, 24))
         .unwrap();
     app.update(paste);
-    assert_eq!(app.input.text(), "Why? now");
+    assert_eq!(app.planner_input.text(), "Why? now");
+    assert!(app.input.text().is_empty());
     let submit = view.key(key(KeyCode::Enter), &app).unwrap();
     assert!(matches!(
         app.update(submit),
@@ -519,6 +532,124 @@ fn stderr_reaches_the_chat_only_when_the_turn_fails() {
     let shown = notices(&app);
     assert_eq!(shown.len(), 6);
     assert_eq!((shown[0], shown[5]), ("stderr: line 2", "exit 1"));
+}
+
+#[test]
+fn omitted_draft_field_warns_while_null_stays_silent() {
+    let mut app = planning_app();
+    ask(&mut app, "Export");
+    answer(&mut app, DRAFT);
+    let draft = app.planner.draft.clone();
+    ask(&mut app, "Why?");
+    answer(&mut app, QUESTION);
+    assert!(notices(&app).is_empty());
+    ask(&mut app, "Why?");
+    answer(&mut app, r#"{"reply":"Because"}"#);
+    assert!(
+        app.planner
+            .chat
+            .contains(&ChatEntry::Planner("Because".into()))
+    );
+    assert_eq!(
+        notices(&app),
+        ["Planner reply omitted draft_spec; draft unchanged."]
+    );
+    assert_eq!(app.planner.draft, draft);
+}
+
+#[test]
+fn planner_and_direct_queue_keep_separate_text_and_history() {
+    let mut app = App::new();
+    app.queue.pause();
+    let mut view = View::default();
+    let press = |view: &mut View, app: &mut App, event: KeyEvent| {
+        view.key(event, app).and_then(|action| app.update(action))
+    };
+    let type_text = |view: &mut View, app: &mut App, text: &str| {
+        for c in text.chars() {
+            press(view, app, key(KeyCode::Char(c)));
+        }
+    };
+    type_text(&mut view, &mut app, "code");
+    press(&mut view, &mut app, ctrl('t'));
+    assert!(!screen(&app, &mut view, 80, 24).contains("code "));
+    type_text(&mut view, &mut app, "idea");
+
+    // The full-size chat shares the Planner text, even if the dashboard is in Direct Queue mode.
+    press(&mut view, &mut app, ctrl('t'));
+    press(&mut view, &mut app, key(KeyCode::Tab));
+    press(&mut view, &mut app, key(KeyCode::Enter));
+    assert_eq!(view.mode, Mode::Planner);
+    let paste = view
+        .event(Event::Paste("s".into()), &app, Size::new(80, 24))
+        .unwrap();
+    app.update(paste);
+    let chat = screen(&app, &mut view, 80, 24);
+    assert!(chat.contains("│ideas") && !chat.contains("│code"), "{chat}");
+    press(&mut view, &mut app, key(KeyCode::Esc));
+    press(&mut view, &mut app, key(KeyCode::Esc));
+    let dashboard = screen(&app, &mut view, 80, 24);
+    assert!(dashboard.contains("│code") && !dashboard.contains("│ideas"));
+
+    assert_eq!(press(&mut view, &mut app, key(KeyCode::Enter)), None);
+    assert_eq!(app.queue.tasks()[0].title, "code");
+    assert_eq!(app.planner_input.text(), "ideas");
+    press(&mut view, &mut app, ctrl('t'));
+    assert!(matches!(
+        press(&mut view, &mut app, key(KeyCode::Enter)),
+        Some(Effect::StartPlanner(request)) if request.prompt.ends_with("Request:\nideas")
+    ));
+    assert_eq!(app.queue.len(), 1);
+
+    press(&mut view, &mut app, key(KeyCode::Up));
+    assert_eq!(app.planner_input.text(), "ideas");
+    assert!(app.input.text().is_empty());
+    press(&mut view, &mut app, ctrl('t'));
+    press(&mut view, &mut app, key(KeyCode::Up));
+    assert_eq!(app.input.text(), "code");
+}
+
+#[test]
+fn unconfirmed_stop_blocks_planning_until_cleanup_finishes() {
+    for new_idea in [false, true] {
+        let mut app = planning_app();
+        start_worker(&mut app);
+        ask(&mut app, "Idea");
+        send(
+            &mut app,
+            AgentEvent::UnconfirmedStop("Group 7 remains.".into()),
+        );
+        app.planner_input.insert("next");
+        assert_eq!(app.update(Action::PromptSubmitted), None);
+        assert_eq!(app.planner_input.text(), "next");
+        assert_eq!(app.prompt_notice.as_deref(), Some(PLANNER_CLEANUP_NOTICE));
+        assert!(app.busy() && app.queue.mode() == QueueMode::Auto);
+        assert!(app.queue_message.is_none());
+        if new_idea {
+            assert_eq!(app.update(Action::NewIdea), None);
+            assert_eq!(app.prompt_notice.as_deref(), Some(PLANNER_CLEANUP_NOTICE));
+            assert!(!app.planner.chat.is_empty());
+        }
+        send(&mut app, AgentEvent::StopConfirmed);
+        assert!(app.prompt_notice.is_none());
+        assert_eq!(app.planner.chat.is_empty(), new_idea);
+        assert!(matches!(
+            app.update(Action::PromptSubmitted),
+            Some(Effect::StartPlanner(request)) if request.thread_id.is_none()
+        ));
+    }
+
+    // Ctrl+N during the turn stays pending through an unconfirmed stop.
+    let mut app = planning_app();
+    ask(&mut app, "Idea");
+    assert_eq!(app.update(Action::NewIdea), Some(Effect::CancelPlanner));
+    send(
+        &mut app,
+        AgentEvent::UnconfirmedStop("Group 7 remains.".into()),
+    );
+    assert!(!app.planner.chat.is_empty());
+    send(&mut app, AgentEvent::StopConfirmed);
+    assert!(app.planner.chat.is_empty());
 }
 
 #[cfg(unix)]

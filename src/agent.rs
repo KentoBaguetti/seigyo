@@ -1,6 +1,7 @@
 use std::{
     io,
     process::Stdio,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -18,6 +19,9 @@ use crate::{
 };
 
 type Events = Sender<AgentEvent>;
+
+/// Holds the process group ID after a launch, so the runtime can retry a failed cleanup.
+pub type ProcessGroup = Arc<OnceLock<u32>>;
 
 fn launch_args(request: AgentRequest, profile: &crate::launch::LaunchProfile) -> Vec<String> {
     let mut prompt = String::new();
@@ -50,23 +54,37 @@ pub async fn run_agent(
     run_process(command, tx, rx, role).await;
 }
 
-pub async fn run_planner(tx: Events, rx: Receiver<AgentCommand>, request: PlannerRequest) {
+pub async fn run_planner(
+    tx: Events,
+    rx: Receiver<AgentCommand>,
+    request: PlannerRequest,
+    pgid: ProcessGroup,
+) {
     let mut command = Command::new("codex");
     command.args(codex::args(
         ProcessRole::Planner,
         request.prompt,
         request.thread_id,
     ));
-    run_process(command, tx, rx, ProcessRole::Planner).await;
+    run_tracked(command, tx, rx, ProcessRole::Planner, pgid).await;
 }
 
 pub(crate) async fn run_process(
+    command: Command,
+    tx: Events,
+    rx: Receiver<AgentCommand>,
+    role: impl Into<ProcessRole>,
+) {
+    run_tracked(command, tx, rx, role.into(), ProcessGroup::default()).await;
+}
+
+pub(crate) async fn run_tracked(
     mut command: Command,
     tx: Events,
     mut rx: Receiver<AgentCommand>,
-    role: impl Into<ProcessRole>,
+    role: ProcessRole,
+    pgid: ProcessGroup,
 ) {
-    let role = role.into();
     let lone_hyphen = command
         .as_std()
         .get_args()
@@ -93,6 +111,7 @@ pub(crate) async fn run_process(
     };
 
     let pid = child.id().expect("new child has a process ID");
+    let _ = pgid.set(pid);
     if let Some(mut input) = child.stdin.take()
         && let Err(error) = input.write_all(b"-").await
     {
@@ -199,6 +218,13 @@ pub(crate) async fn process_group_is_gone(pgid: u32) -> bool {
 #[cfg(not(unix))]
 pub(crate) async fn process_group_is_gone(_pgid: u32) -> bool {
     true
+}
+
+/// Retries until the process group is gone. The caller sets any time limit.
+pub async fn clean_up_process_group(pgid: u32) {
+    while !confirm_process_group_stopped(pgid).await {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn confirm_process_group_stopped(pgid: u32) -> bool {

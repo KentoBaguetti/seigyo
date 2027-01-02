@@ -13,6 +13,8 @@ pub enum AgentEvent {
     PlannerReply(String),
     Cancelled,
     UnconfirmedStop(String),
+    /// A later cleanup pass confirmed that an unconfirmed Planner process group is gone.
+    StopConfirmed,
     TokensUsed(TokenUsage),
     ProcessSampled(ProcessUsage),
 }

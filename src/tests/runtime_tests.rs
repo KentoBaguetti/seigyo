@@ -16,6 +16,7 @@ fn active(
         commands,
         events,
         task,
+        pgid: ProcessGroup::default(),
     });
     (
         Runtime {
@@ -146,4 +147,75 @@ async fn stopping_the_planner_kills_its_helpers_even_with_a_full_event_channel()
         .await
         .unwrap();
     assert!(!helper.status.success(), "planner helper survived");
+}
+
+/// Starts a helper whose group leader has already exited, as after an unconfirmed stop.
+#[cfg(unix)]
+async fn orphaned_group() -> u32 {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "sleep 30 >/dev/null 2>&1 &"])
+        .process_group(0);
+    let mut leader = command.spawn().unwrap();
+    let pgid = leader.id().unwrap();
+    leader.wait().await.unwrap();
+    assert!(!agent::process_group_is_gone(pgid).await);
+    pgid
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unconfirmed_planner_stop_retries_cleanup_then_confirms_once() {
+    // `None` also covers a Planner task that ends without a final event.
+    for event in [Some(AgentEvent::UnconfirmedStop("lost".into())), None] {
+        let pgid = orphaned_group().await;
+        let (mut other, planner, _commands) = active(AgentRole::Coder);
+        let (mut runtime, worker, _worker_commands) = active(AgentRole::Coder);
+        let mut slot = other.active.take().unwrap();
+        slot.role = ProcessRole::Planner;
+        slot.pgid.set(pgid).unwrap();
+        runtime.planner = Some(slot);
+        if let Some(event) = event {
+            planner.try_send(event).unwrap();
+        }
+        drop(planner);
+        assert!(matches!(
+            runtime.next_action(),
+            Some(Action::Planner(AgentEvent::UnconfirmedStop(_)))
+        ));
+        assert!(runtime.planner_cleanup.is_some());
+        worker.try_send(AgentEvent::Started).unwrap();
+        timeout(Duration::from_secs(5), async {
+            let mut worker_ran = false;
+            loop {
+                match runtime.next_action() {
+                    Some(Action::Agent(AgentRole::Coder, AgentEvent::Started)) => worker_ran = true,
+                    Some(Action::Planner(AgentEvent::StopConfirmed)) => break,
+                    Some(other) => panic!("unexpected {other:?}"),
+                    None => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+            assert!(worker_ran || runtime.next_action().is_some());
+        })
+        .await
+        .unwrap();
+        assert!(agent::process_group_is_gone(pgid).await);
+        assert!(runtime.planner_cleanup.is_none() && runtime.active.is_some());
+        assert!(runtime.next_action().is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_retries_a_pending_planner_cleanup() {
+    let pgid = orphaned_group().await;
+    let mut runtime = Runtime {
+        planner_cleanup: Some(PlannerCleanup {
+            pgid: Some(pgid),
+            task: tokio::spawn(std::future::pending()),
+        }),
+        ..Runtime::default()
+    };
+    runtime.stop_planner(Duration::from_secs(3)).await;
+    assert!(agent::process_group_is_gone(pgid).await);
 }

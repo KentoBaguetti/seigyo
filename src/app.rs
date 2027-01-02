@@ -18,6 +18,7 @@ use crate::{
 };
 
 pub const PLANNER_BUSY_NOTICE: &str = "Planner is still working. Your text is kept.";
+pub const PLANNER_CLEANUP_NOTICE: &str = "Waiting for old Planner processes to stop.";
 
 /// The process that Ctrl+C stops first. The other one is the fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +140,7 @@ pub enum Action {
     ResumeQueue,
     TogglePromptMode,
     Edit(Edit),
+    PlannerEdit(Edit),
     Agent(AgentRole, AgentEvent),
     Planner(AgentEvent),
     PlannerSubmitted,
@@ -213,7 +215,9 @@ pub struct App {
     pub coder: AgentSession,
     pub reviewer: AgentSession,
     pub planner: PlannerSession,
+    /// The Direct Queue text. The Planner has its own, so neither can submit the other's text.
     pub input: Input,
+    pub planner_input: Input,
     pub workflow: Workflow,
     pub session_tokens: TokenUsage,
     pub timer: Timer,
@@ -268,6 +272,7 @@ impl App {
             reviewer: AgentSession::new(),
             planner: PlannerSession::new(),
             input: Input::default(),
+            planner_input: Input::default(),
             workflow: Workflow::default(),
             session_tokens: TokenUsage::default(),
             timer: Timer::default(),
@@ -428,6 +433,11 @@ impl App {
                 self.input.update(edit);
                 return None;
             }
+            Action::PlannerEdit(edit) => {
+                self.prompt_notice = None;
+                self.planner_input.update(edit);
+                return None;
+            }
             Action::CancelOrQuit(target) => match self.cancel_choice(target) {
                 Some(CancelTarget::Planner) => return Some(Effect::CancelPlanner),
                 Some(CancelTarget::Worker) => return Some(Effect::CancelAgent),
@@ -449,7 +459,11 @@ impl App {
             Action::PlannerSubmitted => return self.submit_to_planner(),
             Action::NewIdea => {
                 self.clear_planner_notice();
-                return self.planner.new_idea().then_some(Effect::CancelPlanner);
+                let cancel = self.planner.new_idea();
+                if self.planner.cleanup_pending() {
+                    self.prompt_notice = Some(PLANNER_CLEANUP_NOTICE.into());
+                }
+                return cancel.then_some(Effect::CancelPlanner);
             }
             Action::PromptSubmitted => {
                 return self.handle_prompt_submitted();
@@ -662,14 +676,21 @@ impl App {
 
     fn submit_to_planner(&mut self) -> Option<Effect> {
         self.prompt_notice = None;
-        if self.input.text().trim().is_empty() {
+        if self.planner_input.text().trim().is_empty() {
             return None;
         }
-        if self.planner.is_running() {
-            self.prompt_notice = Some(PLANNER_BUSY_NOTICE.into());
+        let blocked = if self.planner.is_running() {
+            Some(PLANNER_BUSY_NOTICE)
+        } else if self.planner.cleanup_pending() {
+            Some(PLANNER_CLEANUP_NOTICE)
+        } else {
+            None
+        };
+        if let Some(notice) = blocked {
+            self.prompt_notice = Some(notice.into());
             return None;
         }
-        let message = self.input.take();
+        let message = self.planner_input.take();
         Some(Effect::StartPlanner(self.planner.start_turn(message)))
     }
 
@@ -681,14 +702,28 @@ impl App {
         let coder = &self.assignments.selected(AgentRole::Coder).0.id;
         let reviewer = &self.assignments.selected(AgentRole::Reviewer).0.id;
         self.planner.handle_event(event, (coder, reviewer));
-        if !self.planner.is_running() {
+        if !self.planner.is_running() && !self.planner.cleanup_pending() {
             self.clear_planner_notice();
         }
     }
 
     fn clear_planner_notice(&mut self) {
-        if self.prompt_notice.as_deref() == Some(PLANNER_BUSY_NOTICE) {
+        if self.has_planner_notice() {
             self.prompt_notice = None;
+        }
+    }
+
+    pub fn has_planner_notice(&self) -> bool {
+        matches!(
+            self.prompt_notice.as_deref(),
+            Some(PLANNER_BUSY_NOTICE | PLANNER_CLEANUP_NOTICE)
+        )
+    }
+
+    pub fn input_for(&self, mode: PromptMode) -> &Input {
+        match mode {
+            PromptMode::DirectQueue => &self.input,
+            PromptMode::Planner => &self.planner_input,
         }
     }
 

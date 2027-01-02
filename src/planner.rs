@@ -34,6 +34,7 @@ pub struct PlannerSession {
     /// Codex also writes routine warnings here, so the chat shows these lines only on failure.
     stderr: Vec<String>,
     reset_when_stopped: bool,
+    cleanup_pending: bool,
 }
 
 impl PlannerSession {
@@ -48,11 +49,17 @@ impl PlannerSession {
             replied: false,
             stderr: Vec::new(),
             reset_when_stopped: false,
+            cleanup_pending: false,
         }
     }
 
     pub fn is_running(&self) -> bool {
         self.agent.is_running()
+    }
+
+    /// Processes from the last turn can remain. No new turn starts until they are gone.
+    pub fn cleanup_pending(&self) -> bool {
+        self.cleanup_pending
     }
 
     /// The instructions go out once per thread. A failed first turn drops its thread, so the
@@ -72,12 +79,17 @@ impl PlannerSession {
         PlannerRequest { prompt, thread_id }
     }
 
-    /// Starts a new idea. Returns true if the running turn must stop first.
+    /// Starts a new idea. Returns true if the caller must cancel the running turn first.
+    /// The reset also waits for a pending cleanup.
     pub fn new_idea(&mut self) -> bool {
         if self.is_running() {
             self.reset_when_stopped = true;
             self.agent.activity = "Stopping before a new idea…".into();
             return true;
+        }
+        if self.cleanup_pending {
+            self.reset_when_stopped = true;
+            return false;
         }
         self.reset();
         false
@@ -92,16 +104,24 @@ impl PlannerSession {
 
     /// `profiles` holds the Coder and Reviewer IDs that a first draft inherits.
     pub fn handle_event(&mut self, event: AgentEvent, profiles: (&str, &str)) {
-        if self.reset_when_stopped {
-            match event {
-                AgentEvent::Completed | AgentEvent::Cancelled | AgentEvent::Failed(_) => {
-                    self.reset()
-                }
-                AgentEvent::UnconfirmedStop(reason) => {
-                    self.reset();
-                    self.notice(reason);
-                }
-                _ => {}
+        if matches!(event, AgentEvent::StopConfirmed) {
+            self.cleanup_pending = false;
+            if self.reset_when_stopped {
+                self.reset();
+            } else {
+                self.notice("Planner processes stopped. You can send a message.".into());
+            }
+            return;
+        }
+        if matches!(event, AgentEvent::UnconfirmedStop(_)) {
+            self.cleanup_pending = true;
+        }
+        if self.reset_when_stopped && !self.cleanup_pending {
+            if matches!(
+                event,
+                AgentEvent::Completed | AgentEvent::Cancelled | AgentEvent::Failed(_)
+            ) {
+                self.reset();
             }
             return;
         }
@@ -128,8 +148,9 @@ impl PlannerSession {
                 None
             }
             AgentEvent::Activity(text) if is_error(text) => Some(text.clone()),
-            AgentEvent::Failed(reason) | AgentEvent::UnconfirmedStop(reason) => {
-                Some(reason.clone())
+            AgentEvent::Failed(reason) => Some(reason.clone()),
+            AgentEvent::UnconfirmedStop(reason) => {
+                Some(format!("{reason} Seigyo keeps trying to stop it."))
             }
             AgentEvent::Cancelled => Some("Planner cancelled.".into()),
             AgentEvent::Completed if !self.replied => {
@@ -196,6 +217,7 @@ pub enum DraftUpdate {
 
 pub fn parse_planner_json(message: &str) -> (String, DraftUpdate) {
     const MALFORMED: &str = "Planner reply was not valid JSON; draft unchanged.";
+    const OMITTED: &str = "Planner reply omitted draft_spec; draft unchanged.";
     const INCOMPLETE: &str = "Planner draft was incomplete or invalid; draft unchanged.";
     let parsed = serde_json::from_str::<Value>(message).ok();
     let Some((json, reply)) = parsed.as_ref().and_then(|json| {
@@ -205,7 +227,8 @@ pub fn parse_planner_json(message: &str) -> (String, DraftUpdate) {
         return (message.to_owned(), DraftUpdate::Invalid(MALFORMED));
     };
     let draft = match json.get("draft_spec") {
-        None | Some(Value::Null) => DraftUpdate::Unchanged,
+        None => DraftUpdate::Invalid(OMITTED),
+        Some(Value::Null) => DraftUpdate::Unchanged,
         Some(value) => clean_spec(value).map_or(DraftUpdate::Invalid(INCOMPLETE), DraftUpdate::Set),
     };
     (reply.trim().to_owned(), draft)

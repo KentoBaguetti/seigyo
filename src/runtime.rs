@@ -3,7 +3,7 @@ use std::{thread, time::Duration};
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
 use crate::{
-    agent,
+    agent::{self, ProcessGroup},
     app::{Action, Effect, QueueEffect, QueueResult},
     event::{AgentCommand, AgentEvent, AgentRequest, PlannerRequest, ProcessRole},
 };
@@ -15,6 +15,7 @@ const FINISH_RETRY_DELAY: Duration = Duration::from_millis(20);
 pub struct Runtime {
     active: Option<ActiveAgent>,
     planner: Option<ActiveAgent>,
+    planner_cleanup: Option<PlannerCleanup>,
     poll_planner_first: bool,
     setup: Option<(
         tokio::sync::oneshot::Receiver<crate::skills::Report>,
@@ -29,6 +30,31 @@ struct ActiveAgent {
     commands: mpsc::Sender<AgentCommand>,
     events: mpsc::Receiver<AgentEvent>,
     task: JoinHandle<()>,
+    pgid: ProcessGroup,
+}
+
+/// Retries an unconfirmed Planner stop. It blocks new Planner turns, never the worker or queue.
+struct PlannerCleanup {
+    pgid: Option<u32>,
+    task: JoinHandle<()>,
+}
+
+impl PlannerCleanup {
+    fn start(pgid: Option<u32>) -> Self {
+        let task = tokio::spawn(async move {
+            // No ID means that no process started.
+            if let Some(pgid) = pgid {
+                agent::clean_up_process_group(pgid).await;
+            }
+        });
+        Self { pgid, task }
+    }
+}
+
+impl Drop for PlannerCleanup {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl Drop for ActiveAgent {
@@ -178,19 +204,22 @@ impl Runtime {
             commands,
             events,
             task,
+            pgid: ProcessGroup::default(),
         });
     }
 
     fn start_planner(&mut self, request: PlannerRequest) {
-        debug_assert!(self.planner.is_none());
+        debug_assert!(self.planner.is_none() && self.planner_cleanup.is_none());
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
-        let task = tokio::spawn(agent::run_planner(tx, rx, request));
+        let pgid = ProcessGroup::default();
+        let task = tokio::spawn(agent::run_planner(tx, rx, request, pgid.clone()));
         self.planner = Some(ActiveAgent {
             role: ProcessRole::Planner,
             commands,
             events,
             task,
+            pgid,
         });
     }
 
@@ -208,12 +237,14 @@ impl Runtime {
         debug_assert!(slot.is_none());
         let (tx, events) = mpsc::channel(100);
         let (commands, rx) = mpsc::channel(10);
-        let task = tokio::spawn(agent::run_process(command, tx, rx, role));
+        let pgid = ProcessGroup::default();
+        let task = tokio::spawn(agent::run_tracked(command, tx, rx, role, pgid.clone()));
         *slot = Some(ActiveAgent {
             role,
             commands,
             events,
             task,
+            pgid,
         });
     }
 
@@ -221,15 +252,25 @@ impl Runtime {
     /// only the direct child.
     pub async fn stop_planner(&mut self, limit: Duration) {
         cancel(&self.planner);
-        let Some(mut planner) = self.planner.take() else {
-            return;
-        };
-        // Keep receiving so that a full channel cannot block the final event.
+        let planner = self.planner.take();
+        let cleanup = self.planner_cleanup.take();
         let _ = timeout(limit, async {
-            while let Some(event) = planner.events.recv().await {
-                if is_final(&event) {
-                    break;
+            let mut unconfirmed = cleanup.as_ref().and_then(|cleanup| cleanup.pgid);
+            if let Some(mut planner) = planner {
+                // Keep receiving so that a full channel cannot block the final event.
+                loop {
+                    match planner.events.recv().await {
+                        Some(AgentEvent::UnconfirmedStop(_)) | None => {
+                            unconfirmed = planner.pgid.get().copied();
+                            break;
+                        }
+                        Some(event) if is_final(&event) => break,
+                        Some(_) => {}
+                    }
                 }
+            }
+            if let Some(pgid) = unconfirmed {
+                agent::clean_up_process_group(pgid).await;
             }
         })
         .await;
@@ -255,10 +296,26 @@ impl Runtime {
         // Alternate the first slot so that a busy process cannot delay the other one.
         self.poll_planner_first = !self.poll_planner_first;
         if self.poll_planner_first {
-            poll(&mut self.planner).or_else(|| poll(&mut self.active))
+            self.poll_planner().or_else(|| poll(&mut self.active))
         } else {
-            poll(&mut self.active).or_else(|| poll(&mut self.planner))
+            poll(&mut self.active).or_else(|| self.poll_planner())
         }
+    }
+
+    fn poll_planner(&mut self) -> Option<Action> {
+        if let Some(cleanup) = &self.planner_cleanup {
+            if !cleanup.task.is_finished() {
+                return None;
+            }
+            self.planner_cleanup = None;
+            return Some(Action::Planner(AgentEvent::StopConfirmed));
+        }
+        let pgid = self.planner.as_ref()?.pgid.clone();
+        let action = poll(&mut self.planner)?;
+        if matches!(action, Action::Planner(AgentEvent::UnconfirmedStop(_))) {
+            self.planner_cleanup = Some(PlannerCleanup::start(pgid.get().copied()));
+        }
+        Some(action)
     }
 }
 

@@ -137,6 +137,15 @@ impl View {
         }
     }
 
+    /// The input that receives text, recall and Enter. The full-size chat always uses the Planner's.
+    pub fn input_mode(&self, app: &App) -> PromptMode {
+        if self.mode == Mode::Planner {
+            PromptMode::Planner
+        } else {
+            app.prompt_mode
+        }
+    }
+
     pub fn cancel_target(&self) -> CancelTarget {
         let planning = match self.mode {
             Mode::Planner => true,
@@ -231,7 +240,10 @@ impl View {
                 if self.mode == Mode::Planner
                     || (self.mode == Mode::Dashboard && self.focus == Focus::Prompt) =>
             {
-                Some(Action::Edit(Edit::Paste(terminal_text(&text))))
+                Some(edit_action(
+                    self.input_mode(app),
+                    Edit::Paste(terminal_text(&text)),
+                ))
             }
             _ => None,
         }
@@ -316,7 +328,7 @@ impl View {
                     }
                     Some(Action::PlannerSubmitted)
                 }
-                _ => prompt_edit(key),
+                _ => prompt_edit(key, PromptMode::Planner),
             };
         }
         let role = self.role(app);
@@ -399,7 +411,7 @@ impl View {
             }
             _ if self.focus != Prompt => {}
             Enter => {
-                if app.input.text().trim().is_empty() {
+                if app.input_for(app.prompt_mode).text().trim().is_empty() {
                     return None;
                 }
                 if app.prompt_mode == PromptMode::Planner {
@@ -412,13 +424,20 @@ impl View {
                 }
                 return keybindings::action(key);
             }
-            _ => return prompt_edit(key),
+            _ => return prompt_edit(key, app.prompt_mode),
         }
         None
     }
 }
 
-fn prompt_edit(key: KeyEvent) -> Option<Action> {
+fn edit_action(mode: PromptMode, edit: Edit) -> Action {
+    match mode {
+        PromptMode::DirectQueue => Action::Edit(edit),
+        PromptMode::Planner => Action::PlannerEdit(edit),
+    }
+}
+
+fn prompt_edit(key: KeyEvent, mode: PromptMode) -> Option<Action> {
     use KeyCode::*;
     if key
         .modifiers
@@ -426,11 +445,11 @@ fn prompt_edit(key: KeyEvent) -> Option<Action> {
     {
         return None;
     }
-    match key.code {
-        Left | Right | Up | Down | Home | End | Delete => {
-            Some(Action::Edit(Edit::Navigate(key.code)))
-        }
-        Char(_) | Backspace => keybindings::action(key),
-        _ => None,
-    }
+    let edit = match key.code {
+        Left | Right | Up | Down | Home | End | Delete => Edit::Navigate(key.code),
+        Char(c) => Edit::Insert(c),
+        Backspace => Edit::Backspace,
+        _ => return None,
+    };
+    Some(edit_action(mode, edit))
 }

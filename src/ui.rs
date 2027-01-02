@@ -1,7 +1,8 @@
 use crate::{
-    app::{App, CancelTarget, PLANNER_BUSY_NOTICE, PromptMode},
+    app::{App, CancelTarget, PromptMode},
     consts::MAX_REVIEW_COUNT,
     event::AgentRole::{self, *},
+    input::Input,
     planner_ui,
     queue_ui::status_badge,
     session::{AgentSession, AgentState, LogEntry},
@@ -369,13 +370,12 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
 }
 
 fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
-    let lines = wrap(&app.input.text, area.width - 2, app.input.cursor)
-        .0
-        .len();
+    let text = app.input_for(view.input_mode(app));
+    let lines = wrap(&text.text, area.width - 2, text.cursor).0.len();
     let workflow_notice = app
         .workflow
         .visible_notice()
-        .filter(|_| app.prompt_notice.as_deref() != Some(PLANNER_BUSY_NOTICE));
+        .filter(|_| !app.has_planner_notice());
     let visible_notice = workflow_notice.or(app.prompt_notice.as_deref());
     let preview = visible_notice
         .map(|msg| wrap(msg, area.width - 13, usize::MAX).0)
@@ -469,13 +469,12 @@ fn dashboard(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         (PromptMode::Planner, true) => " Prompt [Planner] · Ctrl+T ",
         (PromptMode::Planner, false) => " Prompt [Planner] ",
     };
-    draw_prompt(frame, app, title, view.focus == Focus::Prompt, input);
+    draw_prompt(frame, text, title, view.focus == Focus::Prompt, input);
 }
 
 fn planner_chat(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
-    let lines = wrap(&app.input.text, area.width - 2, app.input.cursor)
-        .0
-        .len();
+    let text = app.input_for(view.input_mode(app));
+    let lines = wrap(&text.text, area.width - 2, text.cursor).0.len();
     let prompt = if area.height < 10 {
         1
     } else {
@@ -491,11 +490,11 @@ fn planner_chat(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             info,
         );
     }
-    draw_prompt(frame, app, " Message Planner ", true, input);
+    draw_prompt(frame, text, " Message Planner ", true, input);
 }
 
-fn draw_prompt(frame: &mut Frame, app: &App, title: &str, focused: bool, input: Rect) {
-    let (lines, row, column) = wrap(&app.input.text, input.width - 2, app.input.cursor);
+fn draw_prompt(frame: &mut Frame, text: &Input, title: &str, focused: bool, input: Rect) {
+    let (lines, row, column) = wrap(&text.text, input.width - 2, text.cursor);
     let inner = if input.height >= 3 {
         let block =
             Block::bordered()
