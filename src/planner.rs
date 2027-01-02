@@ -11,6 +11,9 @@ const MAX_STDERR_LINES: usize = 5;
 /// Bounds the complete request so that a long chat or paste cannot fill the model context.
 const MAX_REQUEST_BYTES: usize = 200_000;
 
+/// Each request repeats the draft, so the other half stays free for messages.
+const MAX_DRAFT_BYTES: usize = MAX_REQUEST_BYTES / 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEntry {
     User(String),
@@ -258,6 +261,7 @@ pub enum DraftUpdate {
 pub fn parse_planner_json(message: &str) -> (String, DraftUpdate) {
     const MALFORMED: &str = "Planner reply was not valid JSON; draft unchanged.";
     const OMITTED: &str = "Planner reply omitted draft_spec; draft unchanged.";
+    const TOO_LARGE: &str = "Planner draft was too large; draft unchanged.";
     const INCOMPLETE: &str = "Planner draft was incomplete or invalid; draft unchanged.";
     let parsed = serde_json::from_str::<Value>(message).ok();
     let Some((json, reply)) = parsed.as_ref().and_then(|json| {
@@ -269,7 +273,13 @@ pub fn parse_planner_json(message: &str) -> (String, DraftUpdate) {
     let draft = match json.get("draft_spec") {
         None => DraftUpdate::Invalid(OMITTED),
         Some(Value::Null) => DraftUpdate::Unchanged,
-        Some(value) => clean_spec(value).map_or(DraftUpdate::Invalid(INCOMPLETE), DraftUpdate::Set),
+        Some(value) => match clean_spec(value) {
+            None => DraftUpdate::Invalid(INCOMPLETE),
+            Some(spec) if json!(spec).to_string().len() > MAX_DRAFT_BYTES => {
+                DraftUpdate::Invalid(TOO_LARGE)
+            }
+            Some(spec) => DraftUpdate::Set(spec),
+        },
     };
     (reply.trim().to_owned(), draft)
 }

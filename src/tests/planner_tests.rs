@@ -269,6 +269,50 @@ fn escaped_history_and_a_large_draft_stay_inside_the_request_budget() {
 }
 
 #[test]
+fn an_oversized_draft_keeps_the_previous_one_and_follow_ups_still_start() {
+    let reply = |goal: &str| {
+        json!({
+            "reply": "Expanded it.",
+            "draft_spec": {"title": "Big", "goal": goal, "acceptance_criteria": []},
+        })
+        .to_string()
+    };
+    let overhead = json!(TaskSpec::new("Big", String::new(), vec![]))
+        .to_string()
+        .len();
+    let largest = "x".repeat(MAX_DRAFT_BYTES - overhead);
+    // The limit counts the JSON form, where each of these bytes needs six.
+    let escaped = format!("x{}x", "\u{1}".repeat(MAX_DRAFT_BYTES / 6));
+    for goal in [
+        format!("{largest}x"),
+        "x".repeat(MAX_REQUEST_BYTES),
+        escaped,
+    ] {
+        let mut app = planning_app();
+        ask(&mut app, "Export");
+        answer(&mut app, DRAFT);
+        let previous = app.planner.draft.clone();
+        assert!(previous.is_some());
+        ask(&mut app, "Expand it");
+        answer(&mut app, &reply(&goal));
+        assert_eq!(app.planner.draft, previous);
+        assert_eq!(
+            notices(&app),
+            ["Planner draft was too large; draft unchanged."]
+        );
+        let follow_up = conversation(&ask(&mut app, "Shorter"));
+        assert_eq!(follow_up["current_draft"]["title"], "Add CSV export");
+    }
+
+    // The largest accepted draft still leaves room for a long follow-up.
+    let mut app = planning_app();
+    ask(&mut app, "Export");
+    answer(&mut app, &reply(&largest));
+    assert_eq!(app.planner.draft.as_ref().unwrap().spec.goal, largest);
+    ask(&mut app, &"y".repeat(MAX_REQUEST_BYTES / 3));
+}
+
+#[test]
 fn a_message_that_cannot_fit_stays_in_the_editor_and_starts_no_turn() {
     let mut app = planning_app();
     ask(&mut app, "Export");
