@@ -20,6 +20,7 @@ use crate::{
 pub const PLANNER_BUSY_NOTICE: &str = "Planner is still working. Your text is kept.";
 pub const PLANNER_CLEANUP_NOTICE: &str = "Waiting for old Planner processes to stop.";
 pub const PLANNER_TOO_LONG_NOTICE: &str = "Message and draft are too long. Your text is kept.";
+const DRAFT_NOT_QUEUED: &str = "Draft not queued: ";
 
 /// The process that Ctrl+C stops first. The other one is the fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +146,8 @@ pub enum Action {
     Agent(AgentRole, AgentEvent),
     Planner(AgentEvent),
     PlannerSubmitted,
+    EnqueueDraft,
+    DraftProfile(AgentRole, String),
     NewIdea,
     PromptSubmitted,
     BaselineCaptured(Option<String>),
@@ -172,6 +175,13 @@ pub enum Effect {
 
 enum PendingQueueAction {
     Dequeue(TaskId),
+    EnqueueDraft,
+}
+
+/// The source of a new task. It changes only after the queue saves the task.
+enum PendingEnqueue {
+    Direct(String),
+    Draft,
 }
 
 enum PendingManualAction {
@@ -207,7 +217,7 @@ pub struct App {
     active_queue_task: Option<TaskId>,
     pending_queue_action: Option<PendingQueueAction>,
     pending_save_rollback: Option<TaskQueue>,
-    pending_draft_rollback: Option<String>,
+    pending_enqueue: Option<PendingEnqueue>,
     pending_edit_save: bool,
     pending_launch: Option<PendingLaunch>,
     dequeue_after_save: bool,
@@ -264,7 +274,7 @@ impl App {
             active_queue_task: None,
             pending_queue_action: None,
             pending_save_rollback: None,
-            pending_draft_rollback: None,
+            pending_enqueue: None,
             pending_edit_save: false,
             pending_launch: None,
             dequeue_after_save: false,
@@ -459,6 +469,11 @@ impl App {
                 return None;
             }
             Action::PlannerSubmitted => return self.submit_to_planner(),
+            Action::EnqueueDraft => return self.enqueue_draft(true),
+            Action::DraftProfile(role, id) => {
+                self.set_draft_profile(role, id);
+                return None;
+            }
             Action::NewIdea => {
                 self.clear_planner_notice();
                 let cancel = self.planner.new_idea();
@@ -612,16 +627,21 @@ impl App {
     }
 
     fn handle_skills_action(&mut self, input: crate::skills::Action) -> Option<Effect> {
-        if matches!(input, crate::skills::Action::Cancel) {
-            if matches!(
+        let cancelled = matches!(input, crate::skills::Action::Cancel);
+        if cancelled
+            && matches!(
                 self.pending_queue_action,
                 Some(PendingQueueAction::Dequeue(_))
-            ) {
-                self.queue.pause();
-            }
+            )
+        {
+            self.queue.pause();
             self.pending_queue_action = None;
         }
         let job = self.skills.update(input, &self.assignments);
+        // Cancel can also return to an earlier setup screen, which keeps the draft waiting.
+        if cancelled && !self.skills.open() {
+            self.pending_queue_action = None;
+        }
         if self.skills.needs_user_input()
             && matches!(
                 self.pending_queue_action,
@@ -637,8 +657,14 @@ impl App {
             return Some(Effect::Skills(job));
         }
         if !self.skills.open() {
-            if let Some(PendingQueueAction::Dequeue(id)) = self.pending_queue_action.take() {
-                self.verified_dequeue_task = Some(id);
+            match self.pending_queue_action.take() {
+                Some(PendingQueueAction::Dequeue(id)) => self.verified_dequeue_task = Some(id),
+                Some(PendingQueueAction::EnqueueDraft) => {
+                    if let Some(effect) = self.enqueue_draft(false) {
+                        return Some(effect);
+                    }
+                }
+                None => {}
             }
             // A task can finish while setup is open, so closing it must restart an Auto queue.
             return self.try_dequeue();
@@ -654,13 +680,7 @@ impl App {
         if self.input.text().trim().is_empty() {
             return None;
         }
-        if self.pending_run_completion.is_some() {
-            self.queue_message =
-                Some("Save the completed task result before changing the queue.".into());
-            return None;
-        }
-        if !self.queue_ownership.can_mutate() {
-            let message = "Queue is read-only. Press F8 then t to take ownership.";
+        if let Some(message) = self.enqueue_blocked() {
             self.queue_message = Some(message.into());
             self.prompt_notice = Some(message.into());
             return None;
@@ -723,7 +743,10 @@ impl App {
         matches!(
             self.prompt_notice.as_deref(),
             Some(PLANNER_BUSY_NOTICE | PLANNER_CLEANUP_NOTICE | PLANNER_TOO_LONG_NOTICE)
-        )
+        ) || self
+            .prompt_notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with(DRAFT_NOT_QUEUED))
     }
 
     pub fn input_for(&self, mode: PromptMode) -> &Input {
@@ -733,33 +756,131 @@ impl App {
         }
     }
 
+    fn enqueue_blocked(&self) -> Option<&'static str> {
+        if self.pending_run_completion.is_some() {
+            Some("Save the completed task result before changing the queue.")
+        } else if !self.queue_ownership.can_mutate() {
+            Some("Queue is read-only. Press F8 then t to take ownership.")
+        } else {
+            None
+        }
+    }
+
     fn finish_direct_enqueue(&mut self, coder_id: String, reviewer_id: String) -> Option<Effect> {
         if self.input.text().trim().is_empty() {
             return None;
         }
-        let prev = self.queue.clone();
         let goal = self.input.take();
-        let title = derive_title(&goal);
-        let spec = TaskSpec::new(title, goal.clone(), vec![]);
-        let enqueued_id = match self.queue.enqueue(spec, coder_id, reviewer_id) {
+        let spec = TaskSpec::new(derive_title(&goal), goal.clone(), vec![]);
+        self.enqueue(spec, coder_id, reviewer_id, PendingEnqueue::Direct(goal))
+    }
+
+    /// Skill setup can open before the task joins the queue. It calls this again with
+    /// `check_skills` off, because a skipped skill must not open setup twice.
+    fn enqueue_draft(&mut self, check_skills: bool) -> Option<Effect> {
+        self.prompt_notice = None;
+        let blocked = if self.planner.is_running() {
+            Some("the Planner is still working.")
+        } else if self.planner.reset_pending() {
+            Some("a new idea will discard it.")
+        } else if self.planner.draft.is_none() {
+            Some("describe an idea to the Planner first.")
+        } else {
+            self.enqueue_blocked()
+        };
+        if let Some(reason) = blocked {
+            self.draft_not_queued(reason);
+            return None;
+        }
+        let draft = self.planner.draft.clone()?;
+        if check_skills
+            && let Some(job) = self.skills.check_profiles(
+                self.assignments.registry(),
+                &draft.coder_profile,
+                &draft.reviewer_profile,
+                false,
+            )
+        {
+            self.pending_queue_action = Some(PendingQueueAction::EnqueueDraft);
+            return Some(Effect::Skills(job));
+        }
+        self.enqueue(
+            draft.spec,
+            draft.coder_profile,
+            draft.reviewer_profile,
+            PendingEnqueue::Draft,
+        )
+    }
+
+    fn draft_not_queued(&mut self, reason: &str) {
+        self.prompt_notice = Some(format!("{DRAFT_NOT_QUEUED}{reason}"));
+    }
+
+    fn set_draft_profile(&mut self, role: AgentRole, id: String) {
+        self.profile_message = if self.assignments.registry().get(&id).is_none() {
+            format!("Unknown or invalid profile {id:?}")
+        } else if let Some(draft) = &mut self.planner.draft {
+            match role {
+                AgentRole::Coder => draft.coder_profile = id,
+                AgentRole::Reviewer => draft.reviewer_profile = id,
+            }
+            "Draft profile updated.".into()
+        } else {
+            "The draft is gone.".into()
+        };
+    }
+
+    fn enqueue(
+        &mut self,
+        spec: TaskSpec,
+        coder_id: String,
+        reviewer_id: String,
+        source: PendingEnqueue,
+    ) -> Option<Effect> {
+        let prev = self.queue.clone();
+        self.pending_enqueue = Some(source);
+        let id = match self.queue.enqueue(spec, coder_id, reviewer_id) {
             Ok(task) => task.id,
             Err(error) => {
-                self.input.insert(&goal);
                 self.queue_message = Some(error.to_string());
+                self.enqueue_failed();
                 return None;
             }
         };
         if !self.busy() && self.queue.mode() == QueueMode::Auto {
-            self.verified_dequeue_task = Some(enqueued_id);
+            self.verified_dequeue_task = Some(id);
         }
         self.queue_message = None;
         self.dequeue_after_save = true;
         if let Some(effect) = self.commit_queue_save(prev) {
-            self.pending_draft_rollback = Some(goal);
             return Some(effect);
         }
         self.dequeue_after_save = false;
+        self.enqueue_saved();
         self.try_dequeue()
+    }
+
+    fn enqueue_saved(&mut self) {
+        // The queue adds each new task at the end.
+        if let Some(PendingEnqueue::Draft) = self.pending_enqueue.take()
+            && let Some(task) = self.queue.tasks().last()
+        {
+            self.planner.draft_queued(task.id);
+        }
+    }
+
+    /// Returns the text to its editor. Call this after `queue_message` holds the reason.
+    fn enqueue_failed(&mut self) {
+        match self.pending_enqueue.take() {
+            Some(PendingEnqueue::Direct(text)) if self.input.text().is_empty() => {
+                self.input.insert(&text);
+            }
+            Some(PendingEnqueue::Draft) => {
+                let reason = self.queue_message.clone().unwrap_or_default();
+                self.draft_not_queued(&reason);
+            }
+            _ => {}
+        }
     }
 
     fn handle_queue_action(&mut self, action: QueueAction) -> Option<Effect> {
@@ -964,7 +1085,7 @@ impl App {
             }
             QueueResult::ClaimedAndSaved(Ok(())) => {
                 self.pending_save_rollback = None;
-                self.pending_draft_rollback = None;
+                self.enqueue_saved();
                 if std::mem::take(&mut self.pending_edit_save) {
                     self.queue_edit_result = Some(Ok(()));
                 }
@@ -974,28 +1095,9 @@ impl App {
                 }
                 None
             }
-            QueueResult::ClaimedAndSaved(Err(error)) => {
-                self.dequeue_after_save = false;
-                if let Some(prev) = self.pending_save_rollback.take() {
-                    self.queue = prev;
-                }
-                if let Some(draft) = self.pending_draft_rollback.take()
-                    && self.input.text().is_empty()
-                {
-                    self.input.insert(&draft);
-                }
-                self.apply_store_error(&error, true);
-                if std::mem::take(&mut self.pending_edit_save) {
-                    self.queue_edit_result = Some(Err(self
-                        .queue_message
-                        .clone()
-                        .unwrap_or_else(|| error.to_string())));
-                }
-                None
-            }
             QueueResult::Saved(Ok(())) => {
                 self.pending_save_rollback = None;
-                self.pending_draft_rollback = None;
+                self.enqueue_saved();
                 if std::mem::take(&mut self.pending_edit_save) {
                     self.queue_edit_result = Some(Ok(()));
                 }
@@ -1004,24 +1106,22 @@ impl App {
                 }
                 None
             }
-            QueueResult::Saved(Err(error)) => {
+            QueueResult::ClaimedAndSaved(Err(error)) | QueueResult::Saved(Err(error)) => {
                 self.dequeue_after_save = false;
                 if let Some(prev) = self.pending_save_rollback.take() {
                     self.queue = prev;
                 }
-                if let Some(draft) = self.pending_draft_rollback.take()
-                    && self.input.text().is_empty()
-                {
-                    self.input.insert(&draft);
-                }
                 self.apply_store_error(&error, true);
+                let was_draft = matches!(self.pending_enqueue, Some(PendingEnqueue::Draft));
+                self.enqueue_failed();
                 if std::mem::take(&mut self.pending_edit_save) {
                     self.queue_edit_result = Some(Err(self
                         .queue_message
                         .clone()
                         .unwrap_or_else(|| error.to_string())));
                 }
-                None
+                // A task can finish during the skill setup for a draft. The Auto queue must go on.
+                if was_draft { self.try_dequeue() } else { None }
             }
             QueueResult::RunSaved(Ok(active_run)) => {
                 self.pending_save_rollback = None;

@@ -12,7 +12,7 @@ The coding agent does not see this conversation. Put every requirement it needs 
 
 The conversation follows these instructions as one JSON object:
 
-- `messages`: Earlier messages, oldest first. `role` is `developer` or `planner`. A developer message without a reply belongs to a turn that stopped early.
+- `messages`: Earlier messages, oldest first. `role` is `developer`, `planner`, or `queue`. A developer message without a reply belongs to a turn that stopped early. A `queue` message means the developer sent that draft to the coding agent. Do not draft the same task again unless the developer asks for it.
 - `omitted_messages`: The number of oldest messages that were removed to save space.
 - `current_draft`: The latest valid draft, or `null`.
 - `message`: The new developer message. Answer this one.

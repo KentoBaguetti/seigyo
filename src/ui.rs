@@ -273,7 +273,11 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         Some(CancelTarget::Worker) => actions.push("Ctrl+C Cancel worker"),
         None => {}
     }
+    let draft_ready = app.planner.draft.is_some() && !app.planner.is_running();
     if view.mode == Mode::Planner {
+        if draft_ready {
+            actions.push("Ctrl+E Queue draft");
+        }
         actions.extend([
             "Enter Send",
             "Esc Back",
@@ -313,6 +317,9 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
         } else if view.focus == Focus::Queue {
             actions.push("Enter Queue");
         } else if view.focus == Focus::Planner {
+            if draft_ready {
+                actions.push("Ctrl+E Queue draft");
+            }
             actions.extend(["Enter Chat", "↑↓ Scroll", "Ctrl+N New idea"]);
         }
         if app.can_revise() {
@@ -327,6 +334,9 @@ fn draw_keys(frame: &mut Frame, app: &App, view: &View, keys: Rect) {
                 PromptMode::Planner => "Enter Plan",
             });
             actions.push("Ctrl+T Mode");
+            if draft_ready {
+                actions.push("Ctrl+E Queue draft");
+            }
         }
         actions.push(if view.focus == Focus::Prompt {
             "Tab Logs"
@@ -989,8 +999,8 @@ pub(crate) fn draw_rows(
 }
 
 const HELP: &str = "Prompt
-  Enter       Enqueue (Direct Queue) or message Planner
-  Ctrl+T      Toggle [Direct Queue] / [Planner]
+  Enter       Message Planner or enqueue (Direct Queue)
+  Ctrl+T      Toggle [Planner] / [Direct Queue]
   ← →         Move cursor · Home / End jump
   ↑ ↓         Recall requests or restore draft
   Backspace / Delete   Remove character
@@ -1008,6 +1018,8 @@ Workflow
 Planner (reads code, never edits)
   Enter       Open full-size chat from the Planner pane
   PgUp / PgDn Scroll the full-size chat
+  Ctrl+E      Send the draft to the task queue
+  F7          Pick profiles for the draft
   Ctrl+N      New idea: clear chat and draft
 
 Navigation
