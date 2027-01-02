@@ -34,8 +34,8 @@ struct ActiveAgent {
 }
 
 /// Retries an unconfirmed Planner stop. It blocks new Planner turns, never the worker or queue.
+/// Its task is the only owner that signals the old process group.
 struct PlannerCleanup {
-    pgid: Option<u32>,
     task: JoinHandle<()>,
 }
 
@@ -44,10 +44,10 @@ impl PlannerCleanup {
         let task = tokio::spawn(async move {
             // No ID means that no process started.
             if let Some(pgid) = pgid {
-                agent::clean_up_process_group(pgid).await;
+                agent::clean_up_planner_group(pgid).await;
             }
         });
-        Self { pgid, task }
+        Self { task }
     }
 }
 
@@ -260,15 +260,18 @@ impl Runtime {
     pub async fn stop_planner(&mut self, limit: Duration) {
         cancel(&self.planner);
         let planner = self.planner.take();
-        let cleanup = self.planner_cleanup.take();
+        let mut cleanup = self.planner_cleanup.take();
         let _ = timeout(limit, async {
-            let mut unconfirmed = cleanup.as_ref().and_then(|cleanup| cleanup.pgid);
-            if let Some(mut planner) = planner {
+            // Never signal again for an existing cleanup. The system can reuse its group ID.
+            if cleanup.is_none()
+                && let Some(mut planner) = planner
+            {
                 // Keep receiving so that a full channel cannot block the final event.
                 loop {
                     match planner.events.recv().await {
                         Some(AgentEvent::UnconfirmedStop(_)) | None => {
-                            unconfirmed = planner.pgid.get().copied();
+                            let pgid = planner.pgid.get().copied();
+                            cleanup = Some(PlannerCleanup::start(pgid));
                             break;
                         }
                         Some(event) if is_final(&event) => break,
@@ -276,8 +279,8 @@ impl Runtime {
                     }
                 }
             }
-            if let Some(pgid) = unconfirmed {
-                agent::clean_up_process_group(pgid).await;
+            if let Some(cleanup) = &mut cleanup {
+                let _ = (&mut cleanup.task).await;
             }
         })
         .await;

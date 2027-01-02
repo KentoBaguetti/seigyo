@@ -205,17 +205,108 @@ async fn unconfirmed_planner_stop_retries_cleanup_then_confirms_once() {
     }
 }
 
+/// Returns a group whose leader exited but stays defunct until the caller waits for it.
+#[cfg(unix)]
+async fn group_with_defunct_leader(script: &str) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let leader = std::process::Command::new("/bin/sh")
+        .args(["-c", script])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    // Without a helper the group becomes defunct. With one, give the leader time to exit.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    leader
+}
+
 #[cfg(unix)]
 #[tokio::test]
-async fn shutdown_retries_a_pending_planner_cleanup() {
+async fn planner_cleanup_ends_when_only_defunct_processes_remain() {
+    use crate::defunct::only_defunct_members_remain;
+    for (script, live_helper) in [
+        ("exit 0", false),
+        ("sleep 30 >/dev/null 2>&1 & exit 0", true),
+    ] {
+        let mut leader = group_with_defunct_leader(script).await;
+        let pgid = leader.id();
+        assert!(!agent::process_group_is_gone(pgid).await);
+        assert_eq!(only_defunct_members_remain(pgid).await, !live_helper);
+
+        let mut runtime = Runtime {
+            planner_cleanup: Some(PlannerCleanup::start(Some(pgid))),
+            ..Runtime::default()
+        };
+        assert!(runtime.next_action().is_none());
+        let action = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(action) = runtime.next_action() {
+                    break action;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(action, Action::Planner(AgentEvent::StopConfirmed)));
+        // The leader is still uncollected, and no helper can run.
+        assert!(only_defunct_members_remain(pgid).await);
+        leader.wait().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_waits_for_a_running_planner_cleanup() {
     let pgid = orphaned_group().await;
     let mut runtime = Runtime {
-        planner_cleanup: Some(PlannerCleanup {
-            pgid: Some(pgid),
-            task: tokio::spawn(std::future::pending()),
-        }),
+        planner_cleanup: Some(PlannerCleanup::start(Some(pgid))),
         ..Runtime::default()
     };
+    runtime.stop_planner(Duration::from_secs(3)).await;
+    assert!(agent::process_group_is_gone(pgid).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_never_signals_again_when_a_cleanup_owns_the_stop() {
+    // The live group stands for an unrelated one that received the old ID.
+    let unrelated = orphaned_group().await;
+    for finished in [true, false] {
+        let (mut runtime, events, _commands) = active(AgentRole::Coder);
+        let slot = runtime.active.take().unwrap();
+        slot.pgid.set(unrelated).unwrap();
+        runtime.planner = Some(slot);
+        drop(events);
+        let task = if finished {
+            tokio::spawn(async {})
+        } else {
+            tokio::spawn(std::future::pending())
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(task.is_finished(), finished);
+        runtime.planner_cleanup = Some(PlannerCleanup { task });
+
+        let start = std::time::Instant::now();
+        runtime.stop_planner(Duration::from_millis(200)).await;
+        let elapsed = start.elapsed();
+        assert_eq!(elapsed < Duration::from_millis(150), finished);
+        assert!(elapsed < Duration::from_secs(2));
+        assert!(!agent::process_group_is_gone(unrelated).await);
+    }
+    agent::clean_up_planner_group(unrelated).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_starts_cleanup_for_an_active_planner_that_cannot_confirm_its_stop() {
+    let pgid = orphaned_group().await;
+    let (mut runtime, events, _commands) = active(AgentRole::Coder);
+    let slot = runtime.active.take().unwrap();
+    slot.pgid.set(pgid).unwrap();
+    runtime.planner = Some(slot);
+    events
+        .try_send(AgentEvent::UnconfirmedStop("lost".into()))
+        .unwrap();
     runtime.stop_planner(Duration::from_secs(3)).await;
     assert!(agent::process_group_is_gone(pgid).await);
 }

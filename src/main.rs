@@ -2,6 +2,7 @@ mod agent;
 mod app;
 mod codex;
 mod consts;
+mod defunct;
 mod editor;
 mod event;
 mod input;

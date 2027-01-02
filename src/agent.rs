@@ -14,6 +14,7 @@ use tokio::{
 
 use crate::{
     codex,
+    defunct::only_defunct_members_remain,
     event::{AgentCommand, AgentEvent, AgentRequest, PlannerRequest, ProcessRole},
     usage::{CpuSampler, snapshot},
 };
@@ -118,7 +119,7 @@ pub(crate) async fn run_tracked(
     {
         signal_process_group_kill(pid).await;
         let _ = child.kill().await;
-        let event = if confirm_process_group_stopped(pid).await {
+        let event = if confirm_process_group_stopped(pid, role).await {
             failed(error)
         } else {
             unconfirmed_stop(role, pid)
@@ -171,7 +172,7 @@ pub(crate) async fn run_tracked(
             (None, event)
         }
     };
-    let event = if confirm_process_group_stopped(pid).await {
+    let event = if confirm_process_group_stopped(pid, role).await {
         if let Some(message) = message {
             let _ = tx.send(message).await;
         }
@@ -222,21 +223,25 @@ pub(crate) async fn process_group_is_gone(_pgid: u32) -> bool {
     true
 }
 
-/// Retries until the process group is gone. The caller sets any time limit.
-pub async fn clean_up_process_group(pgid: u32) {
-    while !confirm_process_group_stopped(pgid).await {
+/// Retries until no process in the Planner group can run. The caller sets any time limit.
+pub async fn clean_up_planner_group(pgid: u32) {
+    while !confirm_process_group_stopped(pgid, ProcessRole::Planner).await {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
-async fn confirm_process_group_stopped(pgid: u32) -> bool {
+/// A worker group must be gone. A Planner group can also hold defunct processes, because they
+/// cannot run and only their parent can remove them.
+async fn confirm_process_group_stopped(pgid: u32, role: ProcessRole) -> bool {
     if process_group_is_gone(pgid).await {
         return true;
     }
     for _ in 0..80 {
         signal_process_group_kill(pgid).await;
         tokio::time::sleep(Duration::from_millis(25)).await;
-        if process_group_is_gone(pgid).await {
+        if process_group_is_gone(pgid).await
+            || (role == ProcessRole::Planner && only_defunct_members_remain(pgid).await)
+        {
             return true;
         }
     }
