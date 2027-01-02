@@ -70,7 +70,7 @@ async fn query(
     let result = timeout(limit, exchange(&mut child, cwd))
         .await
         .unwrap_or_else(|_| Err("Codex skill discovery timed out".into()));
-    process_group::signal_kill(id).await;
+    process_group::signal("KILL", id).await;
     let _ = child.kill().await;
     // If this fails, the guard keeps trying.
     group.confirm_stopped(StopRule::NothingCanRun).await;
@@ -169,11 +169,7 @@ async fn every_exit_path_stops_the_server_and_its_helpers() {
             while !watchdog.is_idle() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            assert!(
-                process_group::is_gone(group).await
-                    || crate::defunct::only_defunct_members_remain(group).await
-                    || process_group::is_gone(group).await
-            );
+            assert!(process_group::nothing_can_run(group).await);
         })
         .await
         .unwrap();

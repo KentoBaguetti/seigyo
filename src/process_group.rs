@@ -1,22 +1,28 @@
 //! Starts, tracks, and stops the process groups that Seigyo creates.
 
 use std::{
+    collections::BTreeSet,
     process::Stdio,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
-use crate::{defunct::only_defunct_members_remain, watchdog::WatchdogHandle};
+use crate::{
+    defunct::only_defunct_members_remain,
+    usage::{self, ProcRow},
+    watchdog::WatchdogHandle,
+};
 
 /// The evidence that proves a process group stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopRule {
-    /// No process remains, not even a defunct one.
+    /// No process remains, not even a defunct one. After an early end, no command that Codex
+    /// started in another group can run either.
     Gone,
     /// Defunct processes can remain, because only their parent can remove them.
     NothingCanRun,
@@ -30,7 +36,19 @@ pub struct ProcessGroup(Arc<State>);
 struct State {
     id: OnceLock<u32>,
     stopped: AtomicBool,
+    commands: Mutex<Commands>,
     watchdog: WatchdogHandle,
+}
+
+/// Codex runs each shell command in a separate process group, which can outlive Codex. Seigyo
+/// watches these groups and never signals them.
+#[derive(Default)]
+struct Commands {
+    groups: BTreeSet<u32>,
+    /// Codex ended early, so it possibly left a command behind.
+    required: bool,
+    /// The process list was not readable, so a command can be missing from `groups`.
+    unknown: bool,
 }
 
 impl ProcessGroup {
@@ -54,18 +72,85 @@ impl ProcessGroup {
         (!self.0.stopped.load(Ordering::Acquire)).then_some(id)
     }
 
+    /// Records the command groups that run now and forgets those that ended.
+    pub fn observe(&self, rows: &[ProcRow]) -> bool {
+        let Some(id) = self.running_id() else {
+            return false;
+        };
+        let Some(mut current) = usage::descendant_groups(rows, id) else {
+            return false;
+        };
+        current.remove(&id);
+        self.commands(|commands| {
+            let listed = |group: &u32| rows.iter().any(|row| row.pgid == *group);
+            commands.groups.retain(listed);
+            commands.groups.append(&mut current);
+        });
+        true
+    }
+
+    /// Records that Codex ended early. A later confirmation then also covers its commands.
+    pub fn require_commands_stopped(&self) {
+        self.commands(|commands| commands.required = true);
+    }
+
+    /// Kills the group and its leader. A stop still needs confirmation after this.
+    pub async fn stop_leader(&self, child: &mut Child) {
+        self.require_commands_stopped();
+        if let Some(id) = self.running_id() {
+            // A suspended Codex cannot start a command between the list and the kill.
+            signal("STOP", id).await;
+            let seen = usage::snapshot().await.is_some_and(|r| self.observe(&r));
+            self.commands(|commands| commands.unknown = !seen);
+            signal("KILL", id).await;
+        }
+        let _ = child.kill().await;
+    }
+
+    fn commands<T>(&self, use_commands: impl FnOnce(&mut Commands) -> T) -> T {
+        let mut commands = self.0.commands.lock();
+        use_commands(
+            commands
+                .as_mut()
+                .unwrap_or_else(|e| PoisonError::get_mut(e)),
+        )
+    }
+
+    async fn commands_stopped(&self) -> bool {
+        let groups = self.commands(|commands| match commands {
+            Commands {
+                required: false, ..
+            } => Some(BTreeSet::new()),
+            Commands { unknown: true, .. } => None,
+            Commands { groups, .. } => Some(groups.clone()),
+        });
+        let Some(groups) = groups else { return false };
+        for group in groups {
+            let mut attempts = 20;
+            while !nothing_can_run(group).await {
+                attempts -= 1;
+                if attempts == 0 {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // The system can reuse the ID now, so do not check it again.
+            self.commands(|commands| commands.groups.remove(&group));
+        }
+        true
+    }
+
     /// Kills the group and waits about two seconds for proof that it stopped.
     pub async fn confirm_stopped(&self, rule: StopRule) -> bool {
         // No ID means that no process started.
-        let Some(id) = self.running_id() else {
-            return true;
-        };
-        if !confirm_stopped(id, rule).await {
-            return false;
+        if let Some(id) = self.running_id() {
+            if !confirm_stopped(id, rule).await {
+                return false;
+            }
+            self.0.stopped.store(true, Ordering::Release);
+            self.0.watchdog.unregister(id);
         }
-        self.0.stopped.store(true, Ordering::Release);
-        self.0.watchdog.unregister(id);
-        true
+        rule == StopRule::NothingCanRun || self.commands_stopped().await
     }
 
     /// Retries until the group stops. The caller sets any time limit.
@@ -133,9 +218,9 @@ fn kill_now(id: u32) {
 fn kill_now(_id: u32) {}
 
 #[cfg(unix)]
-pub async fn signal_kill(id: u32) {
+pub async fn signal(name: &str, id: u32) {
     let _ = Command::new("/bin/kill")
-        .args(kill_args("KILL", id))
+        .args(kill_args(name, id))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -144,7 +229,7 @@ pub async fn signal_kill(id: u32) {
 }
 
 #[cfg(not(unix))]
-pub async fn signal_kill(_id: u32) {}
+pub async fn signal(_name: &str, _id: u32) {}
 
 #[cfg(unix)]
 pub async fn is_gone(id: u32) -> bool {
@@ -170,16 +255,22 @@ pub async fn is_gone(_id: u32) -> bool {
     true
 }
 
+/// A parent that does not collect its processes can leave defunct ones in a stopped group.
+pub async fn nothing_can_run(id: u32) -> bool {
+    is_gone(id).await
+        || only_defunct_members_remain(id).await
+        // The last defunct process can go between the first two checks.
+        || is_gone(id).await
+}
+
 pub async fn confirm_stopped(id: u32, rule: StopRule) -> bool {
     if is_gone(id).await {
         return true;
     }
     for _ in 0..80 {
-        signal_kill(id).await;
+        signal("KILL", id).await;
         tokio::time::sleep(Duration::from_millis(25)).await;
-        if is_gone(id).await
-            || (rule == StopRule::NothingCanRun && only_defunct_members_remain(id).await)
-        {
+        if is_gone(id).await || (rule == StopRule::NothingCanRun && nothing_can_run(id).await) {
             return true;
         }
     }
