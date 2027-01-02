@@ -4,6 +4,8 @@
 
 Seigyo loads personal profiles from `~/.config/seigyo/agents/` and reads project defaults from `~/.config/seigyo/projects/`. Without settings, it uses the built-in Coder and Reviewer. Press F7 to see the current and next profiles and the saved default. Use Tab to switch roles. Browse with the arrow keys and press Enter to preview the inherited and local rules and skills. Press U in the preview to use the profile for this session, or S to save it as the project default. Press C to clear a session choice. Esc restores the previous screen and draft.
 
+Each task has its own Coder and Reviewer. A Planner draft and a Direct Queue task inherit the current choices. Press F7 on the Planner or a selected task in the queue, then U in the preview, to change only that draft or task.
+
 A successful save clears the temporary choice for that role. A failed save preserves it. Assignment changes and edits to profile definitions apply to future tasks. The current task keeps its profiles through review and revision.
 
 ## Write a profile
